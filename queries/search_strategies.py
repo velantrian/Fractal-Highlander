@@ -179,21 +179,26 @@ def _already_valid(valid_at, now) -> bool:
     return moment <= now
 
 
+async def _bounded(coro):
+    """wait_for with builtin TimeoutError on every Python (3.10 splits them)."""
+    try:
+        return await asyncio.wait_for(coro, timeout=_SEARCH_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError("search strategy exceeded its time budget") from exc
+
+
 async def test_search_strategies():
     graphiti_client = get_graphiti_client()
     # Bounded wait: a hung driver must not hang the diagnostic forever
     # (fast answer first; background verification gets its own budget).
-    graphiti = await asyncio.wait_for(
-        graphiti_client.ensure_ready(), timeout=_SEARCH_TIMEOUT_SECONDS)
+    graphiti = await _bounded(graphiti_client.ensure_ready())
     group_ids = _canonical_group_ids()
     current = _current_filter()
 
     print("🔍 STRATEGY 1: Keyword Search")
     edges = _current_edges(
-        await asyncio.wait_for(
-            graphiti.search("Neo4j database", group_ids=group_ids,
-                            num_results=5, search_filter=current),
-            timeout=_SEARCH_TIMEOUT_SECONDS),
+        await _bounded(graphiti.search("Neo4j database", group_ids=group_ids,
+                            num_results=5, search_filter=current)),
         group_ids)
     print(f"Found {len(edges)} relationships:")
     for edge in edges:
@@ -204,21 +209,17 @@ async def test_search_strategies():
     # TypeError live, and the old recipe was a *node* recipe anyway); the
     # hybrid edge recipe belongs to search_(), whose result carries .edges.
     if EDGE_HYBRID_SEARCH_RRF is not None:
-        results = await asyncio.wait_for(
-            graphiti.search_(
+        results = await _bounded(graphiti.search_(
                 "What is the main technology in Fractal Memory?",
                 config=EDGE_HYBRID_SEARCH_RRF, group_ids=group_ids,
-                search_filter=current),
-            timeout=_SEARCH_TIMEOUT_SECONDS)
+                search_filter=current))
         edges = _current_edges(_safe_attr(results, "edges"), group_ids)[:10]
     else:
         edges = _current_edges(
-            await asyncio.wait_for(
-                graphiti.search(
+            await _bounded(graphiti.search(
                     "What is the main technology in Fractal Memory?",
                     group_ids=group_ids, num_results=10,
-                    search_filter=current),
-                timeout=_SEARCH_TIMEOUT_SECONDS),
+                    search_filter=current)),
             group_ids)
     print(f"Found {len(edges)} relationships:")
     for edge in edges:
@@ -226,11 +227,9 @@ async def test_search_strategies():
 
     print("\n🔍 STRATEGY 3: Relationship Search")
     edges = _current_edges(
-        await asyncio.wait_for(
-            graphiti.search("Who works on the project?",
+        await _bounded(graphiti.search("Who works on the project?",
                             group_ids=group_ids, num_results=10,
-                            search_filter=current),
-            timeout=_SEARCH_TIMEOUT_SECONDS),
+                            search_filter=current)),
         group_ids)
     print(f"Found {len(edges)} relationships:")
     for edge in edges:
@@ -238,10 +237,8 @@ async def test_search_strategies():
 
     print("\n🔍 STRATEGY 4: Recent Context (Last 24h)")
     recent_edges = _current_edges(
-        await asyncio.wait_for(
-            graphiti.search("Recent activity", group_ids=group_ids,
-                            num_results=5, search_filter=current),
-            timeout=_SEARCH_TIMEOUT_SECONDS),
+        await _bounded(graphiti.search("Recent activity", group_ids=group_ids,
+                            num_results=5, search_filter=current)),
         group_ids)
     print(f"Recent relationships: {len(recent_edges)}")
 

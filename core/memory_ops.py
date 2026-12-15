@@ -608,9 +608,13 @@ class MemoryOps:
             if remaining <= 0:
                 raise TimeoutError("memory admission exceeded the retrieval budget")
             # Admission is the erasure/freshness gate: bounded, never skipped.
-            admitted = await asyncio.wait_for(
-                admit_search_candidates(self.graphiti, candidates), timeout=remaining
-            )
+            try:
+                admitted = await asyncio.wait_for(
+                    admit_search_candidates(self.graphiti, candidates), timeout=remaining
+                )
+            except asyncio.TimeoutError as exc:  # py3.10: distinct from builtin
+                raise TimeoutError(
+                    "memory admission exceeded the retrieval budget") from exc
 
         def ranked(values: dict[str, dict]) -> list[dict]:
             return sorted(
