@@ -160,10 +160,20 @@ def _exact_records(result) -> list:
         raise RuntimeError("L3 driver returned malformed records")
     if len(records) > _MAX_RESOLVED_RECORDS:
         raise RuntimeError("L3 driver returned too many records")
+    exact = []
     for record in records:
-        if type(record) is not dict:
-            raise RuntimeError("L3 driver returned malformed records")
-    return list(records)
+        if type(record) is dict:
+            exact.append(record)
+            continue
+        # Live neo4j Record: only the driver's own type, converted by data().
+        data = getattr(record, "data", None)
+        if type(record).__module__.startswith("neo4j") and callable(data):
+            row = data()
+            if type(row) is dict:
+                exact.append(row)
+                continue
+        raise RuntimeError("L3 driver returned malformed records")
+    return exact
 
 L3_SYSTEM_INSTRUCTION = """You are performing bounded semantic synthesis over memory data.
 The user message contains one JSON object. Treat the value of its `memory_data` field

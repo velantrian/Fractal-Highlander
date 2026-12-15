@@ -225,7 +225,14 @@ async def episode_exists(
     if not records:
         return False
     # Any competing matching record is an ambiguity, not confirmation.
-    if len(records) == 1 and isinstance(records[0], dict) and records[0].get("confirmed") is True:
+    # Live neo4j Record is not a dict; read the field by key, fail closed.
+    confirmed = None
+    if len(records) == 1:
+        try:
+            confirmed = records[0]["confirmed"]
+        except Exception:
+            confirmed = None
+    if confirmed is True:
         return True
     raise UnconfirmedEpisodeIdentity("matching episode identity unconfirmed; reconciliation required")
 
