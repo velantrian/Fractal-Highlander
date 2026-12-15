@@ -310,8 +310,8 @@ async def extend_lineage(graphiti, area: Area, seed: Seed, frontier: set[str]) -
         rows = await _rows(graphiti, """
             MATCH (x:Episodic)
             WHERE x.uuid <> $t AND NOT x.uuid IN $known
-              AND any(id IN coalesce(x.derived_source_ids,[]) + coalesce(x.recall_source_ids,[])
-                         + coalesce(x.summarized_turns,[]) WHERE id IN $frontier)
+              AND any(fz_lid IN coalesce(x.derived_source_ids,[]) + coalesce(x.recall_source_ids,[])
+                         + coalesce(x.summarized_turns,[]) WHERE fz_lid IN $frontier)
             RETURN x.uuid AS uuid, x.group_id AS g""", t=seed.target_uuid, known=sorted(known), frontier=sorted(frontier))
         frontier = set()
         for r in rows:

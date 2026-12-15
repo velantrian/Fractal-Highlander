@@ -401,10 +401,10 @@ def ingest_erasure_relation(claim: str = "c", tomb: str = "t") -> str:
         WHEN {c}.recall_receipt_id IS NULL THEN 'UNRELATED'
         WHEN {c}.recall_receipt_revision IS NOT NULL AND
              {t}.revision <= {c}.recall_receipt_revision THEN 'UNRELATED'
-        WHEN any(id IN coalesce({c}.recall_source_ids,[]) WHERE
-                 id = {t}.target_uuid OR id IN coalesce({t}.seed_entities,[])
-                 OR id IN coalesce({t}.seed_edges,[])
-                 OR id IN coalesce({t}.scope_affected_ids,[])) THEN 'RELATED'
+        WHEN any(fz_sid IN coalesce({c}.recall_source_ids,[]) WHERE
+                 fz_sid = {t}.target_uuid OR fz_sid IN coalesce({t}.seed_entities,[])
+                 OR fz_sid IN coalesce({t}.seed_edges,[])
+                 OR fz_sid IN coalesce({t}.scope_affected_ids,[])) THEN 'RELATED'
         WHEN {t}.revision > coalesce({c}.erasure_revision,0) AND
              {c}.group_id IN coalesce({t}.scope_affected_groups,[]) THEN 'RELATED'
         WHEN coalesce({c}.recall_scope_version,0) <> 1
