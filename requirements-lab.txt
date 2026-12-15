@@ -1,0 +1,2 @@
+# Lab-only dependencies (LadybugDB/SQLite smoke surface).
+ladybug==0.20.3

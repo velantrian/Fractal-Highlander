@@ -1,0 +1,845 @@
+"""Variant B: scoped erasure containment for Graphiti-backed memory.
+
+An erasure is a durable tombstone plus an *affected area* computed from lineage
+(see core/erasure_scope.py). Readers restrict only objects that carry a mark of an
+open erasure, plus the derived-kind objects whose lineage is unknown; groups whose
+independence is shown by lineage stay fully available. Nothing here is global:
+there is no whole-graph quarantine, no scan of unrelated nodes and no legacy
+``deleted=true`` flag that restricts anything but the flagged object itself.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from datetime import datetime, timezone
+from uuid import uuid4
+
+
+class ErasureFenceChanged(RuntimeError):
+    """The operation belongs to an obsolete erasure revision."""
+
+
+class GroupWriteRestricted(RuntimeError):
+    """New model-assisted writes are paused in a group with unresolved derived objects."""
+
+
+# The same node/property is locked first by erase and application finalization.
+# Neo4j acquires a write lock before reading a property used in its own SET.
+# This serializes application-owned commit decisions, not upstream Graphiti writes.
+LOCK_ERASURE_CONTROL = """
+    MERGE (gate:FractalErasureControl {key:'global'})
+    SET gate.fence_serial=coalesce(gate.fence_serial,0)+1
+    WITH gate
+"""
+
+OPEN_STATUSES = "['PENDING_SCOPE','SCOPED']"
+OPEN_TOMBSTONE = "(t.status IS NULL OR t.status IN " + OPEN_STATUSES + ")"   # callers bind `t` themselves
+
+_TOKEN = re.compile(r"[A-Za-z0-9Ѐ-ӿ][A-Za-z0-9Ѐ-ӿ_-]{4,}")
+
+
+_ALIAS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+
+
+def _plain(value: str) -> str:
+    """Stored characters of a str, ignoring subclass strip/len/iter/format lies.
+
+    A str subclass whose strip() returned "victim-uuid" used to erase that
+    victim, and one whose __format__ returned Cypher injected it through the
+    f-string alias interpolations below. Slicing through the base class reads
+    what is actually stored; honest subclasses keep working.
+    """
+    return str.__getitem__(value, slice(None))
+
+
+def _plain_seq(value) -> list | None:
+    """Owned plain list of a list/tuple, or None; subclass __len__/__iter__
+    lies (an endless candidate list hung admission) never reach a loop."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None)))
+    return None
+
+
+def _row_get(row, key: str):
+    """Field of a driver row; a dict subclass get() must not forge fields."""
+    if isinstance(row, dict):
+        return dict.get(row, key)
+    getter = getattr(row, "get", None)
+    if getter is None:
+        raise RuntimeError("invalid observation row")
+    try:
+        return getter(key)
+    except Exception:
+        raise RuntimeError("invalid observation row") from None
+
+
+def _check_alias(alias: str) -> str:
+    # Aliases are interpolated into Cypher; only plain identifiers may pass,
+    # anything else is a caller bug that must fail closed, not inject.
+    if not isinstance(alias, str):
+        raise ValueError("invalid cypher alias")
+    alias = _plain(alias)
+    if not _ALIAS.match(alias):
+        raise ValueError("invalid cypher alias")
+    return alias
+
+
+_MAX_ID_CHARS = 512
+_MAX_REVISION = 10 ** 12  # a 10**5000 revision crashed str/json downstream and the driver
+
+
+def _valid_revision(value) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_REVISION
+
+
+def _clean_id(value, field: str) -> str:
+    """Exact identity for erasure operations: no padding, invisibles or surrogates.
+
+    A padded/bidi uuid used to be passed verbatim to the driver, so the erase
+    silently matched nothing (or a look-alike) while reporting by requested mode.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    plain = _plain(value)
+    cleaned = str.strip(plain)
+    if not cleaned or len(cleaned) > _MAX_ID_CHARS:
+        raise ValueError(f"{field} is required and must be at most {_MAX_ID_CHARS} characters")
+    if plain != cleaned:
+        # Stripping used to retarget the operation: " victim\n" erased
+        # victim, and a padded event_id was attested as its stripped twin.
+        # Identity is exact or refused, as candidate_key already required.
+        raise ValueError(f"{field} must not have surrounding whitespace")
+    if any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in cleaned):
+        raise ValueError(f"{field} must not contain control or invisible characters")
+    if any(ch != " " and unicodedata.category(ch) == "Zs" for ch in cleaned):
+        raise ValueError(f"{field} must not contain non-ASCII spaces")
+    if any("\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef" for ch in cleaned):
+        raise ValueError(f"{field} must not contain variation selectors")
+    if unicodedata.normalize("NFKC", cleaned) != cleaned:
+        # NFD twins and compatibility look-alikes are a second identity
+        # for the same visible name; only the canonical form may act.
+        raise ValueError(f"{field} must be in canonical (NFKC) form")
+    letters = [ch for ch in cleaned if ch.isalpha()]
+    if any(ch.isascii() for ch in letters) and any(not ch.isascii() for ch in letters):
+        # Mixed-script homoglyphs (Latin a + Cyrillic а) mint look-alike
+        # identities; pure Cyrillic or pure Latin ids stay valid.
+        raise ValueError(f"{field} must not mix ASCII and non-ASCII letters")
+    return cleaned
+
+
+def _records(result, what: str) -> list:
+    records = _plain_seq(getattr(result, "records", None))
+    if records is None or len(records) > 10_000:
+        raise RuntimeError(f"{what} unavailable or ambiguous")
+    return records
+
+
+def _single_row(result, what: str):
+    records = _plain_seq(getattr(result, "records", None))
+    if records is None or len(records) != 1:
+        raise RuntimeError(f"{what} unavailable or ambiguous")
+    _row_get(records[0], "__probe__")  # dict in tests, neo4j Record live
+    return records[0]
+
+
+_MAX_TOKEN_SCAN_CHARS = 2_000_000
+
+
+def token_hashes(text: str, cap: int = 600) -> list[str]:
+    """Hashed distinctive-candidate tokens of a text (the erased text itself is not retained).
+
+    The scan is bounded: an unbounded stored text made erasure (and every
+    scope check) pay seconds of regex per call. Tokens past the bound are
+    not hashed; episode bodies are far below it in practice.
+    """
+    if type(cap) is not int or not 0 <= cap <= 1_000_000:
+        raise ValueError("cap must be an int between 0 and 1000000")
+    if not isinstance(text, str):
+        text = ""
+    text = str.lower(str.__getitem__(text, slice(0, _MAX_TOKEN_SCAN_CHARS)))
+    found: set[str] = set()
+    for token in _TOKEN.findall(text):
+        found.add(token)
+        found.update(part for part in re.split(r"[-_]", token) if len(part) >= 5)
+    return sorted(hashlib.sha256(t.encode()).hexdigest()[:16] for t in found)[:cap]
+
+
+# --- reader predicates (object level; no scans of unrelated nodes) -----------------------
+def _sub(template: str, alias: str) -> str:
+    return template.replace("@N", _check_alias(alias))
+
+
+_DERIVED_KIND = """(@N:Episodic AND (
+    coalesce(@N.episode_kind,'') IN ['chat_turn','chat_summary'] OR coalesce(@N.name,'') IN ['chat_turn','chat_summary']
+    OR coalesce(@N.source_description,'') = 'chat'
+    OR coalesce(@N.source_description,'') STARTS WITH 'l3_profile:'))"""
+
+_UNKNOWN_LINEAGE = """(""" + _DERIVED_KIND + """
+    AND NOT coalesce(@N.chat_finalized,false) AND NOT coalesce(@N.lineage_reviewed,false)
+    AND size(coalesce(@N.derived_source_ids,[])) = 0 AND size(coalesce(@N.recall_source_ids,[])) = 0
+    AND size(coalesce(@N.summarized_turns,[])) = 0)"""
+
+_ORIGINAL = """(@N:Episodic AND coalesce(@N.origin_class,'') IN ['owner','untrusted','system']
+    AND coalesce(@N.recall_derived,false) = false
+    AND size(coalesce(@N.derived_source_ids,[])) = 0 AND size(coalesce(@N.recall_source_ids,[])) = 0
+    AND size(coalesce(@N.summarized_turns,[])) = 0 AND @N.provenance_id IS NULL
+    AND NOT (""" + _DERIVED_KIND + """))"""
+
+# A tombstone whose area is not (yet) computed: being scoped, or created without a lineage seed.
+# Fail closed for its own group's derived objects only.
+# (variable names inside EXISTS must not collide with the caller's, e.g. edge endpoints `t`)
+_UNSCOPED = "(fz_t.status IS NULL OR fz_t.status = 'PENDING_SCOPE')"
+_PENDING_GROUP = "EXISTS { MATCH (fz_t:FractalErasure {group_id:@N.group_id}) WHERE " + _UNSCOPED + " }"
+_PENDING_ANY = "EXISTS { MATCH (fz_t:FractalErasure) WHERE " + _UNSCOPED + " }"
+_ANY_TOMBSTONE = "EXISTS { MATCH (:FractalErasure) }"
+
+
+def blocked_node(alias: str, *, source_claim: bool = False) -> str:
+    """True when readers must not return this node.
+
+    Object level: the object is deleted, tombstoned, individually quarantined, or carries a
+    mark of an open erasure. While an erasure is still being scoped (a short, crash-safe
+    window) derived objects of its group, and derived-kind episodes anywhere, are held.
+    Derived-kind episodes (chat/L3) with unknown lineage are held once any tombstone exists.
+    """
+    return _sub("""(
+        coalesce(@N.deleted,false) = true
+        OR coalesce(@N.erasure_quarantined,false) = true
+        OR size(coalesce(@N.erasure_quarantine,[])) > 0
+        OR EXISTS { MATCH (:FractalErasure {target_uuid:@N.uuid}) }
+        OR (NOT @N:Episodic AND """ + _PENDING_GROUP + """)
+        OR (@N:Episodic AND NOT """ + _ORIGINAL + """ AND """ + _PENDING_GROUP + """)
+        OR (NOT @N:Episodic AND """ + _UNSETTLED_GROUP + """)
+        OR (@N:Episodic AND NOT """ + _ORIGINAL + """ AND """ + _UNSETTLED_GROUP + """)
+        OR ((NOT @N:Episodic OR NOT """ + _ORIGINAL + """) AND """
+              + recall_group_hold("@N.group_id", source_claim=source_claim) + """)
+        OR (""" + _DERIVED_KIND + """ AND """ + _PENDING_ANY + """)
+        OR (""" + _UNKNOWN_LINEAGE + """ AND """ + _ANY_TOMBSTONE + """)
+    )""", alias)
+
+
+def unknown_lineage(alias: str) -> str:
+    """Derived-kind episode (chat/summary/L3) whose lineage was never recorded."""
+    return _sub(_UNKNOWN_LINEAGE, alias)
+
+
+def visible_node(alias: str, *, source_claim: bool = False) -> str:
+    return "NOT " + blocked_node(alias, source_claim=source_claim)
+
+
+def visible_edge(rel: str, start: str, end: str) -> str:
+    rel = _check_alias(rel)  # plain before the f-string below interpolates it
+    own = _sub("""(coalesce(@N.deleted,false) = false
+        AND size(coalesce(@N.erasure_quarantine,[])) = 0
+        AND NOT EXISTS { MATCH (:FractalErasure {target_uuid:@N.uuid}) }
+        AND NOT """ + _PENDING_GROUP + ")", rel)
+    return (own + " AND NOT " + recall_group_hold(f"{rel}.group_id")
+            + " AND " + visible_node(start) + " AND " + visible_node(end))
+
+
+# --- state ----------------------------------------------------------------------------
+async def _create_schema(graphiti, statement: str) -> None:
+    """``IF NOT EXISTS`` is not race-free: two connections creating the same schema rule at the
+    same moment make the loser fail with ...SchemaRuleAlreadyExists. That outcome is the one we
+    wanted, so it is not an error; anything else is raised."""
+    try:
+        await graphiti.driver.execute_query(statement)
+    except Exception as exc:  # noqa: BLE001 - narrowed by the server code below
+        # Only the driver's plain error code attests "already exists": a
+        # lying __str__ containing AlreadyExists used to swallow a real
+        # Forbidden, leaving the erasure constraints silently uncreated.
+        code = getattr(exc, "code", None)
+        if not isinstance(code, str) or "AlreadyExists" not in _plain(code):
+            raise
+
+
+async def ensure_erasure_constraints(graphiti) -> None:
+    await _create_schema(graphiti,
+        "CREATE CONSTRAINT fractal_erasure_target_unique IF NOT EXISTS "
+        "FOR (t:FractalErasure) REQUIRE t.target_uuid IS UNIQUE")
+    await _create_schema(graphiti,
+        "CREATE CONSTRAINT fractal_erasure_control_unique IF NOT EXISTS "
+        "FOR (c:FractalErasureControl) REQUIRE c.key IS UNIQUE")
+    await _create_schema(graphiti,
+        "CREATE INDEX fractal_erasure_status IF NOT EXISTS FOR (t:FractalErasure) ON (t.status)")
+
+
+async def read_erasure_state(graphiti) -> tuple[int, bool]:
+    """(revision, any open erasure). A fresh observation of two tiny labels; no node scan."""
+    result = await graphiti.driver.execute_query(
+        "OPTIONAL MATCH (c:FractalErasureControl {key:'global'}) "
+        "WITH coalesce(c.revision,0) AS revision "
+        "RETURN revision, EXISTS { MATCH (t:FractalErasure) WHERE " + OPEN_TOMBSTONE + " } AS open"
+    )
+    row = _single_row(result, "erasure state")
+    revision, is_open = _row_get(row, "revision"), _row_get(row, "open")
+    if not _valid_revision(revision) or type(is_open) is not bool:
+        raise RuntimeError("invalid erasure state")
+    return revision, is_open
+
+
+async def last_erasure_at(graphiti):
+    """Time of the most recent erasure (None if there never was one)."""
+    result = await graphiti.driver.execute_query("OPTIONAL MATCH (t:FractalErasure) RETURN max(t.erased_at) AS at")
+    records = _plain_seq(getattr(result, "records", None))
+    if records is None or len(records) > 1:
+        raise RuntimeError("last erasure time unavailable or ambiguous")
+    value = _row_get(records[0], "at") if records else None
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        # Plain rebuild from base-class descriptors: a datetime subclass
+        # isoformat()/year forged 1999 for a stored 2026 moment, and
+        # callers compare/log what we return.
+        field = lambda name: getattr(datetime, name).__get__(value)  # noqa: E731
+        return datetime(field("year"), field("month"), field("day"), field("hour"),
+                        field("minute"), field("second"), field("microsecond"),
+                        tzinfo=field("tzinfo"), fold=field("fold"))
+    if not isinstance(value, str):
+        raise RuntimeError("invalid last erasure time")
+    value = _plain(value)
+    if len(value) > 128:
+        raise RuntimeError("invalid last erasure time")
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise RuntimeError("invalid last erasure time") from None
+
+
+async def require_erasure_revision(graphiti, expected: int, group_id: str | None = None) -> None:
+    """Fresh, fail-closed check before provider work or exposing an operation result.
+
+    With ``group_id`` only erasures in that group invalidate the operation (document ingest
+    reads only that group); without it any erasure does (chat reads every group).
+    """
+    if not _valid_revision(expected):
+        raise ValueError("invalid expected erasure revision")
+    if group_id is None:
+        revision, _ = await read_erasure_state(graphiti)
+        if revision != expected:
+            raise ErasureFenceChanged("erasure revision changed; start a new authorized operation")
+        return
+    group_id = _clean_id(group_id, "group_id")
+    result = await graphiti.driver.execute_query(
+        "OPTIONAL MATCH (t:FractalErasure {group_id:$g}) WHERE t.revision > $r RETURN count(t) AS n",
+        g=group_id, r=expected)
+    n = _row_get(_single_row(result, "erasure revision"), "n")
+    if not _valid_revision(n):
+        raise RuntimeError("invalid erasure revision observation")
+    if n > 0:
+        raise ErasureFenceChanged("an erasure in this group happened meanwhile; start a new authorized operation")
+
+
+async def require_erasure_state(graphiti, expected: tuple[int, bool]) -> None:
+    """Fence on the erasure revision. The second element is informational (open erasures
+    can resolve without any deletion) and does not invalidate an operation."""
+    expected = _plain_seq(expected)
+    if (expected is None or len(expected) != 2
+            or not _valid_revision(expected[0])
+            or type(expected[1]) is not bool):
+        raise ValueError("invalid expected erasure state")
+    revision, _ = await read_erasure_state(graphiti)
+    if revision != expected[0]:
+        raise ErasureFenceChanged("erasure revision changed; discard stale operation")
+
+
+# A write that reached Graphiti (durable write-attempt marker) and whose outcome was never settled,
+# while an erasure newer than the write's snapshot exists: which objects it created is unknown, so
+# nothing can be marked and the group cannot be declared safe. Derived from durable records, so it
+# holds after a process restart without any in-memory state.
+_UNSETTLED_INGEST_T = """{c}.state IN ['PENDING','RECONCILIATION_REQUIRED'] AND {c}.write_attempted_at IS NOT NULL
+        AND {c}.late_settled_at IS NULL"""
+UNSETTLED_INGEST = _UNSETTLED_INGEST_T.format(c="c")
+UNSETTLED_CHAT = "a.state = 'OPEN'"
+
+
+def active_recall_claim(alias: str = "c") -> str:
+    """A receipt-bearing attempt that may have reached Graphiti but is not confirmed or settled."""
+    alias = _check_alias(alias)
+    return _UNSETTLED_INGEST_T.format(c=alias) + f" AND {alias}.recall_receipt_id IS NOT NULL"
+
+
+_GROUP_EXPR = re.compile(r"(\$[A-Za-z_][A-Za-z0-9_]{0,63}|@N\.group_id|[A-Za-z_][A-Za-z0-9_]{0,63}\.group_id)\Z")
+
+
+def recall_group_hold(group_expr: str, *, source_claim: bool = False) -> str:
+    # Only the writer's atomic source validation may exclude its own claim.
+    # All public readers and all other writers see the durable hold.
+    # group_expr is interpolated into Cypher: only a parameter or an
+    # alias.group_id (or the @N placeholder) may pass, never raw text.
+    if type(source_claim) is not bool:
+        # source_claim="false" used to enable excluding one's own claim
+        # from the recall hold by truthiness, like hard="false" before it.
+        raise ValueError("source_claim must be a bool")
+    if not isinstance(group_expr, str) or not _GROUP_EXPR.match(_plain(group_expr)):
+        raise ValueError("invalid group expression")
+    group_expr = _plain(group_expr)
+    exclude = (" AND ($source_claim_token IS NULL OR fz_rc.token <> $source_claim_token)"
+               if source_claim else "")
+    return ("EXISTS { MATCH (fz_rc:FractalIngestClaim) WHERE fz_rc.group_id = " + group_expr
+            + " AND " + active_recall_claim("fz_rc") + exclude + " }")
+
+
+def ingest_erasure_relation(claim: str = "c", tomb: str = "t") -> str:
+    """Cypher: RELATED, UNRELATED or UNKNOWN, from durable selected sources and event scope.
+
+    Same-group extraction retains its existing revision fence. For a receipt from another
+    group, a newer revision alone is not evidence of dependence. The event's pre-purge
+    footprint includes transitive episode -> entity -> episode lineage. Pending scope or
+    legacy/incomplete metadata cannot prove independence. Never use mutable blocked_groups
+    as evidence: recovery itself writes that property.
+    """
+    c, t = _check_alias(claim), _check_alias(tomb)
+    return f"""(CASE
+        WHEN {t}.revision IS NULL THEN
+            CASE WHEN {c}.recall_receipt_id IS NULL THEN 'UNRELATED' ELSE 'UNKNOWN' END
+        WHEN {c}.group_id = {t}.group_id AND
+             coalesce({c}.erasure_revision,0) < {t}.revision THEN 'RELATED'
+        WHEN {c}.recall_receipt_id IS NULL THEN 'UNRELATED'
+        WHEN {c}.recall_receipt_revision IS NOT NULL AND
+             {t}.revision <= {c}.recall_receipt_revision THEN 'UNRELATED'
+        WHEN any(id IN coalesce({c}.recall_source_ids,[]) WHERE
+                 id = {t}.target_uuid OR id IN coalesce({t}.seed_entities,[])
+                 OR id IN coalesce({t}.seed_edges,[])
+                 OR id IN coalesce({t}.scope_affected_ids,[])) THEN 'RELATED'
+        WHEN {t}.revision > coalesce({c}.erasure_revision,0) AND
+             {c}.group_id IN coalesce({t}.scope_affected_groups,[]) THEN 'RELATED'
+        WHEN coalesce({c}.recall_scope_version,0) <> 1
+             OR {c}.recall_receipt_revision IS NULL
+             OR size(coalesce({c}.recall_source_ids,[])) = 0
+             OR {t}.status IS NULL OR {t}.status = 'PENDING_SCOPE'
+             OR coalesce({t}.scope_relation_version,0) <> 1
+             OR {t}.scope_affected_ids IS NULL OR {t}.scope_affected_groups IS NULL
+             THEN 'UNKNOWN'
+        ELSE 'UNRELATED' END)"""
+
+
+def ingest_crosses_erasure(claim: str = "c", tomb: str = "t") -> str:
+    """Unknown relation keeps the hold; only proven relation permits exposure marks."""
+    return f"({ingest_erasure_relation(claim, tomb)} <> 'UNRELATED')"
+
+# Read side of the same fact (variable names unique: callers bind s/t/r/n/m/e/c/a). While such an attempt
+# exists in a node's group, the group's DERIVED objects (entities, edges, communities, non-original episodes)
+# are held from every reader: the unknown write may have stored text of an erased object in any of them,
+# and nothing can be marked because it is unknown which.
+_UNSETTLED_GROUP = ("EXISTS { MATCH (fz_c:FractalIngestClaim|FractalChatWriteAttempt {group_id:@N.group_id}) "
+                    "WHERE fz_c.state IN ['OPEN','PENDING','RECONCILIATION_REQUIRED'] AND fz_c.late_settled_at IS NULL "
+                    "AND (fz_c:FractalChatWriteAttempt OR fz_c.write_attempted_at IS NOT NULL) "
+                    "AND EXISTS { MATCH (fz_u:FractalErasure) WHERE "
+                    "((fz_c:FractalChatWriteAttempt AND fz_u.revision > coalesce(fz_c.erasure_revision,0)) OR "
+                    "(fz_c:FractalIngestClaim AND " + ingest_crosses_erasure("fz_c", "fz_u") + ")) } }")
+
+
+async def require_group_writable(graphiti, group_id: str) -> None:
+    """Pause model-assisted writes only in groups with unresolved Graphiti-derived objects.
+
+    Those objects would be fed back to the model as candidates by add_episode; hiding
+    them at read time does not help. Other groups are unaffected.
+    """
+    group_id = _clean_id(group_id, "group_id")
+    result = await graphiti.driver.execute_query(
+        "OPTIONAL MATCH (t:FractalErasure) WHERE " + OPEN_TOMBSTONE
+        + " AND $g IN coalesce(t.blocked_groups, [t.group_id]) WITH count(t) AS n RETURN n, "
+        + "EXISTS { MATCH (c:FractalIngestClaim {group_id:$g}) WHERE " + UNSETTLED_INGEST
+        + " AND EXISTS { MATCH (u:FractalErasure) WHERE " + ingest_crosses_erasure("c", "u") + " } }"
+        + " AS ingest_unsettled, "
+        + "EXISTS { MATCH (a:FractalChatWriteAttempt {group_id:$g}) WHERE " + UNSETTLED_CHAT
+        + " AND EXISTS { MATCH (u:FractalErasure) WHERE u.revision > coalesce(a.erasure_revision,0) } }"
+        + " AS chat_unsettled, " + recall_group_hold("$g") + " AS recall_unsettled",
+        g=group_id,
+    )
+    row = _single_row(result, "write restriction state")
+    n = _row_get(row, "n")
+    flags = {k: _row_get(row, k)
+             for k in ("recall_unsettled", "ingest_unsettled", "chat_unsettled")}
+    if (not _valid_revision(n)
+            or any(type(v) is not bool for v in flags.values())):
+        raise RuntimeError("invalid write restriction state")
+    if flags["recall_unsettled"]:
+        raise GroupWriteRestricted(
+            f"group {group_id!r}: a receipt-derived write is not yet confirmed or reconciled")
+    if flags["ingest_unsettled"] or flags["chat_unsettled"]:
+        raise GroupWriteRestricted(
+            f"group {group_id!r}: a write whose outcome is unknown crossed an erasure; it must be settled "
+            "(core.settlement.settle_unsettled_write) before model-assisted writes resume")
+    if n > 0:
+        raise GroupWriteRestricted(
+            f"group {group_id!r} has derived objects of an erasure that are not yet rebuilt or cleared")
+
+
+async def live_previous_episode_uuids(graphiti, group_id: str, reference_time, limit: int = 10) -> list[str] | None:
+    """The previous-episode window for add_episode without erased/quarantined episodes.
+
+    Graphiti's default window ignores Fractal's deletion state. Returns None (use Graphiti's
+    default) when the group has no tombstone, so unaffected groups behave exactly as before.
+    """
+    group_id = _clean_id(group_id, "group_id")
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("limit must be an int between 1 and 1000")
+    if isinstance(reference_time, datetime):
+        field = lambda name: getattr(datetime, name).__get__(reference_time)  # noqa: E731
+        reference_time = datetime(field("year"), field("month"), field("day"), field("hour"),
+                                  field("minute"), field("second"), field("microsecond"),
+                                  tzinfo=field("tzinfo"), fold=field("fold"))
+    elif isinstance(reference_time, str):
+        reference_time = _plain(reference_time)
+        if len(reference_time) > 128:
+            raise ValueError("reference_time is too long")
+        try:
+            datetime.fromisoformat(reference_time)
+        except ValueError:
+            # Garbage used to reach the driver verbatim and surface as a
+            # raw driver error; refuse it here, inertly.
+            raise ValueError("reference_time must be an ISO datetime") from None
+    elif reference_time is not None:
+        raise ValueError("reference_time must be a datetime, ISO string or None")
+    has = await graphiti.driver.execute_query(
+        "OPTIONAL MATCH (t:FractalErasure {group_id:$g}) WITH count(t) AS n "
+        "RETURN n + CASE WHEN EXISTS { MATCH (e:Episodic {group_id:$g}) "
+        "WHERE coalesce(e.deleted,false) OR coalesce(e.erasure_quarantined,false) "
+        "OR size(coalesce(e.erasure_quarantine,[])) > 0 } THEN 1 ELSE 0 END AS n", g=group_id)
+    n = _row_get(_single_row(has, "previous episode state"), "n")
+    if not _valid_revision(n):
+        raise RuntimeError("invalid previous episode state")
+    if n == 0:
+        return None
+    rows = await graphiti.driver.execute_query(
+        """
+        MATCH (e:Episodic {group_id:$g})
+        WHERE e.valid_at <= $ref AND """ + visible_node("e") + """
+        RETURN e.uuid AS uuid ORDER BY e.valid_at DESC LIMIT $limit
+        """,
+        g=group_id, ref=reference_time, limit=limit,
+    )
+    records = _plain_seq(getattr(rows, "records", None))
+    if records is None or len(records) > limit:
+        raise RuntimeError("invalid previous episode window")
+    uuids = []
+    for record in records:
+        try:
+            uuid = _clean_id(_row_get(record, "uuid"), "episode uuid")
+        except ValueError:
+            raise RuntimeError("invalid previous episode window") from None
+        if uuid in uuids:
+            # A duplicated episode identity in the window is ambiguous:
+            # feeding it twice to add_episode double-counts one episode.
+            raise RuntimeError("invalid previous episode window")
+        uuids.append(uuid)
+    return list(reversed(uuids))
+
+
+async def _content_hashes(graphiti, uuid: str) -> list[str]:
+    result = await graphiti.driver.execute_query(
+        "MATCH (n:Episodic {uuid:$u}) RETURN coalesce(n.content, n.episode_body, '') AS c", u=uuid)
+    records = _plain_seq(getattr(result, "records", None))
+    if records is None or len(records) > 1:
+        raise RuntimeError("invalid erasure content observation")
+    if not records:
+        return []
+    content = _row_get(records[0], "c")
+    if not isinstance(content, str):
+        # Unknown erased text must not hash to "nothing to contain".
+        raise RuntimeError("invalid erasure content observation")
+    return token_hashes(content)
+
+
+_NEW_EVENT = LOCK_ERASURE_CONTROL + """
+        MATCH (n {uuid:$uuid})
+        WITH gate,collect(n) AS targets
+        WHERE size(targets)=1
+        WITH gate,targets[0] AS n
+        WHERE NOT (coalesce(n.deleted,false)=true
+                   AND EXISTS { MATCH (:FractalErasure {target_uuid:$uuid}) })
+        OPTIONAL MATCH (n)-[:MENTIONS]->(m:Entity)
+        WITH gate,n,collect(DISTINCT m.uuid) AS mentioned
+        OPTIONAL MATCH ()-[r:RELATES_TO]->()
+          WHERE r.group_id = n.group_id
+            AND (n.uuid IN coalesce(r.episodes,[]) OR r.uuid IN coalesce(n.entity_edges,[]))
+        WITH gate,n,mentioned,collect(DISTINCT r.uuid) AS edges
+        MERGE (t:FractalErasure {target_uuid:$uuid})
+        ON CREATE SET t.event_id=$event_id, t.created_at=$ts, t.group_id=n.group_id, t.mode=$mode,
+            t.status='PENDING_SCOPE', t.target_label=head(labels(n)), t.valid_at=toString(n.valid_at),
+            t.seed_entities=mentioned, t.seed_edges=edges, t.token_hashes=$hashes,
+            t.blocked_groups=[n.group_id], t.erased_at=$ts, t.revision=coalesce(gate.revision,0)+1,
+            gate.revision=coalesce(gate.revision,0)+1
+        WITH n,gate,t,(t.event_id=$event_id) AS fresh
+        OPTIONAL MATCH (run:TaskRun)-[]->(n)
+        WITH n,gate,t,fresh,collect(DISTINCT run) AS runs
+        FOREACH (run IN runs | SET run.erasure_quarantined=true)
+        FOREACH (_ IN CASE WHEN $hard THEN [1] ELSE [] END | SET t.hard_deleted_at=coalesce(t.hard_deleted_at,$ts))
+        FOREACH (_ IN CASE WHEN $hard THEN [] ELSE [1] END | SET n.deleted=true, n.deleted_at=coalesce(n.deleted_at,$ts))
+        WITH n,gate,t,fresh,$hard AS hard
+        WITH n,gate,t,fresh,hard,t.event_id AS event_id,t.revision AS event_revision,
+             gate.revision AS database_revision,t.mode AS event_mode,t.status AS event_status
+        FOREACH (_ IN CASE WHEN hard THEN [1] ELSE [] END | DETACH DELETE n)
+        RETURN fresh,event_id,event_revision,database_revision,event_mode,event_status
+        """
+
+# Already erased (soft flag or physically gone): read the event, upgrade soft->hard when asked.
+_KNOWN_EVENT = LOCK_ERASURE_CONTROL + """
+        OPTIONAL MATCH (n {uuid:$uuid})
+        WITH gate,collect(n) AS targets
+        OPTIONAL MATCH (t:FractalErasure {target_uuid:$uuid})
+        WITH gate,targets,t,($hard AND t IS NOT NULL AND size(targets)=1) AS upgrade
+        FOREACH (_ IN CASE WHEN upgrade THEN [1] ELSE [] END |
+                 SET t.hard_deleted_at=coalesce(t.hard_deleted_at,$ts))
+        FOREACH (x IN CASE WHEN upgrade THEN targets ELSE [] END | DETACH DELETE x)
+        RETURN t IS NOT NULL AS known, upgrade, size(targets) AS present, t.event_id AS event_id,
+               t.revision AS event_revision, gate.revision AS database_revision,
+               t.mode AS event_mode, t.status AS event_status
+        """
+
+
+_EVENT_STATUS = re.compile(r"[A-Z][A-Z_]{0,31}\Z")
+
+
+def _event_fields(row) -> dict:
+    """Validated identity/revision/mode/status of an erasure event row.
+
+    A forged row (fresh="false", event_id with a newline, revision "x")
+    used to be attested verbatim and even drove scope_erasure; the result
+    of an erasure is evidence, so every field is checked before use.
+    """
+    event_id = _row_get(row, "event_id")
+    if event_id is not None:
+        try:
+            event_id = _clean_id(event_id, "event_id")
+        except ValueError:
+            raise RuntimeError("invalid erasure event observation") from None
+    event_revision = _row_get(row, "event_revision")
+    database_revision = _row_get(row, "database_revision")
+    if event_revision is not None and not _valid_revision(event_revision):
+        raise RuntimeError("invalid erasure event observation")
+    if not _valid_revision(database_revision):
+        raise RuntimeError("invalid erasure event observation")
+    event_mode = _row_get(row, "event_mode")
+    if event_mode is not None:
+        if not isinstance(event_mode, str) or _plain(event_mode) not in ("soft", "hard"):
+            raise RuntimeError("invalid erasure event observation")
+        event_mode = _plain(event_mode)
+    event_status = _row_get(row, "event_status")
+    if event_status is not None:
+        if not isinstance(event_status, str) or not _EVENT_STATUS.match(_plain(event_status)):
+            raise RuntimeError("invalid erasure event observation")
+        event_status = _plain(event_status)
+    return {"event_id": event_id, "event_revision": event_revision,
+            "database_revision": database_revision,
+            "event_mode": event_mode, "event_status": event_status}
+
+
+async def erase_node(graphiti, *, uuid: str, hard: bool = False) -> dict:
+    """Caller enforces permission. Idempotent per target UUID.
+
+    Phase 1 is one lock-serialized statement: the first request creates the event (tombstone with
+    the lineage seed, event_id and event revision fixed ON CREATE, one database-revision bump) and
+    performs the requested mode. Every later request - concurrent, after the area was rebuilt, after
+    the node was physically deleted - finds that event and never rewrites its identity, seed or
+    status. A hard request after a soft one deletes the node physically and records
+    ``hard_deleted_at``; it does not reopen the event or bump any revision.
+    Phase 2 (core.erasure_scope.scope_erasure) is run only by the creating request; if the process
+    dies in between, the group stays held (PENDING_SCOPE) and scope_pending_erasures() finishes it.
+
+    The result separates ``event_revision`` (database revision at which this event was created,
+    fixed) from ``database_revision`` (current, global) and states ``performed_mode`` - what this
+    call actually did: "soft", "hard" or "none" (``requested_mode`` is what was asked)."""
+    uuid = _clean_id(uuid, "uuid")
+    if type(hard) is not bool:
+        # hard="false"/1/object() used to arm a physical delete by truthiness.
+        raise ValueError("hard must be a bool")
+    await ensure_erasure_constraints(graphiti)
+    hashes = await _content_hashes(graphiti, uuid)
+    mode = "hard" if hard else "soft"
+    ts = datetime.now(timezone.utc).isoformat()
+    out = {"found": False, "deleted": False, "requested_mode": mode, "performed_mode": "none",
+           "mode": "none", "idempotent_repeat": False, "event_id": None, "event_revision": None,
+           "erasure_revision": None, "database_revision": None, "event_mode": None,
+           "event_status": None, "node_state": "absent", "area": None}
+    event_id = str(uuid4())
+    result = await graphiti.driver.execute_query(
+        _NEW_EVENT, uuid=uuid, ts=ts, mode=mode, event_id=event_id, hashes=hashes, hard=hard)
+    records = _records(result, "erasure event")
+    if len(records) == 1:
+        row = records[0]
+        fresh = _row_get(row, "fresh")
+        if type(fresh) is not bool:
+            raise RuntimeError("invalid erasure event observation")
+        fields = _event_fields(row)
+        if fresh and fields["event_id"] is None:
+            raise RuntimeError("invalid erasure event observation")
+        out.update(found=True, deleted=True, performed_mode=mode, mode=mode,
+                   idempotent_repeat=not fresh,
+                   erasure_revision=fields["event_revision"],
+                   node_state="absent" if hard else "soft", **fields)
+        if fresh:
+            from core.erasure_scope import scope_erasure
+            area = await scope_erasure(graphiti, fields["event_id"])
+            if not isinstance(area, dict):
+                raise RuntimeError("invalid erasure scope observation")
+            out["area"] = area
+            status = dict.get(area, "status")
+            if isinstance(status, str) and _EVENT_STATUS.match(_plain(status)):
+                out["event_status"] = _plain(status)
+        return out
+    result = await graphiti.driver.execute_query(_KNOWN_EVENT, uuid=uuid, ts=ts, hard=hard)
+    records = _records(result, "erasure event")
+    if len(records) != 1:
+        return out
+    row = records[0]
+    known, upgrade, present = (_row_get(row, "known"), _row_get(row, "upgrade"),
+                               _row_get(row, "present"))
+    if type(known) is not bool or type(upgrade) is not bool \
+            or not _valid_revision(present):
+        raise RuntimeError("invalid erasure event observation")
+    if not known:
+        return out
+    fields = _event_fields(row)
+    performed = "hard" if upgrade else "none"
+    out.update(found=True, deleted=True, performed_mode=performed, mode=performed,
+               idempotent_repeat=True,
+               erasure_revision=fields["event_revision"],
+               node_state="absent" if (upgrade or not present) else "soft", **fields)
+    return out
+
+
+async def quarantine_unconfirmed_episode(graphiti, episode_uuid: str) -> None:
+    """Monotonic isolation of an exact known upstream write; no auto-repair."""
+    episode_uuid = _clean_id(episode_uuid, "episode_uuid")
+    await graphiti.driver.execute_query(
+        "MATCH (e:Episodic {uuid:$uuid}) SET e.erasure_quarantined=true",
+        uuid=episode_uuid,
+    )
+
+
+_CANDIDATE_KINDS = {"episode", "entity", "edge", "community"}
+_INVALID_CANDIDATE = ("", "", "")
+
+
+def candidate_key(item: dict) -> tuple[str, str, str]:
+    """Clean identity, or a sentinel that admission never returns.
+
+    Dirty identity (missing/unhashable/padded/invisible) used to crash search
+    or mint a look-alike key; now it simply cannot be admitted.
+    """
+    if not isinstance(item, dict):
+        return _INVALID_CANDIDATE
+    # Base-class get and plain comparison: a dict/str subclass must not
+    # forge the identity that admission then attests.
+    raw_kind, raw_uuid, raw_group = (dict.get(item, "type"), dict.get(item, "uuid"),
+                                     dict.get(item, "group_id"))
+    try:
+        kind = _clean_id(raw_kind, "type")
+        uuid = _clean_id(raw_uuid, "uuid")
+        group_id = _clean_id(raw_group, "group_id")
+    except ValueError:
+        return _INVALID_CANDIDATE
+    if (kind not in _CANDIDATE_KINDS or _plain(raw_kind) != kind
+            or _plain(raw_uuid) != uuid or _plain(raw_group) != group_id):
+        return _INVALID_CANDIDATE
+    return kind, uuid, group_id
+
+
+def _utf8_encodable(value: str) -> bool:
+    try:
+        str.encode(value, "utf-8")
+    except UnicodeEncodeError:
+        return False  # lone surrogates crashed the driver encode raw
+    return True
+
+
+RAW_TEXT = "_raw_text"   # key under which search code carries the text exactly as Graphiti returned it
+
+
+async def admit_search_candidates(graphiti, candidates: list[dict]) -> set[tuple[str, str, str]]:
+    """Check durable identity, erasure state and freshness of text, after Graphiti search, before ranking.
+
+    One batched statement; the order matters. First identity: exactly one VISIBLE object of that type, uuid and
+    group must exist (two are ambiguous and rejected, whatever their text). Only then is the text compared. A candidate that carries ``_raw_text`` = [t1, t2] (the text Graphiti returned,
+    BEFORE any truncation for display) is admitted only if the same fields in Neo4j are still exactly equal:
+    episode content; entity name+summary; edge fact+name; community name+summary. If the text changed after the
+    search, the candidate is excluded: its relevance score was computed for the old text and must not pass to a
+    new one. Candidates without ``_raw_text`` are checked for identity and erasure state only.
+    """
+    candidates = _plain_seq(candidates)
+    if candidates is None:
+        raise ValueError("candidates must be a list")
+    if len(candidates) > 10_000:
+        raise ValueError("too many candidates")
+    if not candidates:
+        return set()
+    by_key: dict[tuple[str, str, str], list | None] = {}
+    conflicted: set[tuple[str, str, str]] = set()
+    raw_budget = 32_000_000  # aggregate freshness-proof text sent to the driver
+    for item in candidates:
+        key = candidate_key(item)
+        if key == _INVALID_CANDIDATE:
+            continue
+        raw = dict.get(item, RAW_TEXT)
+        raw_parts = _plain_seq(raw) if raw is not None else None
+        if raw is None:
+            value = None
+        elif (raw_parts is not None and len(raw_parts) == 2
+              and all(isinstance(part, str) for part in raw_parts)
+              and all(_utf8_encodable(part) for part in raw_parts)
+              and sum(str.__len__(part) for part in raw_parts) <= 16_000_000
+              and sum(str.__len__(part) for part in raw_parts) <= raw_budget):
+            value = [_plain(part) for part in raw_parts]
+            raw_budget -= sum(len(part) for part in value)
+        else:
+            # A string raw used to split into [first, second] characters and a
+            # short list crashed; malformed freshness proof excludes the item.
+            conflicted.add(key)
+            by_key.pop(key, None)
+            continue
+        if key in by_key and by_key[key] != value:
+            # Duplicate keys with different freshness proof: last-wins used to
+            # drop the checked copy. Ambiguous identity is not admitted.
+            conflicted.add(key)
+            by_key.pop(key, None)
+        elif key not in conflicted:
+            by_key[key] = value
+    if not by_key:
+        return set()
+    keys = set(by_key)
+    rows = [{"kind": kind, "uuid": uuid, "group_id": group,
+             "check": by_key[(kind, uuid, group)] is not None,
+             "t1": (by_key[(kind, uuid, group)] or ["", ""])[0],
+             "t2": (by_key[(kind, uuid, group)] or ["", ""])[1]} for kind, uuid, group in sorted(keys)]
+    result = await graphiti.driver.execute_query(
+        """
+        UNWIND $candidates AS candidate
+        CALL (candidate) {
+            MATCH (n:Episodic {uuid:candidate.uuid})
+            WHERE candidate.kind='episode' AND n.group_id=candidate.group_id AND """ + visible_node("n") + """
+            RETURN n.uuid AS uuid, coalesce(n.content, n.summary, '') AS d1, '' AS d2
+            UNION ALL
+            MATCH (n:Entity {uuid:candidate.uuid})
+            WHERE candidate.kind='entity' AND n.group_id=candidate.group_id AND """ + visible_node("n") + """
+            RETURN n.uuid AS uuid, coalesce(n.name,'') AS d1, coalesce(n.summary,'') AS d2
+            UNION ALL
+            MATCH (n:Community {uuid:candidate.uuid})
+            WHERE candidate.kind='community' AND n.group_id=candidate.group_id AND """ + visible_node("n") + """
+            RETURN n.uuid AS uuid, coalesce(n.name,'') AS d1, coalesce(n.summary,'') AS d2
+            UNION ALL
+            MATCH (s:Entity)-[r:RELATES_TO]->(t:Entity)
+            WHERE candidate.kind='edge' AND r.uuid=candidate.uuid
+              AND r.group_id=candidate.group_id
+              AND s.group_id=candidate.group_id AND t.group_id=candidate.group_id
+              AND """ + visible_edge("r", "s", "t") + """
+            RETURN r.uuid AS uuid, coalesce(r.fact,'') AS d1, coalesce(r.name,'') AS d2
+        }
+        WITH candidate, count(uuid) AS matches, head(collect(d1)) AS d1, head(collect(d2)) AS d2
+        WHERE matches=1 AND (NOT candidate.check OR (d1 = candidate.t1 AND d2 = candidate.t2))
+        RETURN candidate.kind AS kind, candidate.uuid AS uuid, candidate.group_id AS group_id
+        """,
+        candidates=rows,
+    )
+    admitted = set()
+    for row in _records(result, "candidate admission"):
+        key = candidate_key({"type": _row_get(row, "kind"), "uuid": _row_get(row, "uuid"),
+                             "group_id": _row_get(row, "group_id")})
+        if key != _INVALID_CANDIDATE:
+            admitted.add(key)
+    return admitted & keys

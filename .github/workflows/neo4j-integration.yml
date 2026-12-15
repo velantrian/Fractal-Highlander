@@ -1,0 +1,92 @@
+name: Neo4j Integration
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  neo4j-operational-contracts:
+    runs-on: ubuntu-latest
+    # No service container and no NEO4J_* here: scripts/test_neo4j.py starts
+    # disposable containers with random credentials and a per-run marker, the
+    # same admission path as `make test-integration` on a developer machine.
+    env:
+      FRACTAL_TEST_NEO4J_IMAGE: neo4j:5.26.29-community
+    steps:
+      - name: Checkout exact validation target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Verify exact validation target
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "$EXPECTED_SHA" || {
+            echo "expected $EXPECTED_SHA but checked out $ACTUAL_SHA"
+            exit 2
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            constraints-ci.txt
+
+      - name: Install reviewed dependency environment
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -c constraints-ci.txt -r requirements.txt
+          python -m pip check
+
+      - name: Compile integration surface
+        run: |
+          python -m compileall -q core tests/integration tests/isolation tests/support tests/e2e scripts/test_neo4j.py
+
+      - name: Prepare comparison trees (main and PR #54 original head, read-only)
+        run: |
+          git worktree add --detach /tmp/scenario-main 92dfabd93d114ae1972c2dc9aca4219515c7da9b
+          git worktree add --detach /tmp/scenario-pr54 698239b3cceb9f87b99b731c48300532cb9f22e9
+
+      - name: Live Neo4j contracts and PR #54 scenarios A-D on admitted disposable databases, then decoy rejection
+        env:
+          FRACTAL_SCENARIO_MAIN_ROOT: /tmp/scenario-main
+          FRACTAL_SCENARIO_PR54_ROOT: /tmp/scenario-pr54
+        run: |
+          python scripts/test_neo4j.py acceptance \
+            --target tests/integration/test_neo4j_operational_contracts.py \
+            --target tests/integration/test_pr54_scenario_a.py \
+            --target tests/integration/test_pr54_scenario_b.py \
+            --target tests/integration/test_pr54_scenario_c.py \
+            --target tests/integration/test_pr54_scenario_d.py \
+            --target tests/integration/test_pr54_quarantine_prototype.py \
+            --target tests/integration/test_variant_b_vertical.py \
+            --target tests/integration/test_variant_b_dry_run.py \
+            --target tests/integration/test_variant_b_evidence.py \
+            --target tests/integration/test_variant_b_rebuild_cases.py \
+            --target tests/integration/test_ingest_claim_lifecycle.py \
+            --target tests/integration/test_erasure_idempotency.py \
+            --target tests/integration/test_atomic_event_close.py \
+            --target tests/integration/test_ambiguous_late_write.py \
+            --target tests/integration/test_manual_settlement.py \
+            --target tests/integration/test_chat_answer_gate.py \
+            --target tests/integration/test_d2_fresh_text.py \
+            --target tests/integration/test_mcp_lineage_base.py \
+            --target tests/integration/test_mcp_lineage.py
+
+      - name: Provider E2E admission on the connection Graphiti uses (no provider key), then decoy rejection
+        # The provider round trip itself is skipped here (no OPENAI_API_KEY); it runs only in the
+        # opt-in Provider E2E workflow, on the same admission path.
+        run: |
+          python scripts/test_neo4j.py acceptance \
+            --target tests/e2e/test_provider_backed_memory_e2e.py

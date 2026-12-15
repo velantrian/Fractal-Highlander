@@ -1,0 +1,261 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" role="img" aria-labelledby="title desc">
+  <title id="title">Fractal Highlander — Caucasian mountain village landscape</title>
+  <desc id="desc">An original storybook landscape with snow-capped Caucasus mountains, a stone village and watchtower, a great tree, a clear spring and stream, a highlander warrior, a craftsman at an anvil, and children on a mountain path.</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8ec9e8"/>
+      <stop offset="0.45" stop-color="#cfe8ef"/>
+      <stop offset="0.78" stop-color="#f7dfae"/>
+      <stop offset="1" stop-color="#f4c98b"/>
+    </linearGradient>
+    <linearGradient id="farMountain" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7d91b8"/>
+      <stop offset="1" stop-color="#536b91"/>
+    </linearGradient>
+    <linearGradient id="nearMountain" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f7d78"/>
+      <stop offset="1" stop-color="#2f5d55"/>
+    </linearGradient>
+    <linearGradient id="meadow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8fbf6f"/>
+      <stop offset="0.55" stop-color="#5f9d5b"/>
+      <stop offset="1" stop-color="#356b49"/>
+    </linearGradient>
+    <linearGradient id="stream" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#d9fbff"/>
+      <stop offset="0.45" stop-color="#73c7dc"/>
+      <stop offset="1" stop-color="#2d7fa8"/>
+    </linearGradient>
+    <radialGradient id="sunGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff6bd" stop-opacity="0.95"/>
+      <stop offset="0.45" stop-color="#ffe49a" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffe49a" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#17372f" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Sky, sun and birds -->
+  <rect width="1600" height="900" fill="url(#sky)"/>
+  <circle cx="1285" cy="145" r="190" fill="url(#sunGlow)"/>
+  <circle cx="1285" cy="145" r="58" fill="#fff0a8"/>
+  <g fill="#ffffff" opacity="0.78">
+    <ellipse cx="250" cy="130" rx="118" ry="30"/>
+    <ellipse cx="330" cy="112" rx="82" ry="38"/>
+    <ellipse cx="760" cy="92" rx="105" ry="26"/>
+    <ellipse cx="835" cy="78" rx="70" ry="32"/>
+    <ellipse cx="1120" cy="205" rx="92" ry="24"/>
+  </g>
+  <g fill="none" stroke="#31566b" stroke-width="5" stroke-linecap="round" opacity="0.75">
+    <path d="M470 150 q18-18 36 0 q18-18 36 0"/>
+    <path d="M585 190 q14-14 28 0 q14-14 28 0"/>
+    <path d="M1015 120 q15-15 30 0 q15-15 30 0"/>
+  </g>
+
+  <!-- Distant snow-capped Caucasus ridge -->
+  <path d="M0 470 L130 285 L245 390 L390 190 L535 385 L670 230 L805 405 L940 175 L1100 390 L1245 245 L1390 405 L1510 300 L1600 385 L1600 650 L0 650 Z" fill="url(#farMountain)"/>
+  <g fill="#f7fbff" opacity="0.96">
+    <path d="M390 190 L445 265 L415 250 L390 282 L362 248 L338 268 Z"/>
+    <path d="M940 175 L1002 258 L968 240 L940 278 L910 238 L878 260 Z"/>
+    <path d="M670 230 L716 292 L688 278 L668 306 L646 276 L626 292 Z"/>
+    <path d="M1245 245 L1292 308 L1264 294 L1244 322 L1222 292 L1202 308 Z"/>
+    <path d="M130 285 L174 342 L146 330 L128 356 L108 328 L88 342 Z"/>
+  </g>
+  <g fill="none" stroke="#ffffff" stroke-width="4" opacity="0.28">
+    <path d="M390 282 L350 390 M940 278 L900 410 M670 306 L640 405 M1245 322 L1215 420"/>
+  </g>
+
+  <!-- Middle ridges and pine slopes -->
+  <path d="M0 585 L180 420 L355 545 L540 405 L735 560 L930 430 L1135 565 L1320 445 L1600 590 L1600 900 L0 900 Z" fill="url(#nearMountain)"/>
+  <path d="M0 690 C210 585 390 625 585 690 C800 760 1010 640 1225 690 C1380 725 1490 690 1600 650 L1600 900 L0 900 Z" fill="url(#meadow)"/>
+
+  <!-- Pine forest silhouettes -->
+  <g fill="#214f45">
+    <path d="M70 610 l28-78 28 78 h-18 l24 48 h-68 l24-48z"/>
+    <path d="M145 635 l24-66 24 66 h-15 l20 40 h-58 l20-40z"/>
+    <path d="M1390 620 l30-84 30 84 h-19 l25 50 h-72 l25-50z"/>
+    <path d="M1475 650 l24-68 24 68 h-15 l20 42 h-58 l20-42z"/>
+    <path d="M1210 600 l22-62 22 62 h-14 l18 36 h-52 l18-36z"/>
+    <path d="M300 590 l21-58 21 58 h-13 l17 34 h-50 l17-34z"/>
+  </g>
+
+  <!-- Terraced stone village and watchtower -->
+  <g filter="url(#softShadow)">
+    <path d="M150 650 L650 650 L700 705 L105 705 Z" fill="#7a6a55"/>
+    <path d="M120 705 L720 705 L770 760 L75 760 Z" fill="#665842"/>
+    <!-- Watchtower -->
+    <path d="M238 650 L252 405 L340 405 L354 650 Z" fill="#b49a76"/>
+    <path d="M238 650 L252 405 L292 405 L292 650 Z" fill="#c9b18c"/>
+    <path d="M232 408 L296 350 L360 408 L340 408 L340 382 L252 382 L252 408 Z" fill="#6f5138"/>
+    <rect x="282" y="438" width="28" height="48" rx="13" fill="#2e3b3a"/>
+    <rect x="282" y="528" width="28" height="42" rx="13" fill="#2e3b3a"/>
+    <path d="M252 470 H340 M248 555 H346" stroke="#8a7357" stroke-width="5"/>
+    <!-- Houses -->
+    <g>
+      <rect x="390" y="555" width="150" height="98" fill="#c8ad84"/>
+      <path d="M372 558 L465 492 L558 558 Z" fill="#7a4b32"/>
+      <rect x="445" y="592" width="38" height="61" rx="17" fill="#4b3426"/>
+      <rect x="405" y="580" width="28" height="30" fill="#ffe6a3"/>
+      <rect x="500" y="580" width="28" height="30" fill="#ffe6a3"/>
+    </g>
+    <g>
+      <rect x="565" y="585" width="118" height="72" fill="#b99b72"/>
+      <path d="M550 588 L624 535 L698 588 Z" fill="#68402d"/>
+      <rect x="606" y="612" width="32" height="45" rx="14" fill="#453023"/>
+      <rect x="580" y="602" width="22" height="24" fill="#ffe6a3"/>
+      <rect x="650" y="602" width="22" height="24" fill="#ffe6a3"/>
+    </g>
+    <g>
+      <rect x="105" y="585" width="112" height="70" fill="#c2a37c"/>
+      <path d="M92 588 L161 538 L230 588 Z" fill="#74462f"/>
+      <rect x="146" y="612" width="30" height="43" rx="13" fill="#453023"/>
+      <rect x="118" y="602" width="21" height="23" fill="#ffe6a3"/>
+      <rect x="184" y="602" width="21" height="23" fill="#ffe6a3"/>
+    </g>
+    <!-- Warm hearth smoke -->
+    <path d="M505 500 C485 465 525 445 505 408 C490 380 515 360 502 332" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" opacity="0.55"/>
+  </g>
+
+  <!-- Great tree: roots, trunk and broad crown -->
+  <g filter="url(#softShadow)">
+    <path d="M1248 790 C1258 700 1245 625 1218 545 L1275 530 C1268 625 1285 705 1318 790 Z" fill="#5b3d28"/>
+    <path d="M1250 610 C1160 565 1095 545 1018 552 M1262 585 C1335 520 1410 495 1490 500 M1255 555 C1215 475 1160 435 1085 420 M1270 545 C1325 465 1390 425 1465 415" fill="none" stroke="#5b3d28" stroke-width="25" stroke-linecap="round"/>
+    <path d="M1248 790 C1185 815 1115 820 1045 805 M1305 790 C1370 818 1445 820 1515 800 M1278 795 C1275 835 1262 862 1235 885" fill="none" stroke="#4a3120" stroke-width="17" stroke-linecap="round"/>
+    <g fill="#2f7a4d">
+      <circle cx="1060" cy="470" r="92"/>
+      <circle cx="1165" cy="410" r="112"/>
+      <circle cx="1290" cy="390" r="125"/>
+      <circle cx="1415" cy="430" r="108"/>
+      <circle cx="1490" cy="505" r="82"/>
+      <circle cx="985" cy="545" r="66"/>
+    </g>
+    <g fill="#4b9a5b" opacity="0.9">
+      <circle cx="1125" cy="450" r="72"/>
+      <circle cx="1255" cy="425" r="82"/>
+      <circle cx="1380" cy="465" r="70"/>
+      <circle cx="1190" cy="520" r="62"/>
+      <circle cx="1340" cy="525" r="58"/>
+    </g>
+    <g fill="#f3c969">
+      <circle cx="1085" cy="455" r="7"/><circle cx="1185" cy="405" r="7"/><circle cx="1285" cy="450" r="7"/>
+      <circle cx="1395" cy="430" r="7"/><circle cx="1460" cy="505" r="7"/><circle cx="1215" cy="520" r="7"/>
+    </g>
+  </g>
+
+  <!-- Spring, rocks and stream -->
+  <g>
+    <ellipse cx="835" cy="735" rx="150" ry="48" fill="#9b8b74"/>
+    <ellipse cx="835" cy="724" rx="112" ry="34" fill="url(#stream)"/>
+    <path d="M790 742 C735 785 790 810 725 850 C680 878 690 895 660 900 L900 900 C855 865 925 835 875 792 C845 766 875 750 858 728 C835 752 812 752 790 742 Z" fill="url(#stream)"/>
+    <path d="M805 760 C770 792 805 812 765 845 M850 780 C885 810 845 835 875 865" fill="none" stroke="#eaffff" stroke-width="7" stroke-linecap="round" opacity="0.8"/>
+    <g fill="#7d7468">
+      <path d="M690 730 l55-38 48 38-25 28h-58z"/>
+      <path d="M910 728 l58-42 52 44-30 26h-58z"/>
+      <path d="M745 705 l38-28 38 28-18 22h-42z"/>
+    </g>
+    <g fill="#ffffff">
+      <circle cx="792" cy="718" r="5"/><circle cx="835" cy="708" r="6"/><circle cx="878" cy="720" r="5"/>
+      <path d="M835 675 l7 20 20 7-20 7-7 20-7-20-20-7 20-7z"/>
+    </g>
+  </g>
+
+  <!-- Winding path through the village meadow -->
+  <path d="M355 900 C430 825 390 790 500 745 C610 700 650 735 760 700" fill="none" stroke="#d9bd8a" stroke-width="42" stroke-linecap="round" opacity="0.9"/>
+  <path d="M355 900 C430 825 390 790 500 745 C610 700 650 735 760 700" fill="none" stroke="#f0d7a4" stroke-width="18" stroke-linecap="round" opacity="0.9"/>
+
+  <!-- Highlander warrior in burka and papakha, with staff and kindjal -->
+  <g filter="url(#softShadow)">
+    <ellipse cx="455" cy="842" rx="78" ry="16" fill="#17372f" opacity="0.28"/>
+    <path d="M455 590 C405 650 392 748 382 838 L528 838 C518 748 505 650 455 590 Z" fill="#334f4a"/>
+    <path d="M455 590 C430 665 425 752 430 838 L528 838 C518 748 505 650 455 590 Z" fill="#42665e"/>
+    <path d="M405 650 C455 690 505 690 505 650 L518 838 L392 838 Z" fill="#2b443f" opacity="0.55"/>
+    <circle cx="455" cy="562" r="34" fill="#b9825f"/>
+    <path d="M414 548 L426 492 L484 492 L496 548 C470 532 440 532 414 548 Z" fill="#2f2b28"/>
+    <path d="M426 492 C445 472 465 472 484 492" fill="#45403a"/>
+    <path d="M428 590 L455 650 L482 590 L470 838 L440 838 Z" fill="#243b37"/>
+    <rect x="420" y="690" width="70" height="18" rx="8" fill="#7a4b32"/>
+    <circle cx="455" cy="699" r="10" fill="#e8c46a"/>
+    <!-- Kindjal at the belt -->
+    <path d="M488 700 L545 760 L528 772 L474 716 Z" fill="#d9e2e5"/>
+    <path d="M474 690 L496 704 L482 720 L460 706 Z" fill="#3a2a20"/>
+    <!-- Staff -->
+    <path d="M548 575 L575 845" stroke="#5b3d28" stroke-width="13" stroke-linecap="round"/>
+    <circle cx="546" cy="570" r="13" fill="#7a4b32"/>
+    <path d="M500 635 C525 610 540 592 546 572" fill="none" stroke="#334f4a" stroke-width="25" stroke-linecap="round"/>
+    <path d="M412 838 h48 l8 24 h-66z M462 838 h48 l16 24h-72z" fill="#2b211b"/>
+  </g>
+
+  <!-- Craftsman at an anvil -->
+  <g filter="url(#softShadow)">
+    <ellipse cx="690" cy="845" rx="105" ry="17" fill="#17372f" opacity="0.28"/>
+    <!-- Anvil and workbench -->
+    <path d="M735 760 h105 l-28 28 h-38 l12 48 h-58 l12-48 h-38z" fill="#46545c"/>
+    <rect x="728" y="836" width="92" height="20" rx="6" fill="#5b3d28"/>
+    <path d="M760 748 l52-18 8 18-48 16z" fill="#f0a24a"/>
+    <g fill="#ffd166">
+      <circle cx="825" cy="725" r="5"/><circle cx="850" cy="742" r="4"/><circle cx="812" cy="700" r="4"/>
+      <path d="M832 690 l5 15 15 5-15 5-5 15-5-15-15-5 15-5z"/>
+    </g>
+    <!-- Figure -->
+    <path d="M650 650 C625 715 620 780 628 842 L712 842 C712 770 700 705 678 650 Z" fill="#6d4c36"/>
+    <path d="M640 675 L700 675 L708 842 L632 842 Z" fill="#8a6847"/>
+    <circle cx="666" cy="618" r="32" fill="#a97452"/>
+    <path d="M632 606 C640 570 692 570 700 606 C678 592 654 592 632 606 Z" fill="#3b332d"/>
+    <path d="M690 680 C730 650 758 618 772 580" fill="none" stroke="#6d4c36" stroke-width="25" stroke-linecap="round"/>
+    <path d="M640 690 C685 720 720 738 758 748" fill="none" stroke="#6d4c36" stroke-width="23" stroke-linecap="round"/>
+    <!-- Hammer -->
+    <path d="M772 580 L820 528" stroke="#5b3d28" stroke-width="12" stroke-linecap="round"/>
+    <rect x="798" y="500" width="62" height="34" rx="8" transform="rotate(-38 829 517)" fill="#5b6b73"/>
+    <rect x="636" y="712" width="66" height="16" rx="8" fill="#3a2a20"/>
+    <path d="M628 842 h42 l8 22h-58z M674 842 h42 l14 22h-64z" fill="#2b211b"/>
+  </g>
+
+  <!-- Children by the spring: one with a jug, one reaching toward the water -->
+  <g filter="url(#softShadow)">
+    <ellipse cx="1025" cy="850" rx="62" ry="13" fill="#17372f" opacity="0.25"/>
+    <circle cx="1008" cy="690" r="25" fill="#c08a63"/>
+    <path d="M982 682 C990 650 1028 650 1035 682 C1018 670 999 670 982 682 Z" fill="#332b26"/>
+    <path d="M982 718 C970 765 968 805 972 848 L1045 848 C1042 800 1035 755 1022 718 Z" fill="#a84f3d"/>
+    <path d="M990 735 C955 755 935 780 928 808" fill="none" stroke="#a84f3d" stroke-width="19" stroke-linecap="round"/>
+    <path d="M1028 738 C1055 760 1072 782 1080 808" fill="none" stroke="#a84f3d" stroke-width="19" stroke-linecap="round"/>
+    <!-- Clay jug -->
+    <path d="M1092 785 C1072 785 1062 805 1068 828 C1074 850 1112 850 1118 828 C1124 805 1112 785 1092 785 Z" fill="#b46a43"/>
+    <rect x="1082" y="766" width="22" height="24" rx="7" fill="#9a5638"/>
+    <path d="M1112 792 C1134 800 1134 828 1114 836" fill="none" stroke="#9a5638" stroke-width="9"/>
+    <path d="M972 848 h34 l7 18h-48z M1012 848 h34 l12 18h-54z" fill="#2b211b"/>
+  </g>
+  <g filter="url(#softShadow)">
+    <ellipse cx="1165" cy="852" rx="54" ry="12" fill="#17372f" opacity="0.25"/>
+    <circle cx="1162" cy="712" r="23" fill="#b9825f"/>
+    <path d="M1138 704 C1146 674 1180 674 1187 704 C1172 693 1153 693 1138 704 Z" fill="#2f2b28"/>
+    <path d="M1138 738 C1128 780 1128 815 1132 850 L1194 850 C1192 808 1186 770 1174 738 Z" fill="#386b7a"/>
+    <path d="M1145 755 C1118 775 1102 795 1095 818" fill="none" stroke="#386b7a" stroke-width="17" stroke-linecap="round"/>
+    <path d="M1178 752 C1205 735 1222 718 1232 696" fill="none" stroke="#386b7a" stroke-width="17" stroke-linecap="round"/>
+    <circle cx="1248" cy="682" r="20" fill="#d95f4b"/>
+    <path d="M1232 668 C1244 680 1252 692 1258 704 M1264 668 C1252 680 1244 692 1238 704" stroke="#f7dfae" stroke-width="5" fill="none"/>
+    <path d="M1132 850 h32 l7 17h-46z M1168 850 h32 l11 17h-51z" fill="#2b211b"/>
+  </g>
+
+  <!-- Sheep, flowers and foreground grasses -->
+  <g>
+    <ellipse cx="210" cy="820" rx="48" ry="30" fill="#f3ead8"/>
+    <circle cx="258" cy="812" r="19" fill="#6b5546"/>
+    <path d="M188 845 v28 M232 845 v28" stroke="#6b5546" stroke-width="8" stroke-linecap="round"/>
+    <ellipse cx="1435" cy="825" rx="44" ry="27" fill="#f3ead8"/>
+    <circle cx="1392" cy="818" r="17" fill="#6b5546"/>
+    <path d="M1415 848 v25 M1455 848 v25" stroke="#6b5546" stroke-width="8" stroke-linecap="round"/>
+  </g>
+  <g stroke="#2f6b49" stroke-width="5" stroke-linecap="round">
+    <path d="M80 890 C90 860 82 842 68 825 M105 892 C112 862 122 845 140 832 M1320 892 C1330 862 1322 844 1308 828 M1500 892 C1510 862 1522 845 1540 832"/>
+  </g>
+  <g>
+    <circle cx="120" cy="858" r="7" fill="#f4d35e"/><circle cx="170" cy="878" r="6" fill="#ee964b"/>
+    <circle cx="585" cy="872" r="7" fill="#f4d35e"/><circle cx="640" cy="858" r="6" fill="#ffffff"/>
+    <circle cx="1215" cy="872" r="7" fill="#f4d35e"/><circle cx="1335" cy="858" r="6" fill="#ee964b"/>
+    <circle cx="1515" cy="868" r="7" fill="#ffffff"/>
+  </g>
+
+  <!-- Gentle storybook vignette -->
+  <rect width="1600" height="900" fill="none" stroke="#17372f" stroke-width="18" opacity="0.16"/>
+</svg>

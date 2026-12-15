@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fractal Memory</title>
+  <link rel="stylesheet" href="/static/index.css">
+</head>
+<body>
+<div class="app">
+  <header><div class="logo">🧠</div><div><div class="title">Fractal Memory</div><div class="sub">Graphiti-native local console</div></div><div class="spacer"></div><div class="toolbar"><span id="health" class="status">health…</span><span id="authState" class="status locked">🔒 token</span><button class="btn desktop" id="tokenBtn">🔑 Token</button><button class="btn desktop" id="rememberBtn">💾 Remember</button><button class="btn desktop" id="graphBtn">🕸 Graph</button><button class="btn icon" id="clearBtn">🧹</button></div></header>
+  <main id="scroll"><div id="messages" class="messages"><div id="empty" class="empty"><div><strong>Система готова</strong>Введите API token и начните диалог.</div></div></div></main>
+  <footer><div class="composer"><div class="inputrow"><input id="fileInput" type="file" hidden><button class="btn icon" id="attachBtn">📎</button><button class="btn icon" id="micBtn">🎙️</button><div class="inputbox"><textarea id="input" rows="1" placeholder="Сообщение…"></textarea></div><button class="btn primary" id="sendBtn">➤</button></div><div class="hint">Enter — отправить · Shift+Enter — новая строка · owner identity остаётся на сервере</div></div></footer>
+</div>
+<dialog id="tokenDialog"><div class="modal-head"><strong>🔑 API token</strong><div class="spacer"></div><button class="btn icon" data-close>✕</button></div><div class="modal-body"><div class="notice">Значение <code>FRACTAL_API_TOKEN</code> хранится только в sessionStorage этой вкладки.</div><div class="field"><label>Token</label><input id="tokenInput" type="password" autocomplete="off"></div></div><div class="modal-actions"><button class="btn" data-close>Отмена</button><button class="btn primary" id="saveTokenBtn">Сохранить</button></div></dialog>
+<dialog id="rememberDialog"><div class="modal-head"><strong>💾 Remember</strong><div class="spacer"></div><button class="btn icon" data-close>✕</button></div><div class="modal-body"><div class="field"><label>Текст</label><textarea id="rememberText"></textarea></div><div class="field"><label>Namespace</label><select id="rememberType"><option>knowledge</option><option>personal</option><option>project</option><option>experience</option></select></div><div class="field"><label>Source</label><input id="rememberSource" placeholder="manual_ui"></div><div id="rememberStatus" class="notice"></div></div><div class="modal-actions"><button class="btn" data-close>Отмена</button><button class="btn primary" id="saveMemoryBtn">Сохранить</button></div></dialog>
+<dialog id="uploadDialog"><div class="modal-head"><strong>📎 Upload</strong><div class="spacer"></div><button class="btn icon" data-close>✕</button></div><div class="modal-body"><div class="field"><label>Файл</label><input id="uploadName" disabled></div><div class="field"><label>Namespace</label><select id="uploadType"><option>knowledge</option><option>personal</option><option>project</option><option>experience</option></select></div><div class="progress"><div id="progressBar"></div></div><div id="uploadStatus" class="notice"></div></div><div class="modal-actions"><button class="btn" data-close>Отмена</button><button class="btn primary" id="uploadBtn">Загрузить</button></div></dialog>
+<script src="/static/index.js" defer></script>
+</body>
+</html>

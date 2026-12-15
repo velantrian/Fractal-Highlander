@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Full diagnostics over visible entities; driver from explicit env only."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _diagnostics import neo4j_driver_from_env, print_records  # noqa: E402
+from core.erasure_guard import visible_edge, visible_node  # noqa: E402
+
+
+def run_full_diagnostics() -> None:
+    driver = neo4j_driver_from_env()
+    try:
+        with driver.session() as session:
+            print("\n--- 1.1 Visible Entity Counts by Layer ---")
+            print_records(session.run(
+                "MATCH (e:Entity) WHERE " + visible_node("e") +
+                " RETURN substring(coalesce(e.group_id,''),0,201) AS group_id,"
+                " count(*) AS cnt ORDER BY cnt DESC, group_id LIMIT 100"))
+
+            print("\n--- 1.2 Cross-Layer Duplicates (Exact Name Match, visible) ---")
+            print_records(session.run(
+                "MATCH (e:Entity) WHERE e.name IS NOT NULL AND " + visible_node("e") +
+                " WITH toLower(trim(e.name)) AS key, collect(e) AS ents,"
+                " collect(DISTINCT e.group_id) AS gids"
+                " WHERE size(gids) > 1 AND size(ents) > 1"
+                " RETURN substring(key,0,201) AS key,"
+                " [x IN ents[..20] | {uuid: substring(coalesce(x.uuid,''),0,201),"
+                " group_id: substring(coalesce(x.group_id,''),0,201),"
+                " name: substring(coalesce(x.name,''),0,201)}] AS entities"
+                " ORDER BY key LIMIT 10"))
+
+            print("\n--- 1.3 Existing Visible Entity-Entity Relations ---")
+            print_records(session.run(
+                "MATCH (a)-[r:RELATES_TO]->(b) WHERE " + visible_edge("r", "a", "b") +
+                " RETURN count(r) AS relates_to_cnt"))
+    finally:
+        driver.close()
+
+
+if __name__ == "__main__":
+    try:
+        run_full_diagnostics()
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        print(f"Error: {type(exc).__name__}", file=sys.stderr)
+        raise SystemExit(1) from None
