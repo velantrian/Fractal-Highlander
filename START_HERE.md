@@ -1,5 +1,10 @@
 # 🤖 START HERE — For AI Agents / Для ИИ-агентов
 
+> **Foundation principle (owner, 2026-12-15):** Fractal is not built on Graphiti or Neo4j. Memory, essence, provenance, verifier, Observer and boundaries are the foundation; Graphiti, Neo4j, LadybugDB, SQLite and other databases are replaceable tools used as needed. As-is runtime still uses Graphiti + Neo4j as its present tool; target is tool-agnostic.
+>
+> **Принцип основы (владелец, 2026-12-15):** Fractal не строится на Graphiti или Neo4j. Основа — память, суть, provenance, verifier, Observer и границы; Graphiti, Neo4j, LadybugDB, SQLite и другие базы — сменные инструменты по необходимости. As-is runtime пока использует Graphiti + Neo4j как нынешний инструмент; цель — tool-agnostic.
+
+
 > 🏔️ **Fractal Highlander is a research sandbox, not production.**
 > Read this file first. It tells an AI agent what to read, in what order,
 > and which rules must not be broken while auditing or continuing the work.
@@ -25,7 +30,7 @@
 | 1 | [`README.md`](README.md) | What the project is, status, quick start |
 | 2 | [`docs/AI-AGENTS.md`](docs/AI-AGENTS.md) | AI entry point: rules, audit questions, success/failure criteria |
 | 3 | [`docs/README.md`](docs/README.md) | Documentation index |
-| 4 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | LadybugDB + SQLite, layers, boundaries |
+| 4 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Foundation vs replaceable tools, layers, boundaries |
 | 5 | [`docs/OBSERVER.md`](docs/OBSERVER.md) | Experimental Observer essence planner and its unsolved problem |
 | 6 | [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md) | Older system overview; treat dates and claims carefully |
 | 7 | `core/`, `tests/` | Implementation and regression evidence |
@@ -38,7 +43,7 @@
 - **Model synthesis is never quoted as the owner's words.**
 - **Sandbox boundary:** no external actions, publishing, messaging or live
   authority unless the owner explicitly authorizes that exact action.
-- **Neo4j is not required.** The current direction is LadybugDB + SQLite.
+- **No database is the foundation.** Graphiti, Neo4j, LadybugDB, SQLite and others are replaceable tools; do not describe any of them as Fractal's identity.
 - **Observer is experimental.** Its effect must be proven against baselines
   (vector RAG, GraphRAG, MemGPT-style paging, long-context LLM), not assumed.
 - Never commit `.env`, tokens, private corpora, caches or large raw results.
@@ -61,7 +66,7 @@ contradictions; mark them.
 | 1 | [`README.md`](README.md) | Что это за проект, статус, быстрый старт |
 | 2 | [`docs/AI-AGENTS.md`](docs/AI-AGENTS.md) | Точка входа для ИИ: правила, вопросы аудита, критерии успеха/провала |
 | 3 | [`docs/README.md`](docs/README.md) | Индекс документации |
-| 4 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | LadybugDB + SQLite, слои, границы |
+| 4 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Основа и сменные инструменты, слои, границы |
 | 5 | [`docs/OBSERVER.md`](docs/OBSERVER.md) | Экспериментальный Observer и его нерешённая проблема |
 | 6 | [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md) | Более ранний обзор системы; даты и утверждения проверять |
 | 7 | `core/`, `tests/` | Реализация и regression-доказательства |
@@ -74,7 +79,7 @@ contradictions; mark them.
 - **Синтез модели никогда не цитируется как слова владельца.**
 - **Граница песочницы:** никаких внешних действий, публикаций и live authority
   без явного разрешения владельца на конкретное действие.
-- **Neo4j не требуется.** Текущее направление — LadybugDB + SQLite.
+- **Ни одна база не является фундаментом.** Graphiti, Neo4j, LadybugDB, SQLite и другие — сменные инструменты; не описывайте ни одну из них как идентичность Fractal.
 - **Observer экспериментален.** Эффект доказывается сравнением с baseline
   (vector RAG, GraphRAG, MemGPT paging, long-context LLM), а не предполагается.
 - Никогда не коммитить `.env`, токены, приватные корпуса, кэши и большие raw-результаты.

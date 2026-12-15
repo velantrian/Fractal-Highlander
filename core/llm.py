@@ -149,7 +149,7 @@ async def llm_summarize(
         resp = await asyncio.wait_for(
             client.chat.completions.create(**request), timeout=timeout
         )
-    except TimeoutError as exc:
+    except (TimeoutError, asyncio.TimeoutError) as exc:
         logger.error("LLM summarize timed out after %.1fs (model %s)", timeout, model)
         raise RuntimeError("LLM summarize provider timed out") from exc
     except Exception as exc:  # noqa: BLE001
@@ -225,7 +225,7 @@ async def llm_chat_response(
         resp = await asyncio.wait_for(
             client.chat.completions.create(**request), timeout=timeout
         )
-    except TimeoutError as exc:
+    except (TimeoutError, asyncio.TimeoutError) as exc:
         logger.error("LLM chat timed out after %.1fs (model %s)", timeout, model)
         raise RuntimeError("LLM chat provider timed out") from exc
     except Exception as exc:  # noqa: BLE001

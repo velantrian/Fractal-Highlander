@@ -588,7 +588,13 @@ def _arithmetic(claim: str, lines: list[SourceLine]):
             operands = operands[:60]
             break
     results: list[tuple[Fraction, tuple[SourceLine, ...], str]] = []
-    for (a, la), (b, lb) in combinations(operands, 2):
+    # A claimed total must account for every anchored operand: a pair
+    # subset (10+20) must not confirm "total 30" when a third anchored
+    # part (40) makes the total 70.
+    total_claim = cue == "sum" and bool(re.search(
+        r"(?<![a-zа-я])(total|итог|итого|сумма|всего)(?![a-zа-я])", norm))
+    pair_operands = [] if total_claim and len(operands) > 2 else operands
+    for (a, la), (b, lb) in combinations(pair_operands, 2):
         cand = []
         if cue == "sum":
             cand.append((a + b, f"{a} + {b}"))

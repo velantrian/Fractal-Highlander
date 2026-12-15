@@ -123,3 +123,12 @@ def test_arithmetic_does_not_confirm_one_leaf_of_compound_json():
     evidence = "Alpha budget is 40 euros.\nAlpha reserve is 2 euros."
     claim = '- **Result:** `{"total": 42, "other": 999}`'
     assert not verify_with_derivation(claim, evidence).confirmed
+
+
+def test_total_sum_must_account_for_all_anchored_operands():
+    evidence = ("Budget part A is 10 euros.\nBudget part B is 20 euros.\n"
+                "Budget part C is 40 euros.")
+    assert verify_with_derivation(
+        "The total budget is 30 euros.", evidence).status.value != "confirmed"
+    assert verify_with_derivation(
+        "The total budget is 70 euros.", evidence).status.value == "confirmed"

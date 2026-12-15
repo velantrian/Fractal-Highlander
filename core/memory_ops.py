@@ -445,7 +445,7 @@ class MemoryOps:
             if isinstance(result, Exception)
         ]
         if resolved_scopes and len(failed_scopes) == len(resolved_scopes):
-            if all(isinstance(result, TimeoutError) for result in raw_results):
+            if all(isinstance(result, (TimeoutError, asyncio.TimeoutError)) for result in raw_results):
                 raise TimeoutError(
                     "memory retrieval timed out for all requested scopes: "
                     + ", ".join(failed_scopes)

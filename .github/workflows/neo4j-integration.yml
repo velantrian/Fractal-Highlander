@@ -53,15 +53,10 @@ jobs:
         run: |
           python -m compileall -q core tests/integration tests/isolation tests/support tests/e2e scripts/test_neo4j.py
 
-      - name: Prepare comparison trees (main and PR #54 original head, read-only)
-        run: |
-          git worktree add --detach /tmp/scenario-main 92dfabd93d114ae1972c2dc9aca4219515c7da9b
-          git worktree add --detach /tmp/scenario-pr54 698239b3cceb9f87b99b731c48300532cb9f22e9
-
+      # PR #54 comparison trees referenced commits from the previous
+      # repository history and are unavailable here; scenario A skips
+      # honestly when FRACTAL_SCENARIO_*_ROOT are unset.
       - name: Live Neo4j contracts and PR #54 scenarios A-D on admitted disposable databases, then decoy rejection
-        env:
-          FRACTAL_SCENARIO_MAIN_ROOT: /tmp/scenario-main
-          FRACTAL_SCENARIO_PR54_ROOT: /tmp/scenario-pr54
         run: |
           python scripts/test_neo4j.py acceptance \
             --target tests/integration/test_neo4j_operational_contracts.py \

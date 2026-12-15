@@ -5,6 +5,10 @@
 <p align="center"><sub>🌐 Language: 🇬🇧 English · 🇷🇺 Русский — both versions live in this file.</sub></p>
 
 <p align="center">
+  <img src="assets/logo.webp" width="220" alt="Fractal Highlander fixed project logo" />
+</p>
+
+<p align="center">
   <img src="assets/highlander-landscape.svg" width="100%" alt="Fractal Highlander storybook landscape: Caucasus mountains, a stone village and watchtower, a great tree, a spring, a highlander warrior, a craftsman and children" />
 </p>
 
@@ -15,7 +19,7 @@
 
 > 🧠 **External memory, graph and evidence for replaceable LLMs.**
 >
-> **Why:** An LLM should not hold everything in its context window or guess graph paths from text. Highlander keeps the map outside the model: LadybugDB computes the graph, SQLite keeps the honest registry, provenance shows the source, and the verifier decides what may be confirmed.
+> **Why:** An LLM should not hold everything in its context window or guess graph paths from text. Highlander keeps the map outside the model: memory, essence, provenance, verifier, Observer and permission boundaries are the foundation. Graphiti, Neo4j, LadybugDB, SQLite and other databases are replaceable tools a person or system uses as needed — not the foundation and not the project's identity.
 >
 > **Example:** The Observer holds the essence and chooses where to look; retrieval returns a small evidence subgraph; the LLM answers from that packet; derivation verification checks the trace — or honestly returns `UNKNOWN`.
 >
@@ -36,7 +40,7 @@
    ↓
 🧭 router + planner — budget, scope, permissions
    ↓
-🕸️ LadybugDB graph  +  🗄️ SQLite registry
+🕸️ replaceable graph / registry tools (as needed)
    ↓
 📦 small evidence packet with provenance
    ↓
@@ -59,7 +63,7 @@ Like a Caucasian mountain village in a storybook valley, Highlander is built to 
 - 🔨 **Craftsman** — tools, tests and patient repair at the root of every error.
 - 🌱 **Children** — growth from the small: new experience, honestly recorded, becomes tomorrow's path.
 
-This is an image and a design metaphor, not a claim of consciousness or production readiness. The landscape above is an original SVG illustration created for this repository; the fixed project logo remains separate and unchanged.
+This is an image and a design metaphor, not a claim of consciousness or production readiness. The landscape above is an original SVG illustration created for this repository; the fixed project logo above remains unchanged.
 
 ### 🧭 Where to start
 
@@ -74,14 +78,14 @@ This is an image and a design metaphor, not a claim of consciousness or producti
 | Layer | Role |
 |---|---|
 | 👁️ **Observer** *(experimental)* | Holds gist, goal, index/map, open questions and contradictions; selects where to look instead of loading everything |
-| 🕸️ **LadybugDB** | Main embedded graph: nodes, edges, paths, subgraphs, typed graph operations |
-| 🗄️ **SQLite** | Honest registry: episodes, receipts, journals, settlement, audit state |
+| 🧠 **Memory / essence** | The foundation: what is remembered, its gist, goal, map and open questions |
+| 🧰 **Replaceable tools** | Graphiti, Neo4j, LadybugDB, SQLite and other databases are tools used as needed — not the foundation, not the identity |
 | 🔎 **Retrieval** | Scoped recall over memory, documents and graph neighbourhoods |
 | 🧾 **Provenance** | Source, time, owner/scope and status for every claim; repetition is not evidence |
 | ✅ **Verifier** | Literal evidence plus traceable derivation; no trace, no confirmation |
 | 🛑 **Permissions / HALT** | Explicit action boundaries; analysis may continue when action must stop |
 
-Neo4j is **not required**. Earlier Graphiti/Neo4j material remains as research history and an optional integration surface; the current sandbox direction is **LadybugDB + SQLite**.
+**Foundation principle (owner, 2026-12-15):** Fractal is not built on Graphiti or Neo4j. Its foundation is memory, essence, provenance, verifier, Observer and permission boundaries. Graphiti, Neo4j, LadybugDB, SQLite and other databases are different tools a person or system uses as needed. **As-is honesty:** the current HTTP/MCP runtime (`app.py`, `core/config.py`, Docker) still uses Graphiti + Neo4j as its present tool; LadybugDB + SQLite is a lab toolset (`src/fractal_lab/`). **Target:** tool-agnostic contracts, so tools can be swapped without changing Fractal's identity.
 
 ### 🧪 Status, honestly
 
@@ -101,7 +105,7 @@ Numbers are sandbox measurements, not readiness percentages and not proof of con
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-lab.txt
 make test
 ```
 
@@ -155,7 +159,7 @@ fractal-highlander/
    ↓
 🧭 router + planner — бюджет, scope, разрешения
    ↓
-🕸️ граф LadybugDB  +  🗄️ реестр SQLite
+🕸️ сменные инструменты графа / реестра (по необходимости)
    ↓
 📦 маленький пакет доказательств с provenance
    ↓
@@ -193,14 +197,14 @@ LLM — не память. Это сменный голос и двигател�
 | Слой | Роль |
 |---|---|
 | 👁️ **Observer** *(экспериментально)* | Держит суть, цель, индекс/карту, открытые вопросы и противоречия; выбирает, куда смотреть, вместо загрузки всего |
-| 🕸️ **LadybugDB** | Основной встроенный граф: узлы, рёбра, пути, подграфы, typed graph operations |
-| 🗄️ **SQLite** | Честный реестр: эпизоды, receipts, журналы, settlement, аудит |
+| 🧠 **Память / суть** | Основа: что помнится, суть, цель, карта и открытые вопросы |
+| 🧰 **Сменные инструменты** | Graphiti, Neo4j, LadybugDB, SQLite и другие базы — инструменты по необходимости, не фундамент и не идентичность |
 | 🔎 **Retrieval** | Scoped recall по памяти, документам и окрестностям графа |
 | 🧾 **Provenance** | Источник, время, владелец/scope и статус каждого утверждения; повтор не является доказательством |
 | ✅ **Verifier** | Буквальные доказательства и трассируемый вывод; нет trace — нет подтверждения |
 | 🛑 **Permissions / HALT** | Явные границы действий; анализ может продолжаться, когда действие должно остановиться |
 
-Neo4j **не требуется**. Ранние материалы Graphiti/Neo4j остаются историей исследования и необязательной интеграционной поверхностью; текущее направление песочницы — **LadybugDB + SQLite**.
+**Принцип основы (владелец, 2026-12-15):** Fractal не строится на Graphiti или Neo4j. Его основа — память, суть, provenance, verifier, Observer и границы разрешений. Graphiti, Neo4j, LadybugDB, SQLite и другие базы — разные инструменты, которыми человек или система пользуются по необходимости. **Честно as-is:** текущий HTTP/MCP runtime (`app.py`, `core/config.py`, Docker) пока использует Graphiti + Neo4j как нынешний инструмент; LadybugDB + SQLite — лабораторный набор инструментов (`src/fractal_lab/`). **Цель:** tool-agnostic контракты, чтобы инструменты менялись без смены идентичности Fractal.
 
 ### 🧪 Статус честно
 
@@ -220,7 +224,7 @@ Neo4j **не требуется**. Ранние материалы Graphiti/Neo4
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-lab.txt
 make test
 ```
 
