@@ -42,6 +42,37 @@ from knowledge.ingest import (
 )
 
 logger = logging.getLogger(__name__)
+
+def _real_isinstance(value: Any, types: Any) -> bool:
+    """isinstance by real type only, never consulting ``__class__``.
+
+    A hostile ``__class__`` property raising KeyboardInterrupt/
+    SystemExit/custom BaseException escaped verbatim (with its
+    message) through every raw isinstance site here (2026-12-17
+    probe, 17/23), and ``__class__`` spoofs crashed base-class
+    reads. Honest subclasses still pass and are read via the base
+    class; spoofs attest nothing. Same guard as
+    core.custom_entities/core.highlander_agent.
+    """
+    return issubclass(type(value), types)
+
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 15/15) escaped verbatim
+    # with its message, turning a partial-scope result, a finished
+    # search and a fail-closed telemetry note into the logger's own
+    # exception. Same guard as core.llm/core.authorship/
+    # core.datetime_utils. The logger call itself is sync with no
+    # await point, so no genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
+
+
 _recent_memories: dict[str, deque] = {}
 # Per-user deques are bounded, but the user map itself must be too:
 # otherwise every distinct user_id leaks an entry for the process life.
@@ -115,7 +146,7 @@ def _plain(value: Any, max_raw: int) -> str | None:
     is refused before any copy is made. A LyingStr("evil\\nuser") whose
     strip() returns "clean-user" must not become that other identity.
     """
-    if not isinstance(value, str) or str.__len__(value) > max_raw:
+    if not _real_isinstance(value, str) or str.__len__(value) > max_raw:
         return None
     return str.__getitem__(value, slice(None))
 
@@ -221,7 +252,7 @@ def _label_cut(value: Any, cap: int = _MAX_LABEL_TEXT) -> bool:
     lying in ``__len__`` cannot hide its tail, and an over-raw-cap
     value (>1M, shown empty) is a cut too. Exactly-at-cap is complete.
     """
-    return isinstance(value, str) and str.__len__(value) > cap
+    return _real_isinstance(value, str) and str.__len__(value) > cap
 
 
 def _raw_text(value: Any) -> str | None:
@@ -240,9 +271,9 @@ def _bounded_bucket(value: Any) -> list:
     strings and dicts are not result buckets and yield nothing instead
     of hanging or iterating characters/keys.
     """
-    if isinstance(value, list):
+    if _real_isinstance(value, list):
         return list.__getitem__(value, slice(_MAX_BUCKET_ITEMS))
-    if isinstance(value, tuple):
+    if _real_isinstance(value, tuple):
         return list(tuple.__getitem__(value, slice(_MAX_BUCKET_ITEMS)))
     return []
 
@@ -250,9 +281,9 @@ def _bounded_bucket(value: Any) -> list:
 def _bucket_capped(value: Any) -> tuple[list, bool]:
     """Bounded bucket snapshot plus whether the cap actually cut rows:
     a silent 2500-row cut attested a complete search over a subset."""
-    if isinstance(value, list):
+    if _real_isinstance(value, list):
         return _bounded_bucket(value), list.__len__(value) > _MAX_BUCKET_ITEMS
-    if isinstance(value, tuple):
+    if _real_isinstance(value, tuple):
         return _bounded_bucket(value), tuple.__len__(value) > _MAX_BUCKET_ITEMS
     return [], False
 
@@ -375,7 +406,7 @@ def _canon_marker(value: Any) -> str:
     # Whitespace strip is C-speed; the per-char invisible filter
     # below then only runs on the stripped core, and a core still
     # over 512 after invisible removal is a non-marker by length.
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return ""
     plain = _plain(value, _MAX_RAW_TEXT)
     if plain is None:
@@ -608,7 +639,7 @@ class MemoryOps:
         )
         # Base-class get: a dict subclass must not forge "complete" and
         # poison the recent cache with a write that never landed.
-        completeness = dict.get(result, "completeness") if isinstance(result, dict) else None
+        completeness = dict.get(result, "completeness") if _real_isinstance(result, dict) else None
         if completeness == "complete":
             max_size = get_config().app.recent_memories_max_size
             if type(max_size) is int and max_size > 0:
@@ -638,7 +669,7 @@ class MemoryOps:
             # The experience schema has no source field; silently
             # dropping provenance the caller supplied is not honest.
             raise ValueError("source_description is not supported for experience")
-        if isinstance(experience_data, dict):
+        if _real_isinstance(experience_data, dict):
             # Base-class snapshot: a dict subclass's lying items()/keys
             # must not smuggle fields past the strict model.
             items = list(dict.items(experience_data))
@@ -649,7 +680,7 @@ class MemoryOps:
             request = ExperienceIngestRequest(
                 **{_plain(key, 128): value for key, value in items}
             )
-        elif isinstance(experience_data, ExperienceIngestRequest):
+        elif _real_isinstance(experience_data, ExperienceIngestRequest):
             request = experience_data
         else:
             raise TypeError("experience_data must be a dict or ExperienceIngestRequest")
@@ -658,7 +689,7 @@ class MemoryOps:
     def _resolve_scopes(self, scopes: Optional[List[str]]) -> list[str]:
         # A bare string is one scope name, not an iterable of scopes:
         # iterating it would search namespaces "p", "e", "r", ...
-        if scopes is not None and not isinstance(scopes, (list, tuple)):
+        if scopes is not None and not _real_isinstance(scopes, (list, tuple)):
             raise ValueError("scopes must be a list of scope names")
         # Base-class snapshot + count cap: a lying/endless scope list
         # must not fan out into thousands of concurrent graph searches.
@@ -668,8 +699,8 @@ class MemoryOps:
             else _bounded_bucket(scopes)
         )
         if scopes is not None and (
-            (isinstance(scopes, list) and list.__len__(scopes) > _MAX_SCOPES)
-            or (isinstance(scopes, tuple) and tuple.__len__(scopes) > _MAX_SCOPES)
+            (_real_isinstance(scopes, list) and list.__len__(scopes) > _MAX_SCOPES)
+            or (_real_isinstance(scopes, tuple) and tuple.__len__(scopes) > _MAX_SCOPES)
         ):
             raise ValueError("too many scopes")
         if not requested:
@@ -755,10 +786,10 @@ class MemoryOps:
         """
         self._checked_user_id()
         _validate_budget("limit", limit, timeout_seconds)
-        if not isinstance(include_episodes, bool) or not isinstance(include_entities, bool):
+        if not _real_isinstance(include_episodes, bool) or not _real_isinstance(include_entities, bool):
             raise ValueError("include_episodes/include_entities must be bool")
         if as_of is not None:
-            if not isinstance(as_of, datetime):
+            if not _real_isinstance(as_of, datetime):
                 raise ValueError("as_of must be a datetime")
             # Rebuild plain aware UTC: a datetime subclass with a lying
             # tzinfo must not shift the temporal boundary downstream.
@@ -775,7 +806,7 @@ class MemoryOps:
         query = plain_query.strip()
         if not _has_visible(query):
             return SearchResult()
-        if isinstance(retrieval_mode, str):
+        if _real_isinstance(retrieval_mode, str):
             plain_mode = _plain(retrieval_mode, 128)
             if plain_mode is None:
                 raise ValueError("retrieval_mode must be a string")
@@ -808,10 +839,10 @@ class MemoryOps:
         failed_scopes = [
             scope
             for scope, result in zip(resolved_scopes, raw_results)
-            if isinstance(result, Exception)
+            if _real_isinstance(result, Exception)
         ]
         if resolved_scopes and len(failed_scopes) == len(resolved_scopes):
-            if all(isinstance(result, (TimeoutError, asyncio.TimeoutError)) for result in raw_results):
+            if all(_real_isinstance(result, (TimeoutError, asyncio.TimeoutError)) for result in raw_results):
                 raise TimeoutError(
                     "memory retrieval timed out for all requested scopes: "
                     + ", ".join(failed_scopes)
@@ -839,8 +870,8 @@ class MemoryOps:
             _merge_best(target, item, scope)
 
         for scope, result in zip(resolved_scopes, raw_results):
-            if isinstance(result, Exception):
-                logger.warning("Search failed for scope=%s: %s", scope, safe_type_name(result))
+            if _real_isinstance(result, Exception):
+                _safe_log("warning", "Search failed for scope=%s: %s", scope, safe_type_name(result))
                 continue
             if processed >= _MAX_CANDIDATES:
                 truncated = True
@@ -1117,7 +1148,8 @@ class MemoryOps:
         result.total_edges = len(result.edges)
         result.total_communities = len(result.communities)
         apply_mode_weights(result, plan)
-        logger.debug(
+        _safe_log(
+            "debug",
             "GraphRAG retrieval mode applied",
             extra={
                 "requested_mode": plan.requested_mode.value,
@@ -1378,7 +1410,7 @@ class MemoryOps:
                         remaining,
                     )
             except Exception as exc:  # telemetry must never break retrieval
-                logger.warning("Recall telemetry failed closed from answer path: %s", safe_type_name(exc))
+                _safe_log("warning", "Recall telemetry failed closed from answer path: %s", safe_type_name(exc))
 
         # Failed scopes are validated ids (<=512) from search, so the
         # cap cannot cut in practice; flag it anyway rather than ever

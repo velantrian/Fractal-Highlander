@@ -37,6 +37,44 @@ __all__ = [
     "SandboxPolicy", "Session", "Gateway",
 ]
 
+
+def _safe_item(mapping, key):
+    """(found, value) for an exact dict, hostile-key proof.
+
+    A mutated dict can carry a foreign key whose __hash__ collides
+    with the lookup key and whose __eq__ raises
+    KeyboardInterrupt/SystemExit(secret) or attests equality:
+    ``key in sessions`` / ``sessions[key]`` then leaked verbatim
+    through the fail-closed path (probe 2026-12-17, 16/19).
+    Sync lookup, no await point: a BaseException here is the
+    descriptor, never a genuine cancellation. Callers check
+    ``type(mapping) is dict`` first.
+    """
+    try:
+        return True, mapping[key]
+    except KeyError:
+        return False, None
+    except BaseException:  # noqa: BLE001 - hostile __eq__/__hash__
+        return False, None
+
+
+def _has_stored_fields(obj, names) -> bool:
+    """Stored-field presence without consulting foreign keys.
+
+    ``names <= stored.keys()`` compares a planted hostile key
+    (hash-colliding with a field name) via its __eq__; collecting
+    only exact-str keys compares str/str only.
+    """
+    stored = getattr(obj, "__dict__", None)
+    if type(stored) is not dict:
+        return False
+    return names <= {k for k in stored if type(k) is str}
+
+
+def _exact_str_eq(value, expected: str) -> bool:
+    """Equality a hostile __eq__ cannot forge or weaponise."""
+    return type(value) is str and hmac.compare_digest(value, expected)
+
 # Blank glyphs that render as nothing but mint a parallel identity beside
 # the visible spelling (same set as derived_graph / recall_telemetry).
 # Egyptian full/half blank + null notehead render as nothing too
@@ -191,6 +229,33 @@ _RECEIPT_REGISTRY = {}  # id(receipt) -> (weakref to receipt, state dict)
 _RECEIPT_LOCK = threading.RLock()
 
 
+def _registry_entry(key):
+    """Validated (weakref, state) registry entry, or None.
+
+    A planted hostile key (hash == id(receipt), __eq__ raising
+    KeyboardInterrupt(secret)) leaked through ``registry.get`` and
+    a hostile state ``spent`` __bool__ leaked through valid_for
+    (probe 2026-12-17). Shape is exact: tuple, real weakref,
+    exact dict, exact bool flags, exact str receipt_id.
+    """
+    if type(_RECEIPT_REGISTRY) is not dict:
+        return None
+    found, entry = _safe_item(_RECEIPT_REGISTRY, key)
+    if not found or type(entry) is not tuple or len(entry) != 2 \
+            or type(entry[0]) is not weakref.ReferenceType \
+            or type(entry[1]) is not dict:
+        return None
+    state = entry[1]
+    spent_found, spent = _safe_item(state, "spent")
+    revoked_found, revoked = _safe_item(state, "revoked")
+    rid_found, rid = _safe_item(state, "receipt_id")
+    if not (spent_found and revoked_found and rid_found) \
+            or type(spent) is not bool or type(revoked) is not bool \
+            or type(rid) is not str:
+        return None
+    return entry
+
+
 def _mint_receipt_attestation(seal: str) -> str:
     # Domain-separated so an attestation minted for another type
     # never verifies as an ApprovalReceipt.
@@ -225,11 +290,9 @@ class ApprovalReceipt:
         # object.__new__ shell has no stored fields at all (class-level
         # defaults would otherwise attest used=False/revoked=False):
         # missing stored fields are invalid, never AttributeError.
-        stored = getattr(self, "__dict__", None)
-        if type(stored) is not dict or not {
+        if not _has_stored_fields(self, {
                 "operation", "args_hash", "session_id", "approver",
-                "expires_at", "receipt_id", "revoked", "used",
-                } <= stored.keys():
+                "expires_at", "receipt_id", "revoked", "used"}):
             raise ValueError("receipt fields missing")
         _plain(self.operation, "operation")
         _plain(self.session_id, "session")
@@ -263,7 +326,11 @@ class ApprovalReceipt:
         # direct construction is an inert value that valid_for/
         # consume refuse, not a construction-time crash.
         seal = self._compute_seal()
-        if getattr(self, "_seal", None) not in (None, seal):
+        stored_seal = getattr(self, "_seal", None)
+        # Exact-str compare: a hostile _seal __eq__ attested the
+        # seal or leaked BaseException(secret) (probe 2026-12-17).
+        if stored_seal is not None \
+                and not _exact_str_eq(stored_seal, seal):
             raise ValueError("receipt tampered after creation")
         object.__setattr__(self, "_seal", seal)
 
@@ -292,13 +359,20 @@ class ApprovalReceipt:
 
         def _forget(_ref, key=id(receipt)):
             with _RECEIPT_LOCK:
-                entry = _RECEIPT_REGISTRY.get(key)
+                entry = _registry_entry(key)
                 if entry is not None and entry[0] is _ref:
-                    del _RECEIPT_REGISTRY[key]
+                    try:
+                        del _RECEIPT_REGISTRY[key]
+                    except BaseException:  # noqa: BLE001 - hostile key
+                        pass
 
         with _RECEIPT_LOCK:
-            _RECEIPT_REGISTRY[id(receipt)] = (
-                weakref.ref(receipt, _forget), state)
+            try:
+                _RECEIPT_REGISTRY[id(receipt)] = (
+                    weakref.ref(receipt, _forget), state)
+            except BaseException:  # noqa: BLE001 - hostile planted key
+                raise ValueError(
+                    "receipt registry unavailable") from None
         return receipt
 
     def _attested_state(self):
@@ -311,16 +385,17 @@ class ApprovalReceipt:
             seal = self._compute_seal()
         except (ValueError, TypeError, AttributeError):
             return None
-        if getattr(self, "_seal", None) != seal:
+        if not _exact_str_eq(getattr(self, "_seal", None), seal):
             return None
         attestation = getattr(self, "_attestation", None)
         if type(attestation) is not str or not hmac.compare_digest(
                 attestation, _mint_receipt_attestation(seal)):
             return None
         with _RECEIPT_LOCK:
-            entry = _RECEIPT_REGISTRY.get(id(self))
+            entry = _registry_entry(id(self))
             if entry is None or entry[0]() is not self \
-                    or entry[1]["receipt_id"] != self.receipt_id:
+                    or not _exact_str_eq(entry[1]["receipt_id"],
+                                         self.receipt_id):
                 return None
             return entry[1]
 
@@ -348,8 +423,12 @@ class ApprovalReceipt:
     def valid_for(self, operation, args, session_id, now=None):
         with _RECEIPT_LOCK:
             state = self._matches(operation, args, session_id, now)
-            return state is not None and not state["spent"] \
-                and not state["revoked"]
+            if state is None:
+                return False
+            spent_found, spent = _safe_item(state, "spent")
+            revoked_found, revoked = _safe_item(state, "revoked")
+            return spent_found and revoked_found \
+                and spent is False and revoked is False
 
     def revoke(self):
         object.__setattr__(self, "revoked", True)
@@ -357,18 +436,29 @@ class ApprovalReceipt:
         # whose fields are currently tampered must still land in the
         # registry, so reverting the tamper cannot revive it.
         with _RECEIPT_LOCK:
-            entry = _RECEIPT_REGISTRY.get(id(self))
+            entry = _registry_entry(id(self))
             if entry is not None and entry[0]() is self:
-                entry[1]["revoked"] = True
+                try:
+                    entry[1]["revoked"] = True
+                except BaseException:  # noqa: BLE001 - hostile key;
+                    pass  # entry then fails _registry_entry, fail closed
 
     def consume(self, operation, args, session_id, now=None):
         # Check-and-mark under the lock: two threads (or a clone racing
         # the original) cannot both spend the one approval.
         with _RECEIPT_LOCK:
             state = self._matches(operation, args, session_id, now)
-            if state is None or state["spent"] or state["revoked"]:
+            if state is None:
                 return False
-            state["spent"] = True
+            spent_found, spent = _safe_item(state, "spent")
+            revoked_found, revoked = _safe_item(state, "revoked")
+            if not (spent_found and revoked_found) \
+                    or spent is not False or revoked is not False:
+                return False
+            try:
+                state["spent"] = True
+            except BaseException:  # noqa: BLE001 - hostile key
+                return False
             object.__setattr__(self, "used", True)
             return True
 
@@ -430,9 +520,7 @@ class SecretRef:
     def _validate(self):
         # object.__new__ shell: no stored fields, fail closed as
         # ValueError for masked()/allows(), never AttributeError.
-        stored = getattr(self, "__dict__", None)
-        if type(stored) is not dict or not {"name", "allowed_hosts"} \
-                <= stored.keys():
+        if not _has_stored_fields(self, {"name", "allowed_hosts"}):
             raise ValueError("secret ref fields missing")
         _plain(self.name, "secret name", 100)
         # A bare string is not a host list: "api.example.com" as
@@ -503,10 +591,9 @@ class ModelPolicy:
         try:
             # object.__new__ shell: class-level defaults (budget 1.0)
             # must not attest a policy nobody constructed.
-            stored = getattr(self, "__dict__", None)
-            if type(stored) is not dict or not {
+            if not _has_stored_fields(self, {
                     "allow", "budget_usd", "spent_usd",
-                    "cooldown_until"} <= stored.keys():
+                    "cooldown_until"}):
                 return None
             moment = _now(now)
             spent = _finite_number(self.spent_usd, "spent_usd")
@@ -540,7 +627,7 @@ class ModelPolicy:
         return None
 
     def charge(self, usd):
-        if "spent_usd" not in getattr(self, "__dict__", {}):
+        if not _has_stored_fields(self, {"spent_usd"}):
             raise ValueError("policy fields missing")
         amount = _finite_number(usd, "charge")
         if amount < 0:
@@ -560,10 +647,13 @@ class ModelPolicy:
             raise ValueError("cooldown_until must be a dict")
         # The 1000 cap was init-only: cooldown() grew the dict without
         # bound, one invented model at a time.
-        if name not in self.cooldown_until \
-                and len(self.cooldown_until) >= 1000:
+        found, _ = _safe_item(self.cooldown_until, name)
+        if not found and len(self.cooldown_until) >= 1000:
             raise ValueError("cooldown_until bounded")
-        self.cooldown_until[name] = _now(now) + span
+        try:
+            self.cooldown_until[name] = _now(now) + span
+        except BaseException:  # noqa: BLE001 - hostile planted key
+            raise ValueError("cooldown_until unavailable") from None
 
 
 _FORBIDDEN_PERMISSIONS = {"exec_full", "full_exec", "*", "all"}
@@ -626,10 +716,9 @@ class SkillManifest:
         # object.__new__ shell: missing stored fields are a
         # ValueError like every other invalid manifest, never
         # AttributeError escaping the fail-closed path.
-        stored = getattr(self, "__dict__", None)
-        if type(stored) is not dict or not {
+        if not _has_stored_fields(self, {
                 "name", "version", "provenance", "tests",
-                "permissions"} <= stored.keys():
+                "permissions"}):
             raise ValueError("skill manifest fields missing")
         _plain(self.name, "skill", 100)
         _plain(self.version, "version", 50)
@@ -711,10 +800,9 @@ class SandboxPolicy:
     memory_mb: int = 512
 
     def _validate(self):
-        stored = getattr(self, "__dict__", None)
-        if type(stored) is not dict or not {
+        if not _has_stored_fields(self, {
                 "enabled", "network", "read_only_corpus",
-                "cpu_seconds", "memory_mb"} <= stored.keys():
+                "cpu_seconds", "memory_mb"}):
             raise ValueError("sandbox fields missing")
         if self.enabled is not True:
             raise ValueError("sandbox cannot be disabled in Highlander")
@@ -826,34 +914,47 @@ class Gateway:
         # be the exact Session its key names, with its journal, as
         # run_tool requires.
         if parent_id is not None:
-            parent = self.sessions.get(parent_id) \
-                if type(parent_id) is str else None
-            if type(parent) is not Session \
-                    or getattr(parent, "session_id", None) != parent_id \
-                    or type(getattr(self, "_tool_journal", None)) is not dict \
-                    or type(self._tool_journal.get(parent_id)) is not list:
+            # _safe_item: a planted hostile key hash-colliding with
+            # parent_id leaked BaseException(secret) via .get()
+            # (probe 2026-12-17); exact-str session_id compare too.
+            found, parent = _safe_item(self.sessions, parent_id) \
+                if type(parent_id) is str else (False, None)
+            journal = getattr(self, "_tool_journal", None)
+            journal_found, parent_journal = _safe_item(
+                journal, parent_id) if type(journal) is dict \
+                and type(parent_id) is str else (False, None)
+            if not found or type(parent) is not Session \
+                    or not _exact_str_eq(
+                        getattr(parent, "session_id", None), parent_id) \
+                    or not journal_found \
+                    or type(parent_journal) is not list:
                 raise ValueError("unknown parent session")
         session = Session(uuid.uuid4().hex, parent_id,
                           _plain(branch, "branch", 100))
-        self.sessions[session.session_id] = session
-        if type(self._tool_journal) is dict:
-            self._tool_journal[session.session_id] = []
+        try:
+            self.sessions[session.session_id] = session
+            if type(getattr(self, "_tool_journal", None)) is dict:
+                self._tool_journal[session.session_id] = []
+        except BaseException:  # noqa: BLE001 - hostile planted key
+            raise ValueError("sessions unavailable") from None
         return session
 
     def branch(self, session_id, name):
-        if type(session_id) is not str \
-                or type(getattr(self, "sessions", None)) is not dict \
-                or session_id not in self.sessions:
+        sessions = getattr(self, "sessions", None)
+        found, _ = _safe_item(sessions, session_id) \
+            if type(session_id) is str \
+            and type(sessions) is dict else (False, None)
+        if not found:
             raise ValueError("unknown session")
         return self.open_session(name, parent_id=session_id)
 
     def run_tool(self, session_id, tool, args, approval=None, now=None):
         sessions = getattr(self, "sessions", None)
-        if type(session_id) is not str \
-                or type(sessions) is not dict \
-                or session_id not in sessions:
+        found, session = _safe_item(sessions, session_id) \
+            if type(session_id) is str \
+            and type(sessions) is dict else (False, None)
+        if not found:
             return {"status": "HALT", "reason": "unknown session"}
-        session = sessions[session_id]
         # Mutated sandbox/session state must fail closed, not crash or
         # attest OK through a substituted checker. Journal capacity is
         # checked before consume: a full journal used to burn the
@@ -861,19 +962,19 @@ class Gateway:
         # getattr, not attribute access: an object.__new__(Session)
         # shell in the dict (or an empty Gateway) must HALT, not
         # crash the fail-closed path with AttributeError.
+        tool_journal = getattr(self, "_tool_journal", None)
+        issued_found, issued = _safe_item(tool_journal, session_id) \
+            if type(tool_journal) is dict else (False, None)
         if type(getattr(self, "sandbox", None)) is not SandboxPolicy \
                 or type(session) is not Session \
-                or getattr(session, "session_id", None) != session_id \
+                or not _exact_str_eq(
+                    getattr(session, "session_id", None), session_id) \
                 or type(getattr(session, "journal", None)) is not list \
-                or type(getattr(self, "_tool_journal", None)) is not dict \
-                or session_id not in self._tool_journal:
+                or not issued_found or type(issued) is not list:
             return {"status": "HALT", "reason": "invalid gateway state"}
         # The journal's tool entries must be exactly the ones this
         # gateway issued, in order; operator notes via log() stay
         # legal, forged tool attestations halt the session.
-        issued = self._tool_journal[session_id]
-        if type(issued) is not list:
-            return {"status": "HALT", "reason": "invalid gateway state"}
         # Length cap BEFORE the scan: a mutated 2M-entry journal was
         # rescanned whole (~3.6s) before the bounded check below
         # could HALT -- a DoS sink in the fail-closed path itself.
@@ -892,6 +993,13 @@ class Gateway:
                 except ValueError:
                     return {"status": "HALT",
                             "reason": "invalid gateway state"}
+        # Exact-str issued entries only: list == consulted a planted
+        # element's __eq__, which attested a forged journal entry
+        # (always-True) or leaked BaseException(secret) (probe
+        # 2026-12-17). After this gate the compare is str/str only.
+        if any(type(entry) is not str
+               or not _is_tool_journal_entry(entry) for entry in issued):
+            return {"status": "HALT", "reason": "invalid gateway state"}
         if seen_tool_entries != issued:
             return {"status": "HALT", "reason": "invalid gateway state"}
         if len(session.journal) >= 1000:

@@ -32,6 +32,14 @@ MAX_MODEL_CHARS = _MAX_MODEL_CHARS
 # reasoning handling (same set as authorship/read_receipts).
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
+# Small-capital/IPA Latin look-alikes (same glyphs memory_ops folds
+# for chat markers): a-z minus q/x, which have no small-capital form.
+_SMALLCAP_TWINS = frozenset(
+    "\u1d00\u0299\u1d04\u1d05\u1d07\ua730\u0262\u029c\u026a\u1d0a"
+    "\u1d0b\u029f\u1d0d\u0274\u1d0f\u1d18\u0280\ua731\u1d1b\u1d1c"
+    "\u1d20\u1d21\u028f\u1d22"
+)
+
 
 def _plain(value, field: str, max_chars: int) -> str:
     """Exact plain str, raw-capped and padding-stripped, or raise.
@@ -87,7 +95,15 @@ def _reject_dirty(value: str, field: str) -> None:
         # "gpt-\u0665" is NFKC-stable yet parses/renders as gpt-5's
         # numeric twin and silently lost reasoning handling.
         raise ValueError(f"{field} must not contain control characters")
-    if any(ch in IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES for ch in value):
+    if any(ch in _SEALED_SMALLCAP_TWINS for ch in value):
+        # Small-capital/IPA twins render as the Latin name yet carry
+        # no Latin letter, so the mixed-script check stayed silent:
+        # "\u0262\u1d18\u1d1b-5" silently lost reasoning handling and
+        # a small-caps "summary"/"general" silently rerouted to the
+        # expensive chat model (probed 2026-12-17). No honest model
+        # or context name needs small capitals; refuse loudly.
+        raise ValueError(f"{field} must not contain look-alike letters")
+    if any(ch in _SEALED_PIPE_BACKSLASH for ch in value):
         # Pipe/backslash twins ("openai\u00a6gpt-5", "summary\u2758")
         # render as the honest "|"/"\" separator: the So glyphs dodged
         # the category checks below and silently lost reasoning
@@ -116,12 +132,12 @@ def _reject_dirty(value: str, field: str) -> None:
                     "Sm", "Sk", "Sc", "Po", "Pc", "Pi", "Pf", "Ps", "Pe"}) \
                 or ch in "\u115f\u1160\u2800\u303f\u3164\uffa0\ufffc" \
                 or ch in "\U00013441\U00013442\U0001d159" \
-                or ch in MODEL_SEPARATOR_BOX_LOOKALIKES \
-                or ch in IDENTIFIER_SEPARATOR_LOOKALIKES \
+                or ch in _SEALED_BOX_LOOKALIKES \
+                or ch in _SEALED_SEPARATOR_LOOKALIKES \
                 or ch in "\u25e6" \
                 or ch in "\u02c6\u02c7\u02c8\u02c9\u02ca\u02cb\u02cc" \
                 or ch in "\u02d0\u02d1\u02f8" \
-                or ch in _MC_VIRAMAS \
+                or ch in _SEALED_MC_VIRAMAS \
                 or (category == "Pd" and ch != "-"):
             raise ValueError(f"{field} must not contain control characters")
         if ord(ch) > 127:
@@ -161,8 +177,8 @@ def default_model_for_context(context: str | None) -> str:
             raise ValueError("context must not start or end with a separator")
     normalized = plain.lower()
     if normalized in {"summary", "general"}:
-        return DEFAULT_SUMMARY_MODEL
-    return DEFAULT_CHAT_MODEL
+        return _SEALED_SUMMARY_MODEL
+    return _SEALED_CHAT_MODEL
 
 
 # Family name must end at a boundary: "gpt-50"/"o10" are not the gpt-5/o1
@@ -175,8 +191,39 @@ _REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 # quietly (probed 2026-12-17). A twin o-family name refuses loudly
 # below; honest foreign names ("модель-1", "α3") stay legal.
 _O_TWINS = ("\u03bf\u039f\u043e\u041e\u0585\u0555\u2c9f\u2c9e"
-            "\u13be\uab8e\u1d0f\u0254\u0275")  # Ꮎ lowercases to ꭰ
+            "\u13be\uab8e\u1d0f\u0254\u0275"
+            "\u00f8\u00d8\u0153\u0152")  # Ꮎ->ꭰ; ø/œ NFKC-stable o-twins
 
+# Letter twins of the family digits themselves (lowered forms):
+# tone-five ƽ renders as 5, ezh ʒ/ƹ as 3, iota ɩ / dotless ı as 1.
+# "gpt-ƽ" and "oƷ" are NFKC-stable Latin letters, so no category,
+# decomposition or mixed-script check fired and reasoning handling
+# was lost silently (probed 2026-12-17). Refused only in the exact
+# family-digit position below; the same letters elsewhere in an
+# honest name stay legal.
+_FIVE_TWINS = "\u01bd"            # ƽ (Ƽ lowers to it)
+_O_DIGIT_TWINS = "\u0292\u01b9\u0269\u0131"  # ʒ ƹ ɩ ı
+
+
+# Sealed import-time copies: the public/module names above are plain
+# globals, so a planted hostile object in one slot (always-True
+# __eq__/_contains_, or one raising KeyboardInterrupt+secret) attested
+# a non-reasoning model as reasoning, refused honest foreign names,
+# leaked through _reject_dirty/is_reasoning_model, or was returned as
+# the default model name itself (probed 2026-12-17). Every check below
+# consults only these exact copies taken at import; reassigning a
+# module global afterwards changes nothing the policy attests.
+_SEALED_MC_VIRAMAS = frozenset(_MC_VIRAMAS)
+_SEALED_SMALLCAP_TWINS = frozenset(_SMALLCAP_TWINS)
+_SEALED_PIPE_BACKSLASH = frozenset(IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES)
+_SEALED_SEPARATOR_LOOKALIKES = frozenset(IDENTIFIER_SEPARATOR_LOOKALIKES)
+_SEALED_BOX_LOOKALIKES = frozenset(MODEL_SEPARATOR_BOX_LOOKALIKES)
+_SEALED_CHAT_MODEL = DEFAULT_CHAT_MODEL
+_SEALED_SUMMARY_MODEL = DEFAULT_SUMMARY_MODEL
+_SEALED_REASONING_PREFIXES = tuple(_REASONING_PREFIXES)
+_SEALED_O_TWINS = _O_TWINS
+_SEALED_FIVE_TWINS = _FIVE_TWINS
+_SEALED_O_DIGIT_TWINS = _O_DIGIT_TWINS
 
 def is_reasoning_model(model: str) -> bool:
     """Return whether optional sampling params should be omitted for the model."""
@@ -229,14 +276,53 @@ def is_reasoning_model(model: str) -> bool:
         candidates.extend(
             "-".join(parts[index:]) for index in range(1, len(parts)))
         for candidate in candidates:
-            if len(candidate) >= 2 and candidate[0] in _O_TWINS \
+            for stem in ("gpt-", "gpt"):
+                if candidate.startswith(stem) \
+                        and len(candidate) > len(stem) \
+                        and candidate[len(stem)] in _SEALED_FIVE_TWINS \
+                        and (len(candidate) == len(stem) + 1
+                             or candidate[len(stem) + 1] in "-."
+                             or candidate[len(stem) + 1].isalpha()):
+                    raise ValueError(
+                        "model must not use a look-alike reasoning family")
+            if len(candidate) >= 2 and candidate[0] == "o" \
+                    and candidate[1] in _SEALED_O_DIGIT_TWINS \
+                    and (len(candidate) == 2 or candidate[2] in "-_"
+                         or candidate[2].isalpha()
+                         or ord(candidate[2]) > 127):
+                raise ValueError(
+                    "model must not use a look-alike reasoning family")
+            if len(candidate) >= 2 and candidate[0] in _SEALED_O_TWINS \
                     and candidate[1] in "134" \
                     and (len(candidate) == 2 or candidate[2] in "-_"
                          or ord(candidate[2]) > 127):
                 raise ValueError(
                     "model must not use a look-alike reasoning family")
-            for prefix in _REASONING_PREFIXES:
+            for prefix in _SEALED_REASONING_PREFIXES:
                 if candidate == prefix or candidate.startswith(
                         (prefix + "-", prefix + ".")):
+                    return True
+                # Glued variant after the hyphenated family too:
+                # "gpt-5mini"/"gpt-5terra" silently lost reasoning
+                # handling while "gpt5mini"/"o3mini" kept it (probed
+                # 2026-12-17). A letter suffix is the same family; a
+                # digit ("gpt-55") stays a different family.
+                if candidate.startswith(prefix) \
+                        and len(candidate) > len(prefix) \
+                        and candidate[len(prefix)].isalpha():
+                    return True
+                # Glued honest spelling: a provider dropping the
+                # hyphen ("gpt5", "gpt5.6-terra", "o3mini") silently
+                # lost reasoning handling, like "gpt_5" before it was
+                # recognised (probed 2026-12-17). A digit right after
+                # the family digit stays a different family ("gpt50",
+                # "o34" remain non-reasoning); a letter suffix is the
+                # same family with a glued variant name.
+                glued = "gpt5" if prefix == "gpt-5" else prefix
+                if candidate == glued or (
+                        candidate.startswith(glued)
+                        and len(candidate) > len(glued)
+                        and (candidate[len(glued)].isalpha()
+                             or candidate[len(glued)] in "-.")):
                     return True
     return False

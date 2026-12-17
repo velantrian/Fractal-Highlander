@@ -224,19 +224,50 @@ def _source_identity_key(value: str) -> str:
         .translate(_SOURCE_SKELETON).translate(_SOURCE_SAME_SCRIPT)
 
 
+def _class_claim_is_real(value) -> bool:
+    # Generic-stream arm guard (mirror of core/read_receipts): an
+    # object whose __class__ claim disagrees with its real type must
+    # not fall through to its inventing __iter__ and attest sources
+    # it never stored (2026-12-17 probe: claim=int/object/float/bool
+    # minted a provenance id over forged ep:forged-* ids; claim=str/
+    # list/dict already failed closed via the bare/subclass arms).
+    # Honest generators and custom iterables claim their real type.
+    try:
+        return value.__class__ is type(value)
+    except BaseException:
+        return False
+
+
 def _sources(source_ids: Iterable[str]) -> list[str]:
     # A bare string is one id mistakenly passed as an iterable of characters;
     # a dict would silently contribute only its keys. Both are caller bugs,
     # and provenance built on them would attest to sources that never existed.
-    if isinstance(source_ids, (str, bytes, dict)) or source_ids is None:
+    # Classification itself is caller code: a hostile __class__
+    # property raised KeyboardInterrupt/SystemExit/custom BaseException
+    # (secret message verbatim) out of isinstance before any guard ran
+    # (probed 2026-12-17). Sync surface, no await point, so fail
+    # closed clean like the sibling modules; our own TypeErrors are
+    # raised after the guarded block so their messages stay exact.
+    try:
+        bare = isinstance(source_ids, (str, bytes, dict)) or source_ids is None
+        plain_container = type(source_ids) in (list, tuple, set, frozenset)
+        subclass_container = (not plain_container
+                              and isinstance(source_ids,
+                                             (list, tuple, set, frozenset)))
+    except BaseException:
+        raise TypeError(
+            "source_ids must be an iterable of source id strings") from None
+    if bare:
         raise TypeError("source_ids must be an iterable of source id strings")
     # A list/tuple/set subclass overriding __iter__ invents sources that
     # were never in the container and attests provenance over them.
     # Plain containers and plain generators (trusted iterators, bounded
     # by the scan cap below) stay legitimate.
-    if type(source_ids) in (list, tuple, set, frozenset):
+    if plain_container:
         iterator = iter(source_ids)
-    elif isinstance(source_ids, (list, tuple, set, frozenset)):
+    elif subclass_container:
+        raise TypeError("source_ids must be a plain container or iterator")
+    elif not _class_claim_is_real(source_ids):
         raise TypeError("source_ids must be a plain container or iterator")
     else:
         iterator = None
@@ -245,9 +276,12 @@ def _sources(source_ids: Iterable[str]) -> list[str]:
             iterator = iter(source_ids)
         except TypeError:
             raise TypeError("source_ids must be an iterable of source id strings") from None
-        except Exception as exc:
+        except BaseException as exc:
             # A driver-backed iterable raising here leaked its raw
-            # message (bolt URI/credentials) verbatim; type only.
+            # message (bolt URI/credentials) verbatim; a forged
+            # KeyboardInterrupt/SystemExit/custom BaseException escaped
+            # the old except Exception entirely (probed 2026-12-17).
+            # Type only.
             raise ValueError(
                 f"source_ids iterator raised {safe_type_name(exc)}") from None
     sources = set()
@@ -259,11 +293,14 @@ def _sources(source_ids: Iterable[str]) -> list[str]:
             value = next(iterator)
         except StopIteration:
             break
-        except Exception as exc:
+        except BaseException as exc:
             # Same leak mid-stream: a generator wrapping a driver
             # cursor propagated "bolt://user:SECRET@host" verbatim
-            # into logs/responses (probed 2026-12-16). Type only,
-            # never the raw message, like the sibling modules.
+            # into logs/responses (probed 2026-12-16), and a forged
+            # KeyboardInterrupt/SystemExit/custom BaseException from
+            # __next__ escaped except Exception entirely (probed
+            # 2026-12-17). Type only, never the raw message, like
+            # the sibling modules.
             raise ValueError(
                 f"source_ids iterator raised {safe_type_name(exc)}") from None
         scanned += 1

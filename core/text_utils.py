@@ -6,6 +6,7 @@ Eliminates duplication of fingerprint, normalize_text, etc.
 """
 
 import hashlib
+import sys
 import math
 import re
 import unicodedata
@@ -14,6 +15,19 @@ from typing import List
 
 
 _SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
+
+
+def _is_real(value, cls) -> bool:
+    # isinstance consults the instance's __class__ attribute, so a
+    # hostile property raising KeyboardInterrupt/SystemExit/custom
+    # BaseException (secret in the message) escaped verbatim through
+    # every classification in this module -- the foundation most other
+    # core modules import (probed 2026-12-17: 84 holes across the
+    # _require_str/_require_int entry points and the identity guards),
+    # and a __class__=str/int spoof crashed base-class reads with a raw
+    # descriptor TypeError. Classify by real type; honest subclasses
+    # still pass and are read through the base class.
+    return issubclass(type(value), cls)
 
 
 def strict_json_float(literal: str) -> float:
@@ -49,13 +63,41 @@ def safe_type_name(value) -> str:
     of a hostile KeyboardInterrupt (probed 2026-12-17)."""
     try:
         # A class object attests its own name; an instance, its type's.
-        name = value.__name__ if isinstance(value, type) \
+        name = value.__name__ if _is_real(value, type) \
             else type(value).__name__
     except BaseException:
         return "object"
     if type(name) is not str or not _SAFE_TYPE_NAME.fullmatch(name):
         return "object"
     return name
+
+_STDERR_TEXT_CAP = 65536
+
+
+def safe_stderr_print(text) -> None:
+    """Best-effort stderr line for error paths. Never raises: a broken
+    or hostile sys.stderr (BrokenPipeError/OSError, or a forged
+    BaseException carrying a secret) must not mask the real error,
+    replace the intended exit code, or lose a JSON-RPC error reply
+    (probed 2026-12-17: main() 9/9 holes). Only the real stored
+    characters of a str are attested -- a str subclass overriding
+    __str__/__format__ forged a fake record -- and the line is capped
+    so a huge provider error cannot flood stderr (probed 2026-12-17:
+    forged record + 5M chars passed through)."""
+    try:
+        if _is_real(text, str):
+            text = _plain_str(text)
+        else:
+            # str() of a non-str can itself return a str subclass
+            # overriding __str__/__len__ (probed 2026-12-17: forged
+            # record + lying-len flood, 8/36) -- rebuild plain too.
+            text = _plain_str(str(text))
+        if len(text) > _STDERR_TEXT_CAP:
+            text = (text[:_STDERR_TEXT_CAP]
+                    + f"...[truncated {len(text) - _STDERR_TEXT_CAP} chars]")
+        print(text, file=sys.stderr)
+    except BaseException:
+        pass
 
 
 def _plain_str(value: str) -> str:
@@ -68,14 +110,14 @@ def _plain_str(value: str) -> str:
 
 
 def _require_str(value, field: str = "text") -> str:
-    if not isinstance(value, str):
+    if not _is_real(value, str):
         raise TypeError(f"{field} must be a string")
     return _plain_str(value)
 
 
 def _require_int(value, field: str) -> int:
     # bool is an int subclass: True as a length silently meant 1.
-    if isinstance(value, bool) or not isinstance(value, int):
+    if _is_real(value, bool) or not _is_real(value, int):
         raise TypeError(f"{field} must be an integer")
     # An int subclass overriding __lt__ bypassed the >= 0 cap:
     # truncate_text(text, EvilInt(-5)) sliced text[:-5] and attested a
@@ -562,7 +604,7 @@ def has_mixed_confusable_scripts(text: str) -> bool:
     NFKC folds first so compatibility forms count as the script they
     imitate. Pure single-script words stay legal.
     """
-    if not isinstance(text, str):
+    if not _is_real(text, str):
         return True
     folded = unicodedata.normalize(
         "NFKC", _safe_unicode(_plain_str(text)))
@@ -610,7 +652,7 @@ def is_mixed_script_identifier(text: str) -> bool:
     A combining mark left over after NFKC composition (decomposed \u0439
     composes away) is also a twin-maker and counts as mixed.
     """
-    if not isinstance(text, str):
+    if not _is_real(text, str):
         return True
     plain = _safe_unicode(_plain_str(text))
     if plain.isascii():
@@ -1116,7 +1158,7 @@ def is_hash_like(value: str) -> bool:
     # and a __len__ lie bypassed the 256 cap below.
     if value is None:
         return True
-    if not isinstance(value, str):
+    if not _is_real(value, str):
         return False
     value = _plain_str(value)
     if value == "":
@@ -1580,7 +1622,7 @@ def normalize_entity_name(name: str) -> str | None:
     Returns:
         Normalized name or None if invalid
     """
-    if not isinstance(name, str):
+    if not _is_real(name, str):
         return None
     # Plain-str before any check: a subclass __len__/__bool__ lie
     # attested a stored 100k name as a 3-char entity identity.
@@ -1884,21 +1926,21 @@ _CREDENTIAL_PATTERNS = (
                 r"|service)[_-]?key"
                 r"|connection[_-]?string|(?<![a-z])dsn(?![a-z])"
                 r"|(?<![a-z])jwt(?![a-z])"
-                r")[\w.-]*>)[^<\r\n]*"), ""),
+                r")[\w.-]*>)[^<\r\n]*"), "", "core"),
     # URL query/fragment credential parameters (same probe:
     # OAuth callback "?code=<v>&state=..." and signed-URL
     # "?sig="/"&signature=" echoed whole, while bare prose
     # "code: 404" / "email signature: ..." must stay honest --
     # so these names are cut only in query position, value to
     # the next "&" so honest neighbours survive).
-    (re.compile(r"(?i)([?&#](?:code|sig|signature)=)[^&\s]*"), ""),
+    (re.compile(r"(?i)([?&#](?:code|sig|signature)=)[^&\s]*"), "", "="),
     # URL userinfo: greedy to the LAST @ before the path, so a
     # password containing "@" is cut whole; bare token userinfo too.
     (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)"
-                r"(?:[^\s/]*:[^\s/]*@|[A-Za-z0-9._~+/=-]{16,}@)"), "@"),
+                r"(?:[^\s/]*:[^\s/]*@|[A-Za-z0-9._~+/=-]{16,}@)"), "@", "://"),
     # Keyword assignment; value quoted (spaces inside), else one token.
     (re.compile(r"(?i)(?<![\w-])(" + _CREDENTIAL_KEY + _CREDENTIAL_SEP + r")"
-                r"(?:\"[^\r\n\"]*\"|'[^\r\n']*'|\"[^\r\n]*|'[^\r\n]*|\S+)"), ""),
+                r"(?:\"[^\r\n\"]*\"|'[^\r\n']*'|\"[^\r\n]*|'[^\r\n]*|\S+)"), "", "core"),
     # Bare "key:" only at a word boundary, so monkey/keyboard and
     # key_count stay honest while "key: <v>" is cut (fail closed:
     # a dict-key diagnostic loses its value, never the reverse).
@@ -1906,7 +1948,7 @@ _CREDENTIAL_PATTERNS = (
     # whole next to the already-closed "ключ доступа:".
     (re.compile(r"(?i)(?<![\w-])([\"']?(?:key|kлюч)[\"']?"
                 + _CREDENTIAL_SEP + r")"
-                r"(?:\"[^\r\n\"]*\"|'[^\r\n']*'|\S+)"), ""),
+                r"(?:\"[^\r\n\"]*\"|'[^\r\n']*'|\S+)"), "", "core"),
     # PEM private-key block (probed 2026-12-17: the experience
     # policy cuts it, this central editor echoed it whole, so
     # every core surface using it leaked the key material).
@@ -1916,34 +1958,34 @@ _CREDENTIAL_PATTERNS = (
     (re.compile(r"(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY"
                 r"(?: BLOCK)?-----)"
                 r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY"
-                r"(?: BLOCK)?-----|[\s\S]*)"), ""),
+                r"(?: BLOCK)?-----|[\s\S]*)"), "", "-----begin"),
     # CLI credential flags (probed 2026-12-17: "sshpass -p <v>",
     # "curl -u user:<v>", "mysql -p<v>" echoed whole in command
     # lines; "curl -u user" / "mysql -p db" prompt forms honest).
     (re.compile(r"(?i)(\bsshpass\s+(?:-p[ \t]*|--password[= ]))\S+"),
-     ""),
+     "", "sshpass"),
     (re.compile(r"(?i)(\b(?:curl|wget)\b[^\r\n]*?[ \t]"
-                r"(?:-u[ \t]*|--user[= ])[\w.@-]+:)\S+"), ""),
+                r"(?:-u[ \t]*|--user[= ])[\w.@-]+:)\S+"), "", ("curl", "wget")),
     (re.compile(r"(?i)(\b(?:mysql|mysqldump|mariadb)\b[^\r\n]*?"
-                r"[ \t]-p)\S+"), ""),
+                r"[ \t]-p)\S+"), "", ("mysql", "mariadb")),
     # Bracket label and value-on-next-line (same probe:
     # "[password] <v>" and "password\n<v>" echoed; credential-
     # shaped value only, so "[password] expired" stays honest).
     (re.compile(r"(?i)(\[(?:password|passwd|passphrase|token"
                 r"|secret|api[ _-]*key|пapoль|cekpet|kлюч)\][ \t]*)"
                 r"(?!(?:policy|expired|mismatch|invalid|required)\b)"
-                r"(?=\S*(?:\d|[._~+/=-]))\S{6,}[^\r\n]*"), ""),
+                r"(?=\S*(?:\d|[._~+/=-]))\S{6,}[^\r\n]*"), "", "core"),
     (re.compile(r'(?i)(?<![\w-])(["\']?[\w-]*?(?:password|passwd'
                 r"|passphrase|passcode|pwd|token|secret|пapoль"
                 r'|cekpet)s?(?:[_-][\w-]*)?["\']?[ \t]*\r?\n[ \t]*)'
                 r"(?!(?:policy|expired|mismatch|invalid|required)\b)"
-                r"(?=\S*(?:\d|[._~+/=-]))\S{6,}[^\r\n]*"), ""),
+                r"(?=\S*(?:\d|[._~+/=-]))\S{6,}[^\r\n]*"), "", "core"),
     # "пароль от <v>" with no qualified noun (same probe).
     (re.compile(r"(?i)(?<![\w-])(пapoль[ \t]+ot[ \t]+)"
-                r"(?=\S*(?:\d|[._~+/=-]))\S{6,}[^\r\n]*"), ""),
+                r"(?=\S*(?:\d|[._~+/=-]))\S{6,}[^\r\n]*"), "", "core"),
     # Bare Russian "код: 123456" -- digit value only, so
     # "код ошибки: 404" / "код страны: DE" stay honest.
-    (re.compile(r"(?i)(?<![\w-])(koд\s*[:=]\s*)\d{4,12}(?!\d)"), ""),
+    (re.compile(r"(?i)(?<![\w-])(koд\s*[:=]\s*)\d{4,12}(?!\d)"), "", "core"),
     # Short digit code after a bare space ("security code 1234",
     # "sms code 1234", "pin 1234"): below the bare-space 6-char
     # floor, so a narrow digit-only pattern for qualified code
@@ -1961,21 +2003,21 @@ _CREDENTIAL_PATTERNS = (
                 # -- digit value directly after the label only).
                 r"|пиn(?:[ _-]*koд)?|koд[ _-]*пoдtbepждenия"
                 r"|koд[ _-]*дoctyпa|oдnopaзobый[ _-]*koд|koд"
-                r")[ \t]+)\d{4,8}(?!\d)"), ""),
+                r")[ \t]+)\d{4,8}(?!\d)"), "", "core"),
     # Labelled payment shapes (same probe: card/card_number/
     # credit_card and iban echoed; experience.redaction already
     # cuts card_number -- the central core editor lagged.  Shape
     # only: "card: greeting" / "iban count: 2" stay honest).
     (re.compile(r"(?i)(?<![\w-])((?:[\w-]+[_-])?(?:credit[ _-]*)?"
                 r"card(?:[ _-]*(?:number|no|num))?\s*[:=]\s*)"
-                r"\d(?:[ -]?\d){12,18}(?!\d)"), ""),
+                r"\d(?:[ -]?\d){12,18}(?!\d)"), "", "card"),
     (re.compile(r"(?i)(?<![\w-])((?:[\w-]+[_-])?iban\s*[:=]\s*)"
                 r"[a-z]{2}\d{2}(?:[ ]?[a-z0-9]{4}){2,}"
-                r"(?:[ ]?[a-z0-9]{1,3})?\b"), ""),
-    (_CREDENTIAL_PUNCT_SEP_RE, ""),
-    (_CREDENTIAL_BARE_SPACE_RE, ""),
+                r"(?:[ ]?[a-z0-9]{1,3})?\b"), "", "iban"),
+    (_CREDENTIAL_PUNCT_SEP_RE, "", "core"),
+    (_CREDENTIAL_BARE_SPACE_RE, "", "core"),
     # Bare auth schemes and provider/JWT shapes wherever they appear.
-    (re.compile(r"(?i)(\b(?:bearer|basic)\s+)\S+"), ""),
+    (re.compile(r"(?i)(\b(?:bearer|basic)\s+)\S+"), "", ("bearer", "basic")),
     (re.compile(
         r"\b(?:sk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{8,}"
         r"|[srp]k_(?:live|test)_[A-Za-z0-9]{8,}"
@@ -1995,7 +2037,7 @@ _CREDENTIAL_PATTERNS = (
         r"|pplx-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1[0-9A-Z]{50,}"
         r"|dop_v1_[0-9a-f]{64}|lin_api_[A-Za-z0-9]{32,}"
         r"|sbp_[0-9a-f]{40}|xapp-\d-[A-Z0-9]+-\d+-[0-9a-f]{32,}"
-        r"|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,})\b"), ""),
+        r"|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,})\b"), "", None),
     # Bare password hashes are credential material wherever they
     # appear (bcrypt, unix crypt, argon2 PHC); full structure
     # required, so "$6" prices stay readable.  No leading \b:
@@ -2006,8 +2048,27 @@ _CREDENTIAL_PATTERNS = (
         r"\$[./A-Za-z0-9]{13,}"
         r"|\$y\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+"
         r"|\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+"
-        r"\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+"), ""),
+        r"\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+"), "", "$"),
 )
+# Fast-path gate for the credential patterns (probed 2026-12-17:
+# honest 50k-char text cost ~390 ms, ~75% in the keyword patterns
+# whose lazy [\w-]*? prefix tries ~80 alternatives at every word).
+# Every "core"-gated pattern alternative contains one of these
+# literal cores in the folded text, so when no core is present the
+# pattern cannot match and is skipped -- semantics unchanged,
+# differential-fuzzed against the ungated editor.  Other gates are
+# a literal (or tuple of literals) the pattern requires, checked
+# in the lowercased fold; None means always run.  The dotted /
+# dotless i pair is the one (?i) spelling NFKC does not fold, so
+# its presence disables gating entirely.
+_CREDENTIAL_CORES = (
+    "pass", "pwd", "secret", "token", "key", "credential", "cookie",
+    "authorization", "session", "seed", "otp", "pin", "cvv", "cvc",
+    "auth", "code", "2fa", "пapoль", "cekpet", "kлюч", "koд",
+    "cred", "пиn", "mnemonic", "recovery", "sid", "link", "psk",
+    "answer", "maiden", "otbet", "kontpoльnый", "bearer",
+    "assertion", "signature", "signed", "url", "connection", "dsn",
+    "jwt")
 _CREDENTIAL_PHRASE_RE = re.compile(
     r"(?i)(?<![\w-])([\"']?[\w-]*?(?:"
     + "|".join(_CREDENTIAL_PHRASE_KEYS)
@@ -2035,9 +2096,21 @@ def redact_credential_text(text: str) -> str:
             folded_chars.append(folded.translate(_CREDENTIAL_HOMOGLYPHS))
             origin.append(i)
     folded = "".join(folded_chars)
+    low = folded.lower()
+    gating = "\u0131" not in folded and "\u0130" not in folded
+    core_open = not gating or any(c in low for c in _CREDENTIAL_CORES)
     spans = []
-    for pattern, suffix in ((_CREDENTIAL_PHRASE_RE, ""),) \
+    for pattern, suffix, gate in ((_CREDENTIAL_PHRASE_RE, "", "core"),) \
             + _CREDENTIAL_PATTERNS:
+        if gating and gate is not None:
+            if gate == "core":
+                if not core_open:
+                    continue
+            elif _is_real(gate, tuple):
+                if not any(g in low for g in gate):
+                    continue
+            elif gate not in low:
+                continue
         for m in pattern.finditer(folded):
             prefix = m.group(1) if m.lastindex else ""
             if prefix and _CREDENTIAL_SAFE_SUFFIX.search(prefix):

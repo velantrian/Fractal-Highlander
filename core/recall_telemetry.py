@@ -76,11 +76,71 @@ _IDENTITY_SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
 })
 _IDENTITY_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
 
+# Sealed import-time copies (2026-12-17 hostile-eq probe): functions
+# consult only these, so reassigning a module global to an
+# always-True/raising __contains__ registry, a huge/tiny cap, a
+# raising translate mapping or a forged helper attests/refuses
+# nothing and leaks no KeyboardInterrupt+secret. _DRIVER_TIMEOUT_
+# SECONDS stays a test seam, validated exact/finite/bounded below.
+from types import MappingProxyType as _MappingProxyType
+
+_SEALED_MAX_ID_CHARS = _MAX_ID_CHARS
+_SEALED_MAX_QUERY_CHARS = _MAX_QUERY_CHARS
+_SEALED_MAX_OBJECT_UUIDS = _MAX_OBJECT_UUIDS
+_SEALED_MAX_COUNT = _MAX_COUNT
+_SEALED_DRIVER_TIMEOUT_SECONDS = _DRIVER_TIMEOUT_SECONDS
+_SEALED_INVISIBLE_BLANKS = frozenset(_INVISIBLE_BLANKS)
+_SEALED_MC_VIRAMAS = frozenset(_MC_VIRAMAS)
+_SEALED_FORMAT_MN_GLYPHS = frozenset(FORMAT_MN_GLYPHS)
+_SEALED_PATH_BRACKET = frozenset(IDENTIFIER_PATH_BRACKET_LOOKALIKES)
+_SEALED_BOX = frozenset(MODEL_SEPARATOR_BOX_LOOKALIKES)
+_SEALED_COLON = frozenset(IDENTIFIER_COLON_LOOKALIKES)
+_SEALED_SEPARATOR = frozenset(IDENTIFIER_SEPARATOR_LOOKALIKES)
+_SEALED_PIPE_BACKSLASH = frozenset(IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES)
+_SEALED_IDENTITY_SKELETON = _MappingProxyType(dict(_IDENTITY_SKELETON))
+_SEALED_IDENTITY_SKELETON_UPPER = _MappingProxyType(
+    dict(_IDENTITY_SKELETON_UPPER))
+_SEALED_IDENTITY_SAME_SCRIPT = _MappingProxyType(dict(_IDENTITY_SAME_SCRIPT))
+_SEALED_BOUNDED_AWAIT = bounded_await
+_SEALED_HAS_DOT_LOOKALIKE = has_identifier_dot_lookalike
+_SEALED_HAS_NON_ASCII_DIGIT = has_non_ascii_decimal_digit
+_SEALED_IS_MIXED_SCRIPT = is_mixed_script_identifier
+
+
+def _driver_timeout() -> float:
+    value = _DRIVER_TIMEOUT_SECONDS
+    if type(value) in (int, float) and 0 < value <= _SEALED_DRIVER_TIMEOUT_SECONDS:
+        return float(value)  # NaN/inf/hostile __float__ never reach here
+    return _SEALED_DRIVER_TIMEOUT_SECONDS
+
 
 def _identity_key(value: str) -> str:
-    return unicodedata.normalize("NFKC", value.translate(_IDENTITY_SKELETON_UPPER)) \
-        .translate(_IDENTITY_SKELETON_UPPER).casefold() \
-        .translate(_IDENTITY_SKELETON).translate(_IDENTITY_SAME_SCRIPT)
+    return unicodedata.normalize("NFKC", value.translate(_SEALED_IDENTITY_SKELETON_UPPER)) \
+        .translate(_SEALED_IDENTITY_SKELETON_UPPER).casefold() \
+        .translate(_SEALED_IDENTITY_SKELETON).translate(_SEALED_IDENTITY_SAME_SCRIPT)
+
+
+def _isinstance_safe(value, types) -> bool:
+    # Classify by real type only: isinstance consults __class__, so a
+    # hostile property raising KeyboardInterrupt/SystemExit/custom
+    # BaseException escaped verbatim with its secret, and a spoofed
+    # __class__=str/list/dict passed the check (2026-12-17 probe:
+    # helper spoof + inventing generic stream). type() consults
+    # neither; honest subclasses still pass and are read via the
+    # base class, spoofs attest nothing. Mirror of core/dedupe_review.
+    return issubclass(type(value), types)
+
+
+def _class_claim_is_real(value) -> bool:
+    # Generic-stream arm guard (mirror of core/read_receipts): an
+    # object whose __class__ claim raises or disagrees with its real
+    # type must not fall through to its inventing __iter__ and attest
+    # rows/uuids it never stored. Honest generators/iterables claim
+    # their real type and are unchanged.
+    try:
+        return value.__class__ is type(value)
+    except BaseException:
+        return False
 
 
 def _plain_str(value: str) -> str:
@@ -100,7 +160,7 @@ def _has_visible_base(text: str) -> bool:
     # under LNS: the visible base is a letter, number or So symbol
     # ("$100", "☀" stay legit).
     return any(
-        ch not in _INVISIBLE_BLANKS
+        ch not in _SEALED_INVISIBLE_BLANKS
         and (unicodedata.category(ch)[0] in "LN"
              or unicodedata.category(ch) == "So")
         for ch in text
@@ -111,11 +171,11 @@ def _clean_id(value, field: str) -> str:
     # Telemetry keys are identity: a bidi/zero-width look-alike user or
     # object must not mint a parallel telemetry partition, and a coerced
     # 123/None/True must not become somebody's recorded usage.
-    if not isinstance(value, str):
+    if not _isinstance_safe(value, str):
         raise ValueError(f"{field} is required for recall telemetry")
     try:
         str.__len__(value)
-    except Exception:
+    except BaseException:  # sync surface, no await: no genuine cancel
         # __class__ spoof: raw TypeError carried the forged type
         # name into logs; refuse clean instead.
         raise ValueError(f"{field} is required for recall telemetry") from None
@@ -124,10 +184,13 @@ def _clean_id(value, field: str) -> str:
     # legal (documented strip contract), a huge shell does not.
     # Real stored length: a subclass lying __len__=1 smuggled a
     # 2M-char padding shell past the raw bound.
-    if str.__len__(value) > _MAX_ID_CHARS + 64:
+    if str.__len__(value) > _SEALED_MAX_ID_CHARS + 64:
         raise ValueError(f"{field} is required for recall telemetry")
-    cleaned = _plain_str(value).strip()
-    if not cleaned or len(cleaned) > _MAX_ID_CHARS:
+    try:
+        cleaned = _plain_str(value).strip()
+    except BaseException:  # stateful __class__ flip str->non-str
+        raise ValueError(f"{field} is required for recall telemetry") from None
+    if not cleaned or len(cleaned) > _SEALED_MAX_ID_CHARS:
         raise ValueError(f"{field} is required for recall telemetry")
     # NFKC-unstable ids (NFD cafe+U+0301, Angstrom/Kelvin signs,
     # decomposed Hangul jamo) are twins of the composed identity
@@ -135,25 +198,25 @@ def _clean_id(value, field: str) -> str:
     if unicodedata.normalize("NFKC", cleaned) != cleaned:
         raise ValueError(f"{field} must not contain whitespace or control characters")
     if any(
-        ch.isspace() or ch in _INVISIBLE_BLANKS or ch in _MC_VIRAMAS
+        ch.isspace() or ch in _SEALED_INVISIBLE_BLANKS or ch in _SEALED_MC_VIRAMAS
         or ch in "/\\[]"
-        or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+        or ch in _SEALED_PATH_BRACKET
             # Box/colon separator twins (central registries): render as
             # "velan|x"/"velan:x" yet keyed a parallel id beside it.
-            or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
-            or ch in IDENTIFIER_COLON_LOOKALIKES
-            or ch in IDENTIFIER_SEPARATOR_LOOKALIKES
+            or ch in _SEALED_BOX
+            or ch in _SEALED_COLON
+            or ch in _SEALED_SEPARATOR
             # Pipe/backslash twins (central registry): "velan¦x" /
             # "velan∖x" rendered as the separator spelling yet keyed
             # a parallel partition (2026-12-16 Strazh probe).
-            or ch in IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES
+            or ch in _SEALED_PIPE_BACKSLASH
         or unicodedata.category(ch)[0] in "CZ"
         for ch in cleaned
     ):
         raise ValueError(f"{field} must not contain whitespace or control characters")
-    if has_identifier_dot_lookalike(cleaned) or has_non_ascii_decimal_digit(cleaned):
+    if _SEALED_HAS_DOT_LOOKALIKE(cleaned) or _SEALED_HAS_NON_ASCII_DIGIT(cleaned):
         raise ValueError(f"{field} must not contain whitespace or control characters")
-    if is_mixed_script_identifier(cleaned):
+    if _SEALED_IS_MIXED_SCRIPT(cleaned):
         raise ValueError(f"{field} must not mix Cyrillic and Latin letters")
     if not _has_visible_base(cleaned):
         raise ValueError(f"{field} must not contain whitespace or control characters")
@@ -164,8 +227,12 @@ def _record_get(record, key: str):
     # A dict subclass get() invented counts/dates never in storage,
     # and a forged-hash/eq key could answer for a plain key: read
     # stored pairs, exact plain-str keys only.
-    if isinstance(record, dict):
-        for stored_key, stored_value in dict.items(record):
+    if _isinstance_safe(record, dict):
+        try:
+            stored_items = dict.items(record)
+        except BaseException:  # stateful __class__ flip dict->non-dict
+            return None
+        for stored_key, stored_value in stored_items:
             if type(stored_key) is str and stored_key == key:
                 return stored_value
         return None
@@ -173,18 +240,22 @@ def _record_get(record, key: str):
     # attest nothing instead of crashing the reader. The getattr
     # itself can be a raising property: its raw message (secrets,
     # forged log lines) must not leak either (2026-12-16).
+    # BaseException too (2026-12-17 probe): a forged
+    # KeyboardInterrupt/SystemExit/custom BaseException from the
+    # property/getter/getitem escaped verbatim with its message;
+    # sync caller code, no await point, nothing genuine to swallow.
     try:
         getter = getattr(record, "get", None)
-    except Exception:
+    except BaseException:
         return None
     if callable(getter):
         try:
             return getter(key)
-        except Exception:
+        except BaseException:
             return None
     try:
         return record[key]
-    except Exception:
+    except BaseException:
         return None
 
 
@@ -195,7 +266,7 @@ def _clean_count(value) -> int:
     # and poisoned downstream repr/json.
     if type(value) is not int:
         return 0
-    return value if 0 <= value <= _MAX_COUNT else 0
+    return value if 0 <= value <= _SEALED_MAX_COUNT else 0
 
 
 def _bounded_records(result) -> list:
@@ -204,23 +275,37 @@ def _bounded_records(result) -> list:
     # proves duplicate identity), so an endless records stream is bounded.
     try:
         records = result.records
-    except Exception:
+    except BaseException:  # hostile property, sync surface
         return []
     # A list/tuple subclass __iter__ invented rows over empty
     # storage; read the stored container via the base class.
-    if isinstance(records, list):
-        records = list.__iter__(records)
-    elif isinstance(records, tuple):
-        records = tuple.__iter__(records)
-    elif isinstance(records, (set, frozenset)):
-        # Set subclass __iter__ invented recall_count=999 over
-        # empty storage (2026-12-16 probe).
-        records = (set.__iter__(records) if isinstance(records, set)
-                   else frozenset.__iter__(records))
-    elif isinstance(records, dict):
-        # A dict is not a row stream; a dict subclass __iter__
-        # invented recall_count=999 over empty storage (2026-12-16
-        # Strazh probe). Attest nothing.
+    # Classify once: a stateful __class__ flipping between checks
+    # must not route a non-list into list.__iter__ (raw TypeError).
+    _is_list = _isinstance_safe(records, list)
+    _is_tuple = not _is_list and _isinstance_safe(records, tuple)
+    _is_set = not (_is_list or _is_tuple) and _isinstance_safe(records, set)
+    _is_frozen = not (_is_list or _is_tuple or _is_set) \
+        and _isinstance_safe(records, frozenset)
+    try:
+        if _is_list:
+            records = list.__iter__(records)
+        elif _is_tuple:
+            records = tuple.__iter__(records)
+        elif _is_set or _is_frozen:
+            # Set subclass __iter__ invented recall_count=999 over
+            # empty storage (2026-12-16 probe).
+            records = (set.__iter__(records) if _is_set
+                       else frozenset.__iter__(records))
+        elif _isinstance_safe(records, dict):
+            # A dict is not a row stream; a dict subclass __iter__
+            # invented recall_count=999 over empty storage (2026-12-16
+            # Strazh probe). Attest nothing.
+            return []
+        elif not _class_claim_is_real(records):
+            # Spoofed/raising __class__ claim + inventing __iter__
+            # attested forged rows; honest streams claim real type.
+            return []
+    except BaseException:  # stateful __class__ flip container->non
         return []
     rows = []
     try:
@@ -228,7 +313,7 @@ def _bounded_records(result) -> list:
             rows.append(row)
             if len(rows) >= 2:
                 break
-    except Exception:
+    except BaseException:
         # A stream dying mid-iteration is a partial read: rows-so-far
         # would attest as complete (a duplicate identity past the
         # death stays invisible). Attest nothing instead.
@@ -243,10 +328,20 @@ async def _execute(driver, query, **kwargs):
     # wait_for: a driver swallowing CancelledError hung wait_for
     # forever, and one returning after swallowing it had its forged
     # success attested (2026-12-16 probe).
+    # Evaluate the sync driver surface separately (2026-12-17
+    # probe): execute_query(...) raising KeyboardInterrupt/
+    # SystemExit/custom BaseException -- or a forged sync
+    # CancelledError masquerading as outer cancellation -- escaped
+    # before bounded_await ever saw a coroutine. No query was
+    # attempted, so it is a clean store failure, not cancellation.
     try:
-        return await bounded_await(
-            driver.execute_query(query, **kwargs),
-            timeout=_DRIVER_TIMEOUT_SECONDS,
+        awaitable = driver.execute_query(query, **kwargs)
+    except BaseException:
+        raise RuntimeError("recall telemetry store unavailable") from None
+    try:
+        return await _SEALED_BOUNDED_AWAIT(
+            awaitable,
+            timeout=_driver_timeout(),
         )
     except asyncio.CancelledError:
         raise
@@ -262,16 +357,19 @@ _FORMAT_CHARS = re.compile(
 # into parallel fingerprints ("hel\x00lo" != "hello"); whitespace
 # controls (\t\n\v\f\r, \x1c-\x1f, NEL \x85) stay word separators.
 _CONTROL_CHARS = re.compile("[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
+_SEALED_SURROGATES = _SURROGATES
+_SEALED_FORMAT_CHARS = _FORMAT_CHARS
+_SEALED_CONTROL_CHARS = _CONTROL_CHARS
 
 
 def query_fingerprint(query: str) -> str:
-    if not isinstance(query, str):
+    if not _isinstance_safe(query, str):
         raise ValueError("query must be a string")
     try:
         query_len = str.__len__(query)
-    except Exception:
+    except BaseException:
         raise ValueError("query must be a string") from None
-    if query_len > _MAX_QUERY_CHARS:  # lying __len__ bypass
+    if query_len > _SEALED_MAX_QUERY_CHARS:  # lying __len__ bypass
         raise ValueError("query is too large to fingerprint")
     # Lone surrogates cannot be UTF-8 encoded; replace like text_utils
     # instead of crashing the receipt/telemetry path. Canonicalise so
@@ -279,9 +377,13 @@ def query_fingerprint(query: str) -> str:
     # partitions: NFKC (fullwidth/NFD twins), format chars removed
     # (ZWSP/bidi inside a word), casefold (STRASSE == straße). Punctu-
     # ation stays significant: this hash also binds context receipts.
-    safe = _SURROGATES.sub("\ufffd", _plain_str(query))
-    safe = _CONTROL_CHARS.sub(
-        "", _FORMAT_CHARS.sub("", unicodedata.normalize("NFKC", safe)))
+    try:
+        plain_query = _plain_str(query)
+    except BaseException:  # stateful __class__ flip str->non-str
+        raise ValueError("query must be a string") from None
+    safe = _SEALED_SURROGATES.sub("\ufffd", plain_query)
+    safe = _SEALED_CONTROL_CHARS.sub(
+        "", _SEALED_FORMAT_CHARS.sub("", unicodedata.normalize("NFKC", safe)))
     # The format-char list was not exhaustive: other Cf chars
     # (U+0600, U+0890, ...) and invisible blanks split one query
     # into parallel fingerprints. Drop every Cf / blank glyph.
@@ -292,12 +394,12 @@ def query_fingerprint(query: str) -> str:
         # "hello" + U+E000 / U+FE0F / U+20DD != "hello".
         safe = "".join(
             ch for ch in safe
-            if ch not in _INVISIBLE_BLANKS
-            and ch not in _MC_VIRAMAS
+            if ch not in _SEALED_INVISIBLE_BLANKS
+            and ch not in _SEALED_MC_VIRAMAS
             # FORMAT_MN glyphs (Mongolian FVS, Egyptian mirror/damage
             # modifiers, Khitan filler) render as nothing but carry
             # Mn, so the category gate below never saw them.
-            and ch not in FORMAT_MN_GLYPHS
+            and ch not in _SEALED_FORMAT_MN_GLYPHS
             and unicodedata.category(ch) not in ("Cf", "Co", "Cn", "Me")
             and not ("\ufe00" <= ch <= "\ufe0f"
                      or "\U000e0100" <= ch <= "\U000e01ef")
@@ -319,6 +421,7 @@ def query_fingerprint(query: str) -> str:
 # retries), and force=True re-runs after an external schema reset.
 _constraint_tasks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _constraint_tasks_by_id: dict = {}
+_SEALED_CONSTRAINT_TASKS_BY_ID = _constraint_tasks_by_id
 
 
 async def _create_recall_constraints(driver) -> None:
@@ -341,31 +444,39 @@ async def _create_recall_constraints(driver) -> None:
 def _cached_constraint_task(driver):
     # Identity-keyed: two drivers with __eq__==True/shared __hash__
     # shared one task, so DDL never ran on the second driver.
-    entry = _constraint_tasks_by_id.get(id(driver))
-    if entry is None:
+    try:
+        entry = _SEALED_CONSTRAINT_TASKS_BY_ID.get(id(driver))
+    except BaseException:
+        return None, False
+    if type(entry) is not tuple or len(entry) != 2:
         return None, False
     ref, task = entry
-    alive = ref() if isinstance(ref, weakref.ref) else ref
+    alive = ref() if _isinstance_safe(ref, weakref.ref) else ref
     return (task if alive is driver else None), False
 
 
 def _store_constraint_task(driver, task, weak: bool) -> None:
-    if len(_constraint_tasks_by_id) >= 128:
-        for key in [k for k, (r, t) in _constraint_tasks_by_id.items()
-                    if t.done() or (isinstance(r, weakref.ref) and r() is None)]:
-            del _constraint_tasks_by_id[key]
+    if len(_SEALED_CONSTRAINT_TASKS_BY_ID) >= 128:
+        for key in list(dict.keys(_SEALED_CONSTRAINT_TASKS_BY_ID)):
+            try:
+                r, t = dict.__getitem__(_SEALED_CONSTRAINT_TASKS_BY_ID, key)
+                dead = t.done() or (_isinstance_safe(r, weakref.ref) and r() is None)
+            except BaseException:  # poisoned entry: drop, never leak
+                dead = True
+            if dead:
+                dict.pop(_SEALED_CONSTRAINT_TASKS_BY_ID, key, None)
     try:
         ref = weakref.ref(driver, lambda _r, k=id(driver):
-                            _constraint_tasks_by_id.pop(k, None))
-    except TypeError:  # driver not weak-referenceable: strong ref
+                            dict.pop(_SEALED_CONSTRAINT_TASKS_BY_ID, k, None))
+    except BaseException:  # not weak-referenceable/hostile: strong ref
         ref = driver
-    _constraint_tasks_by_id[id(driver)] = (ref, task)
+    _SEALED_CONSTRAINT_TASKS_BY_ID[id(driver)] = (ref, task)
 
 
 def _drop_constraint_task(driver, task, weak: bool) -> None:
-    entry = _constraint_tasks_by_id.get(id(driver))
+    entry = _SEALED_CONSTRAINT_TASKS_BY_ID.get(id(driver))
     if entry is not None and entry[1] is task:
-        del _constraint_tasks_by_id[id(driver)]
+        del _SEALED_CONSTRAINT_TASKS_BY_ID[id(driver)]
 
 
 def _driver_of(graphiti):
@@ -375,11 +486,12 @@ def _driver_of(graphiti):
     # (2026-12-16 Strazh probe).
     try:
         return graphiti.driver
-    except Exception:
+    except BaseException:  # forged KI/SystemExit escaped verbatim
         raise RuntimeError("recall telemetry store unavailable") from None
 
 
 async def ensure_recall_constraints(graphiti, *, force: bool = False, _driver=None) -> None:
+    force = force is True  # hostile __bool__ must not leak/attest
     driver = _driver_of(graphiti) if _driver is None else _driver
     task, weak = _cached_constraint_task(driver)
     loop = asyncio.get_running_loop()
@@ -418,7 +530,7 @@ async def record_recall(graphiti, *, user_id: str, query: str, object_uuids: Ite
     Query text is not persisted; only SHA-256 fingerprint is stored.
     """
     user_id = _clean_id(user_id, "user_id")
-    if object_uuids is None or isinstance(object_uuids, (str, bytes, dict)):
+    if object_uuids is None or _isinstance_safe(object_uuids, (str, bytes, dict)):
         # A bare string used to record one telemetry row per character;
         # a dict recorded its keys. Neither is a list of retrieved ids.
         raise ValueError("object_uuids must be an iterable of ids")
@@ -427,33 +539,41 @@ async def record_recall(graphiti, *, user_id: str, query: str, object_uuids: Ite
     # A container subclass __iter__ invented victim uuids over
     # empty storage; read stored containers via the base class.
     # Generators stay caller-trusted (bounded by the scan cap).
-    if isinstance(object_uuids, list):
+    _is_list = _isinstance_safe(object_uuids, list)
+    _is_tuple = not _is_list and _isinstance_safe(object_uuids, tuple)
+    _is_set = not (_is_list or _is_tuple) \
+        and _isinstance_safe(object_uuids, set)
+    _is_frozen = not (_is_list or _is_tuple or _is_set) \
+        and _isinstance_safe(object_uuids, frozenset)
+    if _is_list:
         object_uuids = list.__iter__(object_uuids)
-    elif isinstance(object_uuids, tuple):
+    elif _is_tuple:
         object_uuids = tuple.__iter__(object_uuids)
-    elif isinstance(object_uuids, (set, frozenset)):
-        object_uuids = set.__iter__(object_uuids) if isinstance(
-            object_uuids, set) else frozenset.__iter__(object_uuids)
+    elif _is_set or _is_frozen:
+        object_uuids = set.__iter__(object_uuids) if _is_set \
+            else frozenset.__iter__(object_uuids)
+    elif not _class_claim_is_real(object_uuids):
+        raise ValueError("object_uuids must be an iterable of ids")
     try:
         iterator = iter(object_uuids)
-    except Exception:
+    except BaseException:
         raise ValueError("object_uuids must be an iterable of ids") from None
     while True:
         try:
             value = next(iterator)
         except StopIteration:
             break
-        except Exception:
+        except BaseException:
             # A dying generator attests nothing and leaks no message.
             raise ValueError("object_uuids could not be read") from None
         scanned += 1
-        if scanned > _MAX_OBJECT_UUIDS:
+        if scanned > _SEALED_MAX_OBJECT_UUIDS:
             raise ValueError("too many object_uuids for one recall")
         try:
-            blank = isinstance(value, str) \
-                and str.__len__(value) <= _MAX_ID_CHARS + 64 \
+            blank = _isinstance_safe(value, str) \
+                and str.__len__(value) <= _SEALED_MAX_ID_CHARS + 64 \
                 and not _plain_str(value).strip()
-        except Exception:
+        except BaseException:
             blank = False  # __class__ spoof: _clean_id refuses clean
         if blank:
             continue  # blank slots attest nothing, as before
@@ -617,7 +737,7 @@ async def read_recall_signals(graphiti, *, user_id: str, object_uuid: str) -> di
             # Moments only: raw string order across offsets dropped
             # honest pairs ("01:00+14:00" before "00:30-12:00" UTC).
             first_stamp = last_stamp = None
-    except Exception:
+    except BaseException:  # hostile tzinfo astimezone, sync surface
         first_stamp = last_stamp = None
     return {
         "recall_count": recall_count,

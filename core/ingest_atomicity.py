@@ -104,6 +104,20 @@ _SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
 _SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
 
 
+def _real_isinstance(value, types) -> bool:
+    """isinstance by real type only, never consulting ``__class__``.
+
+    A hostile ``__class__`` property raising KeyboardInterrupt/
+    SystemExit/custom BaseException escaped verbatim (with its
+    message) through every raw isinstance site here (2026-12-17
+    probe, 28/29), ``__class__`` spoofs crashed base-class reads,
+    and a bool spoof was accepted as authoritative_fact. Honest
+    subclasses still pass and are read via the base class; spoofs
+    attest nothing. Same guard as core.memory_ops.
+    """
+    return issubclass(type(value), types)
+
+
 def _identity_key(value: str) -> str:
     return unicodedata.normalize("NFKC", value.translate(_SKELETON_UPPER)) \
         .translate(_SKELETON_UPPER).casefold() \
@@ -142,14 +156,66 @@ async def _execute(graphiti, query: str, **params):
     evidence -- but not its raw message. Cancellation propagates.
     """
     try:
-        return await bounded_await(
+        result = await bounded_await(
             graphiti.driver.execute_query(query, **params),
             timeout=QUERY_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
         raise
     except ConstraintError:
         raise ConstraintError("graph query failed") from None
-    except Exception:
+    except BaseException:
+        # bounded_await already converts BaseException raised *inside*
+        # the awaitable, but evaluating graphiti.driver.execute_query(...)
+        # is synchronous caller-side code: a hostile driver property or
+        # execute_query raising KeyboardInterrupt/SystemExit/custom
+        # BaseException escaped verbatim with its message (bolt URI
+        # credentials) and could kill the process (probed 2026-12-17:
+        # 12/12 sync shapes leaked; provenance_persistence pattern).
+        # Same tradeoff as driver_bounds: an untrusted driver must not
+        # own process death; genuine outer cancellation still arrives
+        # as CancelledError at the await and propagates above.
+        raise RuntimeError("graph query failed") from None
+    return _Result(_records_of(result))
+
+
+class _Result:
+    """Normalised driver result: ``records`` is a plain tuple of <=2 rows.
+
+    Every query in this module attests on emptiness, the first row, or
+    exactly-one (read_ingest_claim); retaining two rows preserves all
+    three judgements without trusting a driver-sized container.
+    """
+
+    __slots__ = ("records",)
+
+    def __init__(self, records):
+        self.records = records
+
+
+def _records_of(result) -> tuple:
+    # result.records is driver-controlled sync surface (probed
+    # 2026-12-17: 10/10 shapes): a hostile property / list subclass
+    # raised KeyboardInterrupt/SystemExit/custom BaseException verbatim
+    # past every caller, and records="x" / 123 was truthy, so bool()
+    # attested a release/discard/mark that never happened. Exact
+    # list/tuple only; anything else attests nothing. No await point,
+    # so even a forged CancelledError is malformed driver output.
+    try:
+        records = result.records
+    except BaseException:
+        raise RuntimeError("graph query failed") from None
+    if type(records) not in (list, tuple):
+        raise RuntimeError("graph query failed")
+    return tuple(records[:2])
+
+
+def _row_get(row, key: str):
+    # Row .get is the same driver-controlled sync surface: hostile
+    # get() leaked BaseException with its message, and a non-mapping
+    # row crashed read_ingest_claim with a raw AttributeError.
+    try:
+        return row.get(key)
+    except BaseException:
         raise RuntimeError("graph query failed") from None
 
 
@@ -190,7 +256,7 @@ def _clean_part(value, field: str) -> str:
     # ":" is the key separator: allowing it inside a part makes
     # ("a:b", "c") and ("a", "b:c") the same claim, so one namespace
     # could block or release another namespace's ingest.
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise ValueError(f"{field} must be a non-empty string")
     # Raw length before the plain copy/NFC (str.__len__ bypasses subclass
     # lies): a 5M-char part was normalised whole before any cap saw it.
@@ -243,7 +309,7 @@ def _claim_skeleton_key(group_id: str, fingerprint: str) -> str:
 
 
 def _clean_id(value, field: str) -> str:
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise ValueError(f"{field} must be a non-empty string")
     # Raw cap before plain copy/NFC/strip: 100k chars of padding around a
     # short id were normalised and scanned whole, then accepted.
@@ -281,7 +347,7 @@ def _clean_choice(value, valid: set, field: str) -> str:
     # An EqStr with lying __hash__/__eq__ once matched "owner" in the
     # valid set (and took its rank) while its stored characters —
     # what the driver persists — said something else entirely.
-    if not isinstance(value, str) or _plain(value) not in valid:
+    if not _real_isinstance(value, str) or _plain(value) not in valid:
         raise ValueError(f"invalid {field}")
     return _plain(value)
 
@@ -319,7 +385,7 @@ def _receipt_params(read_receipt) -> tuple[list, str | None, int | None, list]:
     if type(read_receipt) is not VerifiedReceipt:
         raise ValueError("read_receipt must be a VerifiedReceipt")
     receipt_id = read_receipt.receipt_id
-    if not isinstance(receipt_id, str) or _plain(receipt_id) != _plain(receipt_id).strip():
+    if not _real_isinstance(receipt_id, str) or _plain(receipt_id) != _plain(receipt_id).strip():
         raise ValueError("invalid read_receipt receipt_id")
     receipt_id = _clean_id(receipt_id, "receipt_id")
     revision = read_receipt.revision
@@ -333,7 +399,7 @@ def _receipt_params(read_receipt) -> tuple[list, str | None, int | None, list]:
         raise ValueError("invalid read_receipt source_ids")
     plain_ids = []
     for source_id in source_ids:
-        if not isinstance(source_id, str) or _plain(source_id) != _plain(source_id).strip():
+        if not _real_isinstance(source_id, str) or _plain(source_id) != _plain(source_id).strip():
             raise ValueError("invalid read_receipt source_id")
         plain_ids.append(_clean_id(source_id, "source_id"))
     # Skeleton-distinct, not only exact: twin source ids attested one
@@ -354,8 +420,8 @@ def _receipt_params(read_receipt) -> tuple[list, str | None, int | None, list]:
     for check in checks:
         if type(check) is not dict or set(check) != {"uuid", "type", "group_id", "text", "sha256"}:
             raise ValueError("invalid read_receipt check")
-        kind = _plain(check["type"]) if isinstance(check["type"], str) else None
-        if kind not in {"Episodic", "Entity"} or not isinstance(check["text"], str):
+        kind = _plain(check["type"]) if _real_isinstance(check["type"], str) else None
+        if kind not in {"Episodic", "Entity"} or not _real_isinstance(check["text"], str):
             raise ValueError("invalid read_receipt check")
         # group_id may legitimately be None (receipts attest such
         # sources); anything else must be a clean plain part.
@@ -394,7 +460,12 @@ async def acquire_ingest_claim(
     if expected_revision is not None and (
             type(expected_revision) is not int or not 0 <= expected_revision <= 10**12):
         raise ValueError("invalid expected erasure revision")
-    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 30 <= ttl_seconds <= 7 * 24 * 3600:
+    if _real_isinstance(ttl_seconds, bool) or not _real_isinstance(ttl_seconds, int):
+        raise ValueError("ttl_seconds must be an int between 30 seconds and 7 days")
+    # Plain int before the range check: a lying int subclass __le__
+    # could pass the bound while timedelta stored another lifetime.
+    ttl_seconds = int.__int__(ttl_seconds)
+    if not 30 <= ttl_seconds <= 7 * 24 * 3600:
         raise ValueError("ttl_seconds must be an int between 30 seconds and 7 days")
     group_id = _clean_part(group_id, "group_id")
     fingerprint = _clean_part(fingerprint, "fingerprint")
@@ -444,7 +515,7 @@ async def acquire_ingest_claim(
             )
             if not result.records:
                 raise ErasureFenceChanged("ingest claim not admitted: an erasure in this group happened meanwhile")
-            if result.records[0].get("token") != token:
+            if _row_get(result.records[0], "token") != token:
                 # str(None)=='None' once attested a claim the writer does
                 # not hold; only the exact token we minted is proof.
                 raise RuntimeError("ingest claim token mismatch: claim not attested")
@@ -548,7 +619,7 @@ async def mark_ingest_claim_write_attempt(
     )
     if not result.records:
         raise IngestClaimLost("ingest claim is no longer held by this writer; not calling Graphiti")
-    attempts = result.records[0].get("attempts")
+    attempts = _row_get(result.records[0], "attempts")
     if type(attempts) is not int or not 1 <= attempts <= 1_000_000:
         # int(True)==1 / int('3')==3 once attested a forged attempt count.
         raise RuntimeError("ingest claim attempt count not attested")
@@ -627,7 +698,7 @@ async def mark_ingest_claim_failed(
     or already-committed claim is visible to the caller, not silent.
     """
     token = _clean_token(token)
-    if not isinstance(error_type, str):
+    if not _real_isinstance(error_type, str):
         raise ValueError("error_type must be a string")
     error_type = _inert_error_type(error_type)
     result = await _execute(graphiti,
@@ -678,33 +749,33 @@ async def read_ingest_claim(graphiti, *, group_id: str, fingerprint: str) -> dic
             cleaned = _clean_id(value, "id")
         except ValueError:
             return None
-        return cleaned if isinstance(value, str) and cleaned == _plain(value) else None
+        return cleaned if _real_isinstance(value, str) and cleaned == _plain(value) else None
 
-    sha = raw.get("content_sha256")
+    sha = _row_get(raw, "content_sha256")
     # Stored subclass strings can lie in len/__iter__/__eq__: judge
     # and echo only the plain stored characters, bounded first.
-    if isinstance(sha, str) and str.__len__(sha) == 64:
+    if _real_isinstance(sha, str) and str.__len__(sha) == 64:
         sha = _plain(sha)
         if not all(ch in "0123456789abcdef" for ch in sha):
             sha = None
     else:
         sha = None
-    error_type = raw.get("error_type")
-    error_type = _inert_error_type(error_type) if isinstance(error_type, str) else None
+    error_type = _row_get(raw, "error_type")
+    error_type = _inert_error_type(error_type) if _real_isinstance(error_type, str) else None
 
     def _stored_choice(value, valid):
-        return _plain(value) if isinstance(value, str) and str.__len__(value) <= 32 \
+        return _plain(value) if _real_isinstance(value, str) and str.__len__(value) <= 32 \
             and _plain(value) in valid else None
 
     row = {
-        "state": _stored_choice(raw.get("state"), {
+        "state": _stored_choice(_row_get(raw, "state"), {
             "PENDING", "COMMITTED", "RECONCILIATION_REQUIRED"}),
-        "episode_uuid": _inert_id(raw.get("episode_uuid")),
-        "ingest_quality": _stored_choice(raw.get("ingest_quality"), {
+        "episode_uuid": _inert_id(_row_get(raw, "episode_uuid")),
+        "ingest_quality": _stored_choice(_row_get(raw, "ingest_quality"), {
             "complete", "degraded", "unknown"}),
         "content_sha256": sha,
         "error_type": error_type,
-        "episode_live": raw.get("episode_live") is True,
+        "episode_live": _row_get(raw, "episode_live") is True,
     }
     if row["state"] == "COMMITTED" and row["episode_live"] and sha is not None:
         status = {"complete": "committed_complete", "degraded": "committed_degraded"}.get(
@@ -730,7 +801,9 @@ async def classify_episode_origin(
     """
     origin_class = _clean_choice(origin_class, VALID_ORIGIN_CLASSES, "origin_class")
     episode_uuid = _clean_id(episode_uuid, "episode_uuid")
-    if not isinstance(authoritative_fact, bool):
+    # Exact bool (bool has no subclasses): a __class__=bool spoof was
+    # accepted and attested authoritative fact nobody granted.
+    if type(authoritative_fact) is not bool:
         raise ValueError("authoritative_fact must be a bool")
 
     result = await _execute(graphiti,
@@ -799,7 +872,7 @@ async def finalize_episode_identity(
     if content_sha256 is not None:
         # Plain stored characters only: a subclass lying in
         # len/__iter__ once attested a digest the driver never stored.
-        content_sha256 = _plain(content_sha256) if isinstance(content_sha256, str) \
+        content_sha256 = _plain(content_sha256) if _real_isinstance(content_sha256, str) \
             and str.__len__(content_sha256) == 64 else None
         if content_sha256 is None or any(
                 ch not in "0123456789abcdef" for ch in content_sha256):

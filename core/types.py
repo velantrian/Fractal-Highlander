@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, TypedDict
+from zoneinfo import ZoneInfo
 
 from core.text_utils import (
     IDENTITY_RARE_GLYPH_SKELETON,
@@ -23,6 +24,19 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # Clock-skew allowance before a cache entry dated in the future counts as
 # expired instead of immortal.
 _FUTURE_SKEW = timedelta(minutes=5)
+
+
+def _foreign_tzinfo(value: datetime) -> bool:
+    """True when a datetime carries a tzinfo outside the honest set.
+
+    Exact type, not isinstance: a timezone/ZoneInfo subclass can still
+    override utcoffset() with lying or raising code (2026-12-17 probe:
+    KeyboardInterrupt/SystemExit/custom BaseException escaped expiry
+    verbatim with its message, a +100-year offset crashed the compare).
+    Naive (None) is not foreign; callers read it as UTC.
+    """
+    tz = value.tzinfo
+    return tz is not None and type(tz) not in (timezone, ZoneInfo)
 
 
 _MAX_LABELS = 10_000
@@ -121,9 +135,24 @@ def _is_twin_spelling(item: str) -> bool:
     return any(is_mixed_script_identifier(token) for token in item.split(" "))
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped every
+    # carrier/receipt boundary verbatim with its secret (2026-12-17
+    # probe: 30/36 across SearchResult/ContextReceipt/ContextResult/
+    # ConversationMessage). Sync pure classification, no await point:
+    # a forged BaseException is just "not that type", i.e. the honest
+    # TypeError/refusal each caller already raises. Same mirror as
+    # core/dedupe_review.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 def _plain_str(value: Any, *, name: str, max_chars: int) -> str:
     """Rebuild as exact str without invoking subclass hooks, bounded first."""
-    if not isinstance(value, str):
+    if not _isinstance_safe(value, str):
         raise TypeError(f"{name} must be a string")
     if str.__len__(value) > max_chars:
         raise ValueError(f"{name} is too long")
@@ -134,9 +163,9 @@ def _plain_str(value: Any, *, name: str, max_chars: int) -> str:
 
 def _iter_plain(values: Any) -> Any:
     # Unbound iterators: a list/tuple/dict subclass cannot inject hooks.
-    if isinstance(values, list):
+    if _isinstance_safe(values, list):
         return list.__iter__(values)
-    if isinstance(values, tuple):
+    if _isinstance_safe(values, tuple):
         return tuple.__iter__(values)
     return dict.__iter__(values)
 
@@ -180,7 +209,7 @@ def _clean_labels(values: Any, *, name: str) -> List[str]:
     """Copy a label list: no per-character strings, no dupes, no blanks."""
     if values is None:
         return []
-    if isinstance(values, (str, bytes, dict)) or not isinstance(values, (list, tuple)):
+    if _isinstance_safe(values, (str, bytes, dict)) or not _isinstance_safe(values, (list, tuple)):
         raise TypeError(f"{name} must be a list of strings")
     if len(values) > _MAX_LABELS:
         raise ValueError(f"{name} has too many entries")
@@ -213,7 +242,7 @@ def _clean_labels(values: Any, *, name: str) -> List[str]:
 def _clean_counts(values: Any, *, name: str) -> Dict[str, int]:
     if values is None:
         return {}
-    if not isinstance(values, dict):
+    if not _isinstance_safe(values, dict):
         raise TypeError(f"{name} must be a dict of counts")
     if dict.__len__(values) > _MAX_COUNT_ENTRIES:
         raise ValueError(f"{name} has too many entries")
@@ -386,9 +415,9 @@ def _plain_copy(value: Any, *, budget: List[int], depth: int = 0) -> Any:
         # Non-finite scores are carried: apply_mode_weights demotes them
         # instead of retrieval crashing on one malformed candidate.
         return value
-    if isinstance(value, str):
+    if _isinstance_safe(value, str):
         return _plain_str(value, name="search result text", max_chars=1_000_000)
-    if isinstance(value, dict):
+    if _isinstance_safe(value, dict):
         if dict.__len__(value) > 1_000:
             raise ValueError("search result item has too many fields")
         out = {}
@@ -396,11 +425,11 @@ def _plain_copy(value: Any, *, budget: List[int], depth: int = 0) -> Any:
             key = _plain_str(raw_key, name="search result field", max_chars=512)
             out[key] = _plain_copy(dict.__getitem__(value, raw_key), budget=budget, depth=depth + 1)
         return out
-    if isinstance(value, (list, tuple)):
+    if _isinstance_safe(value, (list, tuple)):
         if len(value) > _MAX_SEARCH_ITEMS:
             raise ValueError("search result item list is too large")
         copied = [_plain_copy(v, budget=budget, depth=depth + 1) for v in _iter_plain(value)]
-        return copied if isinstance(value, list) else tuple(copied)
+        return copied if _isinstance_safe(value, list) else tuple(copied)
     if type(value) is datetime:
         return value
     raise TypeError("search result items must contain plain data")
@@ -440,7 +469,7 @@ def _sanitize_sources(values: Dict[Any, Any]) -> Dict[str, int]:
     cleaned: Dict[str, int] = {}
     seen_keys = set()
     for raw_key in _iter_plain(values):
-        if not isinstance(raw_key, str) or str.__len__(raw_key) > 64:
+        if not _isinstance_safe(raw_key, str) or str.__len__(raw_key) > 64:
             continue
         key = _plain_str(raw_key, name="sources keys", max_chars=64)
         if not _attestable_identity(key, allow_space=True):
@@ -505,13 +534,13 @@ class SearchResult:
             ("communities", "total_communities"),
         ):
             items = getattr(self, items_name)
-            if isinstance(items, (str, bytes, dict)) or not isinstance(items, (list, tuple)):
+            if _isinstance_safe(items, (str, bytes, dict)) or not _isinstance_safe(items, (list, tuple)):
                 raise TypeError(f"{items_name} must be a list")
             # A tuple is kept as-is: apply_mode_weights owns rejecting it
             # before any mutation; converting here would hide that contract.
             if len(items) > _MAX_SEARCH_ITEMS:
                 raise ValueError(f"{items_name} has too many entries")
-            if isinstance(items, list):
+            if _isinstance_safe(items, list):
                 # Plain deep copy: the caller mutating a returned episode
                 # dict must not rewrite this result, and a hostile dict
                 # subclass must not run code through __deepcopy__.
@@ -520,7 +549,7 @@ class SearchResult:
                 budget = [200_000]
                 copied = []
                 for item in _iter_plain(items):
-                    if not isinstance(item, dict):
+                    if not _isinstance_safe(item, dict):
                         raise TypeError(f"{items_name} entries must be dicts")
                     plain_item = _plain_copy(item, budget=budget)
                     if _item_identity_ok(plain_item):
@@ -537,7 +566,7 @@ class SearchResult:
                 budget = [200_000]
                 copied_items = []
                 for item in _iter_plain(items):
-                    if not isinstance(item, dict):
+                    if not _isinstance_safe(item, dict):
                         raise TypeError(f"{items_name} entries must be dicts")
                     plain_item = _plain_copy(item, budget=budget)
                     if not _item_identity_ok(plain_item):
@@ -556,7 +585,7 @@ class SearchResult:
         # cannot ride in a result attesting itself complete, however
         # the result was constructed. Exact True only.
         if any(
-            isinstance(item, dict)
+            _isinstance_safe(item, dict)
             and (item.get("text_truncated") is True
                  or item.get("label_truncated") is True)
             for items in (self.episodes, self.entities,
@@ -579,7 +608,7 @@ class _FrozenLabels(tuple):
     __slots__ = ()
 
     def __eq__(self, other):
-        if isinstance(other, (list, tuple)):
+        if _isinstance_safe(other, (list, tuple)):
             return list(self) == list(other)
         return NotImplemented
 
@@ -681,7 +710,7 @@ class ContextReceipt:
         # it cannot be upgraded after the context was rendered.
         if self.authoritative is not False or self.writes_performed is not False:
             raise ValueError("a context receipt is never authoritative and performs no writes")
-        if not isinstance(self.truncated, bool):
+        if not _isinstance_safe(self.truncated, bool):
             raise TypeError("truncated must be a bool")
         for name in ("status", "requested_mode", "effective_mode"):
             value = _plain_str(getattr(self, name), name=name, max_chars=128).strip()
@@ -749,7 +778,7 @@ class ContextReceipt:
 
 def _inert_text(value: Any, *, name: str) -> str:
     """Exact str with lone surrogates replaced; C-speed fast path."""
-    if not isinstance(value, str):
+    if not _isinstance_safe(value, str):
         raise TypeError(f"{name} must be a string")
     if type(value) is not str:
         value = str.encode(value, "utf-8", "surrogatepass").decode(
@@ -790,13 +819,13 @@ class ContextResult:
         # The receipt (attestation) is the strict boundary.
         # Text verbatim (incl. lone surrogates): the receipt digest is defined
         # over utf-8/replace of exactly this text; only subclass hooks go.
-        if not isinstance(self.text, str):
+        if not _isinstance_safe(self.text, str):
             raise TypeError("text must be a string")
         if type(self.text) is not str:
             self.text = str.encode(self.text, "utf-8", "surrogatepass").decode(
                 "utf-8", "surrogatepass"
             )
-        if not isinstance(self.evidence_text, str):
+        if not _isinstance_safe(self.evidence_text, str):
             raise TypeError("evidence_text must be a string")
         if type(self.evidence_text) is not str:
             self.evidence_text = str.encode(
@@ -807,7 +836,7 @@ class ContextResult:
         self.token_estimate = min(_MAX_COUNT, max(0, self.token_estimate))
         if self.sources is None:
             self.sources = {}
-        elif isinstance(self.sources, dict):
+        elif _isinstance_safe(self.sources, dict):
             if dict.__len__(self.sources) > _MAX_COUNT_ENTRIES:
                 raise ValueError("sources has too many entries")
             self.sources = _sanitize_sources(self.sources)
@@ -840,6 +869,15 @@ class ConversationMessage:
         self.content = _inert_text(self.content, name="content")
         if type(self.timestamp) is not datetime:
             raise TypeError("timestamp must be a datetime")
+        if _foreign_tzinfo(self.timestamp):
+            # A foreign tzinfo runs its own utcoffset() inside every
+            # later isoformat()/timestamp()/comparison, so a hostile
+            # one stored here escapes verbatim (KeyboardInterrupt with
+            # its message) far from construction, and a lying one
+            # silently shifts the message in time. Honest producers
+            # use UTC/fixed offsets (fromisoformat) or ZoneInfo; the
+            # same whitelist core.embeddings applies at expiry read.
+            raise TypeError("timestamp tzinfo must be timezone or ZoneInfo")
         if self.timestamp.tzinfo is None:
             self.timestamp = self.timestamp.replace(tzinfo=timezone.utc)
 
@@ -863,6 +901,13 @@ def _is_expired(created_at: datetime, ttl_hours: float) -> bool:
         raise ValueError("ttl_hours must be finite and non-negative")
     if type(created_at) is not datetime:
         raise TypeError("created_at must be a datetime")
+    if _foreign_tzinfo(created_at):
+        # Fail closed like core.embeddings CacheEntry.is_expired: the
+        # comparison/subtraction below would run foreign utcoffset()
+        # code, which can raise BaseException verbatim, lie the entry
+        # immortal, or shift between the future check and subtraction.
+        # A garbage-clock entry is expired, never a crash or immortal.
+        return True
     created = created_at
     if created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
@@ -895,7 +940,7 @@ class EmbeddingCacheEntry:
     def __post_init__(self) -> None:
         if type(self.created_at) is not datetime:
             raise TypeError("created_at must be a datetime")
-        if isinstance(self.value, (str, bytes, dict)) or not isinstance(
+        if _isinstance_safe(self.value, (str, bytes, dict)) or not _isinstance_safe(
             self.value, (list, tuple)
         ):
             raise TypeError("value must be a list of floats")

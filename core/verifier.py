@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -193,7 +194,10 @@ _NEG_RE = re.compile(
     r"не|нет|ни|никогда|никак|нельзя|отсутствует|отсутствуют|"
     r"отмен[её]н\w*|отмен\w*|запрещ[её]н\w*|невозможно|неверно|ложно|"
     r"неправда|отрица\w*|опроверг\w*|опроверга\w*|без|"
-    r"not|no|never|none|cannot|can't|won't|don't|doesn't|didn't|"
+    # non- prefix (2026-12-17): "non-refundable/non-profit/
+    # non-toxic" confirmed the flipped bare adjective; the
+    # hyphenated prefix was no negation cue at all.
+    r"not|no|never|none|non|cannot|can't|won't|don't|doesn't|didn't|"
     r"isn't|aren't|wasn't|weren't|cancel(?:led|ed)?|forbidden|false|absent|without|"
     r"refut\w*|denied|denies|disprov\w*|unconfirmed"
     r")(?!\w)",
@@ -1525,6 +1529,149 @@ _DIRECTION_WORDS = {
         "radiographically", "histologically", "суррогатной",
         "суррогатных", "рентгенологически",
         "гистологически")},
+    # Therapy/stage/regulatory/model/reversibility qualifiers
+    # (2026-12-17): "works in animals / in cell culture / for
+    # compassionate use / under emergency authorization / in a
+    # phase 1 trial / as adjuvant, neoadjuvant, maintenance,
+    # induction or salvage therapy / in newly diagnosed or
+    # fasted patients / in early- or late-stage, advanced or
+    # localized disease / reversibly, irreversibly,
+    # therapeutically, sex-specifically, by injection" and RU
+    # equivalents all confirmed the widened bare claim, masked
+    # by surviving "after" (probe 27/69 EN + 18/20 RU; in
+    # vitro/vivo, mice/rats, off-label, first-line, metastatic,
+    # severe/moderate and RU лёгких/натощак already abstained).
+    # EN animals/permanently and mild already had poles
+    # (dir:animal, dir:permanent, scope:severity overridden by
+    # taste:mild below); animal/permanent joined the
+    # exact-scope set in _scope and mild is re-asserted after
+    # the taste row instead of second entries here.
+    **{w: "scope:model" for w in (
+        "culture", "культуре", "животных")},
+    **{w: "scope:regulatory" for w in (
+        "compassionate", "emergency", "authorization",
+        "authorisation", "сострадания", "экстренному",
+        "экстренного", "разрешению")},
+    **{w: "scope:study_design" for w in (
+        "phase", "фазы", "фазе", "фазу")},
+    **{w: "scope:regimen" for w in (
+        "salvage", "maintenance", "induction", "adjuvant",
+        "neoadjuvant", "therapeutically",
+        "адъювантная", "адъювантной", "неоадъювантная",
+        "неоадъювантной", "поддерживающая", "поддерживающей",
+        "индукционная", "индукционной", "терапевтически")},
+    **{w: "scope:population" for w in (
+        "diagnosed", "sex", "диагностированных",
+        "диагностированные")},
+    **{w: "scope:fasting" for w in ("fasted",)},
+    **{w: "scope:route" for w in ("injection", "инъекции")},
+    **{w: "scope:stage" for w in (
+        "stage", "advanced", "localized", "localised",
+        "стадии", "стадия", "стадию", "ранней", "поздней",
+        "распространённом", "распространенном",
+        "локализованном")},
+    **{w: "scope:reversibility" for w in (
+        "reversibly", "irreversibly", "обратимо",
+        "необратимо")},
+    # Finance/legal/offer/employment qualifiers (2026-12-17):
+    # "returned 10 percent before fees/taxes, gross, net of
+    # fees, per capita/share, annualized, compounded, in
+    # nominal/real terms, excluding VAT, including shipping,
+    # tax-/duty-/interest-/rent-/royalty-/commission-/
+    # penalty-free, guaranteed, insured, while supplies last,
+    # for a limited time, subject to availability, full-time,
+    # remotely, on probation, seasonal" and RU equivalents all
+    # confirmed the widened bare claim, masked by surviving
+    # "after" (probe 40/47; inflation-adjusted, members/adults
+    # only, part-time, temporary, без НДС, только для взрослых
+    # already abstained). Hyphen splitting makes tax/duty/
+    # interest/rent/royalty/commission/penalty/full the
+    # operative tokens; generic share/interest/rent/duty/
+    # commission/penalty follow the term/dose/part precedent:
+    # dropping them abstains fail-closed, exact kept text
+    # still confirms. EN gross/full/remotely/real already had
+    # poles (dir:big German, dir:full, dir:remote, dir:real);
+    # full/remote/real joined the exact-scope set in _scope
+    # and gross is re-asserted after the German row below.
+    # Geography here is a named list only; generic proper-noun
+    # drop (Berlin/Anna/Google) remains open judgement.
+    **{w: "scope:finance_basis" for w in (
+        "fees", "fee", "taxes", "tax", "net", "capita",
+        "share", "annualized", "annualised", "compounded",
+        "nominal", "vat", "shipping", "duty", "interest",
+        "rent", "royalty", "commission", "penalty",
+        "налогов", "налога", "налог", "комиссий", "комиссии",
+        "комиссию", "душу", "населения", "доставкой",
+        "доставки", "ндс")},
+    **{w: "scope:guarantee" for w in (
+        "guaranteed", "insured", "refundable",
+        "застрахован", "застрахована", "застрахованы",
+        "гарантирован", "гарантирована", "гарантированы")},
+    **{w: "scope:offer" for w in (
+        "supplies", "limited", "availability")},
+    **{w: "scope:employment" for w in (
+        "probation", "seasonal", "удалённо", "удаленно",
+        "испытательном", "испытательный", "сезонная",
+        "сезонный", "сезонно")},
+    **{w: "scope:geography" for w in (
+        "germany", "canada", "eu", "германии", "германия",
+        "канаде", "канада")},
+    # Housing/education/age/schedule/intake qualifiers
+    # (2026-12-17, probe 13/20): "course is accredited",
+    # "rent 900 warm/cold", "flat is furnished", "children
+    # under 12 / дети до 12 лет", "valid on weekdays / по
+    # будням", "take with food / во время еды", "аренда с
+    # отоплением" all confirmed the widened bare claim,
+    # masked by surviving "after/после". dir:warm/cold/
+    # weekday/weekend poles existed but narrowing allowed
+    # the drop, so they joined the exact-scope set in
+    # _scope; the rest are new scope:* poles. Age bound
+    # rides on лет/aged tokens; bare EN under/over stays
+    # a stopword (generic preposition, open judgement).
+    **{w: "scope:accreditation" for w in (
+        "accredited", "accreditation", "аккредитован",
+        "аккредитована", "аккредитованы", "аккредитация",
+        "аккредитации")},
+    **{w: "scope:housing_terms" for w in (
+        "furnished", "unfurnished", "heating",
+        "отоплением", "отопления", "меблирована",
+        "меблирован", "меблированные")},
+    **{w: "scope:age_limit" for w in (
+        "aged", "лет", "года", "годов")},
+    **{w: "scope:schedule_days" for w in (
+        "будням", "выходным", "буднях", "выходных")},
+    **{w: "scope:intake_context" for w in (
+        "food", "meals", "meal", "еды", "еду", "пищи",
+        "пищу")},
+    # Travel/food/tech qualifier drops (2026-12-17, probe
+    # 30/30): "nonstop flight, checked/carry-on baggage,
+    # vegan/gluten-free/organic meal, beta version,
+    # transferable ticket, multiple-entry visa, ensuite/
+    # shared room, hybrid job, in-person course,
+    # rechargeable battery, waterproof watch" and RU
+    # equivalents all confirmed the widened bare claim,
+    # masked by surviving "after". Hyphen splitting makes
+    # carry/gluten/entry/person the operative tokens;
+    # generic checked/shared/beta follow the term/dose/part
+    # precedent: dropping them abstains fail-closed, exact
+    # kept text still confirms. EN online/offline/winter/
+    # fresh/frozen/multiple and RU прямой already had dir:*
+    # poles; those joined the exact-scope set in _scope
+    # instead of second dict entries here.
+    **{w: "scope:travel_terms" for w in (
+        "nonstop", "checked", "carry", "transferable",
+        "entry", "ensuite", "shared",
+        "возвратный", "возвратная", "многократная",
+        "многократный")},
+    **{w: "scope:diet" for w in (
+        "vegan", "vegetarian", "gluten", "organic",
+        "веганское", "веганский", "вегетарианское",
+        "органический", "органическая")},
+    **{w: "scope:tech_release" for w in (
+        "beta", "hybrid", "person", "rechargeable",
+        "waterproof", "бета", "гибридная", "гибридный",
+        "водонепроницаемые", "водонепроницаемый",
+        "перезаряжаемая", "перезаряжаемый")},
     **{w: "quant:many" for w in ("many", "most", "многие", "многих")},
     **{w: "quant:few" for w in ("few", "немногие", "немногих")},
     **{w: "dir:bigger" for w in ("bigger", "larger")},
@@ -2504,6 +2651,17 @@ _DIRECTION_WORDS = {
         "соленый", "соленая", "соленое")},
     **{w: "taste:spicy" for w in ("spicy",)},
     **{w: "taste:mild" for w in ("mild", "milde")},
+    # Re-asserted after the taste row (2026-12-17): taste:mild
+    # silently overrode scope:severity, so "works in mild
+    # cases" confirmed the widened bare claim while severe/
+    # moderate abstained. The spicy/mild flip still mismatches
+    # (taste:spicy vs scope:severity).
+    **{w: "scope:severity" for w in ("mild",)},
+    # Re-asserted after the German dir:big row (2026-12-17):
+    # EN finance "returned 10 percent gross after March"
+    # confirmed the widened bare claim; gross/klein flip still
+    # mismatches (scope:finance_basis vs dir:small).
+    **{w: "scope:finance_basis" for w in ("gross",)},
     **{w: "weather:sunny" for w in (
         "sunny", "солнечный", "солнечная", "солнечное",
         "sonnig", "sonnige")},
@@ -3617,21 +3775,83 @@ class HighlanderVerifier:
 
     @staticmethod
     def _match_whole_sentence_span(quote: str, source_text: str) -> Optional[str]:
-        """Return matched whole sentence(s) if quote matches 1+ contiguous whole sentences."""
+        """Return matched whole sentence(s) if quote matches 1+ contiguous whole sentences.
+
+        Linear scan, not span re-joining: re-joining and re-normalising
+        sentences[i:j+1] for every (i, j) made a long verbatim quote
+        quadratic (140k chars took ~7s, 2026-12-17). Normalising each
+        sentence once and joining with single spaces reproduces
+        normalize_text of any span (the joining space blocks NFKC
+        composition across the boundary), so a span matches iff q_norm
+        occurs in the joined normalisation with only _PUNCT_EDGE
+        characters between the occurrence and the span's sentence
+        boundaries. The first match wins, as before: smallest start
+        sentence, then smallest end sentence; empty/all-punctuation
+        sentences before the occurrence are part of that first span.
+        """
         q_norm = normalize_text(quote).strip(_PUNCT_EDGE)
         if not q_norm:
             return None
         sentences = split_sentences(source_text)
-        n = len(sentences)
-        for i in range(n):
-            for j in range(i, n):
-                raw_span = " ".join(sentences[i : j + 1])
-                joined = normalize_text(raw_span).strip(_PUNCT_EDGE)
-                if joined == q_norm:
-                    return raw_span
-                if len(joined) > len(q_norm) + 4:
+        if not sentences:
+            return None
+        norms = [normalize_text(s) for s in sentences]
+        # Non-empty normalised sentences joined by single spaces, with
+        # each part's [start, end) offsets in the joined string.
+        part_sentence: list[int] = []
+        starts: list[int] = []
+        ends: list[int] = []
+        pos = 0
+        for idx, norm in enumerate(norms):
+            if not norm:
+                continue
+            if part_sentence:
+                pos += 1  # the joining space
+            part_sentence.append(idx)
+            starts.append(pos)
+            pos += len(norm)
+            ends.append(pos)
+        if not part_sentence:
+            return None
+        joined_all = " ".join(norms[idx] for idx in part_sentence)
+        # left_limit[idx]: smallest i <= idx whose sentences i..idx-1 are
+        # all transparent (empty or all _PUNCT_EDGE), so a span starting
+        # at i strips to the same text as one starting at idx.
+        left_limit = [0] * len(sentences)
+        limit = 0
+        for idx, norm in enumerate(norms):
+            if idx and not (not norms[idx - 1]
+                            or all(c in _PUNCT_EDGE for c in norms[idx - 1])):
+                limit = idx
+            left_limit[idx] = limit
+        best: Optional[tuple[int, int]] = None
+        search_from = 0
+        while True:
+            s = joined_all.find(q_norm, search_from)
+            if s < 0:
+                break
+            e = s + len(q_norm)
+            search_from = s + 1
+            p = bisect_right(starts, s) - 1
+            if p < 0 or s >= ends[p]:
+                continue
+            if any(c not in _PUNCT_EDGE for c in joined_all[starts[p]:s]):
+                continue
+            q = bisect_right(starts, e - 1) - 1
+            if q < p or e > ends[q]:
+                continue
+            if any(c not in _PUNCT_EDGE for c in joined_all[e:ends[q]]):
+                continue
+            cand = (left_limit[part_sentence[p]], part_sentence[q])
+            if best is None or cand < best:
+                best = cand
+                if best[0] == 0:
+                    # Later occurrences end no earlier, so none can
+                    # beat (0, this end) lexicographically.
                     break
-        return None
+        if best is None:
+            return None
+        return " ".join(sentences[best[0] : best[1] + 1])
 
     def verify_quote_answer(
         self,
@@ -3798,7 +4018,42 @@ class HighlanderVerifier:
                          # bare claim; the geometry pole existed
                          # but narrowing allowed the drop (probe
                          # 2026-12-17, prospective wave 16/22).
-                         "dir:composite")
+                         "dir:composite",
+                         # "works in animals / permanently
+                         # after meals" confirmed the widened
+                         # bare claim; the poles existed (and
+                         # dir:temporary was already exact)
+                         # but narrowing allowed the drop
+                         # (probe 2026-12-17, therapy/stage
+                         # wave 27/69).
+                         "dir:animal", "dir:permanent",
+                         # "works full-time/remotely, wages in
+                         # real terms after March" confirmed the
+                         # widened bare claim; poles existed but
+                         # narrowing allowed the drop
+                         # (probe 2026-12-17, finance wave 40/47).
+                         "dir:full", "dir:remote", "dir:real",
+                         # Housing/schedule poles (2026-12-17,
+                         # probe 13/20): "rent warm/cold",
+                         # "valid on weekdays" confirmed the
+                         # widened bare claim the same way.
+                         "dir:warm", "dir:cold",
+                         "dir:weekday", "dir:weekend",
+                         # Age/quantity bound (same probe):
+                         # "children under 12 / adults over
+                         # 65" confirmed the unbounded claim;
+                         # dir:below/above poles existed for
+                         # over/under+number but narrowing
+                         # allowed the drop.
+                         "dir:below", "dir:above",
+                         # Travel/food/tech poles (2026-12-17,
+                         # probe 30/30): online/offline/winter/
+                         # fresh/frozen/multiple/direct_ru
+                         # drops confirmed the widened claim.
+                         "dir:online", "dir:offline",
+                         "dir:winter", "dir:fresh",
+                         "dir:frozen", "dir:multiple",
+                         "dir:direct_ru")
             ) | (frozenset({"only"}) if "only" in tok.comparators
                  else frozenset())
         if _scope(a_tok) != _scope(q_tok):

@@ -64,6 +64,16 @@ _FORMAT_MN = frozenset(
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults a hostile __class__ property: raising
+    # KeyboardInterrupt/SystemExit/custom BaseException(secret) escaped
+    # verbatim at every site below (2026-12-17 probe, 24/29). Classify
+    # by the real type instead; honest subclasses still pass and are
+    # read through the base class by callers, forged __class__ spoofs
+    # attest nothing. Same mirror as core/context_guard.
+    return issubclass(type(value), types)
+
+
 def _has_invisible(text: str) -> bool:
     return any(
         unicodedata.category(c) in {"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp", "Me"}
@@ -270,7 +280,7 @@ def _split_cypher(text: str) -> list[str]:
     Comments outside literals are dropped. Unterminated literal/comment is
     an error, never a silently truncated migration.
     """
-    if not isinstance(text, str):
+    if not _real_isinstance(text, str):
         raise TypeError("migration text must be a string")
     # Rebuild from stored characters: a str subclass overriding
     # __getitem__/__len__ fed the splitter forged Cypher.
@@ -364,9 +374,42 @@ def load_migrations() -> list[Migration]:
     return migrations
 
 
+def _driver_of(graphiti):
+    # graphiti.driver is caller code: a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its message (2026-12-17 probe). Sync surface,
+    # no await point, so no genuine cancellation is swallowed.
+    try:
+        return graphiti.driver
+    except BaseException:
+        raise RuntimeError("migration driver unavailable") from None
+
+
+def _exc_echo(exc) -> str:
+    # str(exc) is caller code too: a hostile __str__ raising
+    # KeyboardInterrupt(secret) escaped the error path itself.
+    if not _real_isinstance(exc, Exception):
+        # Forged BaseException text is never echoed, only its type.
+        return f"<{safe_type_name(exc)}>"
+    try:
+        return _echo(str(exc))
+    except BaseException:
+        return f"<{safe_type_name(exc)}>"
+
+
 async def _execute(driver, query, **kw):
     # A hung driver hung startup forever; cancelling mid-statement
     # leaves the honest 'applying' claim, never a false 'applied'.
+    # Sync evaluation first, separately: bounded_await converts
+    # BaseException inside the awaitable, but driver.execute_query(...)
+    # itself is caller code -- a forged KeyboardInterrupt/SystemExit/
+    # custom BaseException (or sync CancelledError masquerading as
+    # outer cancellation) escaped verbatim (2026-12-17 probe).
+    try:
+        awaitable = driver.execute_query(query, **kw)
+    except BaseException as exc:
+        raise RuntimeError(
+            f"migration driver query failed: {_exc_echo(exc)}") from None
     try:
         # bounded_await, not wait_for (2026-12-16 probe): a driver
         # swallowing CancelledError hung startup forever, and one
@@ -374,9 +417,7 @@ async def _execute(driver, query, **kw):
         # (a migration could read as applied on a forged ledger row).
         # The abandoned call is discarded, never attested; a timeout
         # leaves the honest 'applying' claim, outcome unknown.
-        return await bounded_await(
-            driver.execute_query(query, **kw), _DRIVER_TIMEOUT
-        )
+        return await bounded_await(awaitable, _DRIVER_TIMEOUT)
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
@@ -386,11 +427,17 @@ async def _execute(driver, query, **kw):
         # callers/logs (2026-12-16 probe); keep a bounded, redacted
         # detail so the failure stays diagnosable, never verbatim.
         raise RuntimeError(
-            f"migration driver query failed: {_echo(str(exc))}") from None
+            f"migration driver query failed: {_exc_echo(exc)}") from None
 
 
 def _records(result) -> list:
-    records = getattr(result, "records", None)
+    # result.records is caller code: a hostile property raising
+    # BaseException(secret) escaped verbatim (2026-12-17 probe).
+    try:
+        records = getattr(result, "records", None)
+    except BaseException:
+        raise RuntimeError(
+            "migration driver returned malformed records") from None
     if type(records) not in (list, tuple):
         raise RuntimeError("migration driver returned malformed records")
     return list(records)
@@ -400,17 +447,24 @@ def _rec_get(rec, key):
     # Dict records are read through the base class: a dict subclass
     # get()/__getitem__ forged a clean applied row over stored
     # 'applying' state. Driver Record objects keep their get(); their
-    # values are exact-validated by callers.
-    if isinstance(rec, dict):
+    # values are exact-validated by callers. The get attribute/call is
+    # caller code: BaseException(secret) escaped verbatim (probe).
+    if _real_isinstance(rec, dict):
         return dict.get(rec, key)
-    get = getattr(rec, "get", None)
-    if not callable(get):
-        raise RuntimeError("migration driver returned malformed record")
-    return get(key)
+    try:
+        get = getattr(rec, "get", None)
+        if not callable(get):
+            raise RuntimeError("migration driver returned malformed record")
+        return get(key)
+    except RuntimeError:
+        raise
+    except BaseException:
+        raise RuntimeError(
+            "migration driver returned malformed record") from None
 
 
 async def ensure_migrations_table(graphiti) -> None:
-    driver = graphiti.driver
+    driver = _driver_of(graphiti)
     await _execute(
         driver,
         """
@@ -422,7 +476,7 @@ async def ensure_migrations_table(graphiti) -> None:
 
 
 async def _ledger(graphiti) -> dict[str, dict]:
-    driver = graphiti.driver
+    driver = _driver_of(graphiti)
     res = await _execute(
         driver,
         "MATCH (m:Migration) RETURN m.migration_id AS id, "
@@ -450,7 +504,7 @@ async def _ledger(graphiti) -> dict[str, dict]:
             raise RuntimeError(
                 f"malformed migration ledger content_checksum for {mid}: "
                 f"{_echo(content_checksum)}")
-        if isinstance(applied_at, str) and type(applied_at) is not str:
+        if _real_isinstance(applied_at, str) and type(applied_at) is not str:
             raise RuntimeError(f"malformed migration ledger applied_at for {mid}")
         if mid in ledger or _identity_key(mid) in seen_folded:
             raise RuntimeError(f"duplicate migration ledger rows for {mid}")
@@ -499,7 +553,7 @@ async def apply_migrations(graphiti, *, migrations: Iterable[Migration] | None =
     statement, and a retry after a mid-migration failure re-ran the
     already-executed prefix (duplicates for non-idempotent statements).
     """
-    if migrations is not None and isinstance(migrations, (str, bytes)):
+    if migrations is not None and _real_isinstance(migrations, (str, bytes)):
         raise TypeError("migrations must be an iterable of Migration")
     if migrations is None:
         raw_migs = load_migrations()
@@ -507,23 +561,36 @@ async def apply_migrations(graphiti, *, migrations: Iterable[Migration] | None =
         # Bounded pull: list() on an endless generator never reached
         # the cap check below.
         raw_migs = []
-        for mig in migrations:
-            raw_migs.append(mig)
-            if len(raw_migs) > MAX_MIGRATIONS:
-                raise ValueError(f"too many migrations: >{MAX_MIGRATIONS}")
+        try:
+            for mig in migrations:
+                raw_migs.append(mig)
+                if len(raw_migs) > MAX_MIGRATIONS:
+                    raise ValueError(f"too many migrations: >{MAX_MIGRATIONS}")
+        except ValueError:
+            raise
+        except BaseException:
+            # Hostile iterable: BaseException(secret) escaped verbatim
+            # (2026-12-17 probe). Sync pull, no genuine cancellation.
+            raise TypeError("migrations iterable failed") from None
     # Rebuild every migration from its stored fields: a subclass that
     # overrides __post_init__, or a frozen instance mutated via
     # object.__setattr__, otherwise executed unvalidated statements
     # under a forged checksum/id.
     all_migs = []
     for mig in raw_migs:
-        if not isinstance(mig, Migration):
+        if not _real_isinstance(mig, Migration):
             raise TypeError(f"not a Migration: <{safe_type_name(mig)}>")
+        try:
+            fields = (mig.migration_id, mig.checksum, mig.statements)
+        except BaseException:
+            # Subclass property raising BaseException(secret) escaped
+            # verbatim (2026-12-17 probe).
+            raise TypeError("migration fields unreadable") from None
         all_migs.append(
             Migration(
-                migration_id=mig.migration_id,
-                checksum=mig.checksum,
-                statements=mig.statements,
+                migration_id=fields[0],
+                checksum=fields[1],
+                statements=fields[2],
             )
         )
     ids = [mig.migration_id for mig in all_migs]
@@ -577,7 +644,7 @@ async def apply_migrations(graphiti, *, migrations: Iterable[Migration] | None =
                 "current statements")
     unknown_applied = sorted(set(applied) - set(ids))
 
-    driver = graphiti.driver
+    driver = _driver_of(graphiti)
     applied_count = 0
     skipped = 0
     for mig in all_migs:

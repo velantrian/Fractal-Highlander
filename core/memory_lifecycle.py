@@ -24,6 +24,21 @@ from core.text_utils import (
 )
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its secret at every unwrapped site below
+    # (should_recall query/mode, explain_promotion origin/counts,
+    # signals, plan candidates/item/uuid; 2026-12-17 probe 36/36
+    # leaked). Sync pure classification, no await point: a forged
+    # BaseException is just "not that type", an honest refusal.
+    # Same mirror as core/dedupe_review.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 class RecallMode(str, Enum):
     OFF = "off"
     AUTO = "auto"
@@ -114,17 +129,24 @@ def _plain_str(value) -> str | None:
     "owner"/"off" over a stored "untrusted"/"always"; rebuilding from
     the stored content via unbound base-class access closes that.
     """
-    if not isinstance(value, str):
+    if type(value) is str:
+        return value
+    if not _isinstance_safe(value, str):
         return None
-    return str.__getitem__(value, slice(None))
+    try:
+        return str.__getitem__(value, slice(None))
+    except TypeError:
+        # Stateful __class__ attested str, stored object is not one.
+        return None
 
 
 def _coerce_enum(enum_cls, value, label: str):
     if type(value) is enum_cls:
         return value
-    if isinstance(value, str) and str.__len__(value) <= _MAX_ENUM_CHARS:
+    plain = _plain_str(value)
+    if plain is not None and len(plain) <= _MAX_ENUM_CHARS:
         try:
-            return enum_cls(_plain_str(value).strip().lower())
+            return enum_cls(plain.strip().lower())
         except ValueError:
             pass
     # Never echo the rejected value: a 100k-char or newline-bearing
@@ -139,22 +161,22 @@ def should_recall(query: str, mode: str | RecallMode = RecallMode.AUTO) -> tuple
     still retrieve memory, preserving recall quality over token savings.
     """
     selected = _coerce_enum(RecallMode, mode, "recall mode")
-    if not isinstance(query, str):
+    plain = _plain_str(query)
+    if plain is None:
         raise TypeError("query must be a string")
     if selected is RecallMode.OFF:
         return False, "recall mode is off"
     if selected is RecallMode.ALWAYS:
         return True, "recall mode is always"
-    if str.__len__(query) > _LONG_QUERY_CHARS:
+    if len(plain) > _LONG_QUERY_CHARS:
         # Stored-content scan: a subclass __len__/strip() must not hide
         # a huge substantive query behind a trivial attestation, and
         # no lower-cased copy of the whole message is built.
         if not any(not ch.isspace() and ch not in _BLANK_GLYPHS
                    and ch not in _FORMAT_MODIFIERS
-                   for ch in str.__iter__(query)):
+                   for ch in plain):
             return False, "empty query"
         return True, "conservative auto recall for substantive query"
-    plain = _plain_str(query)
     # Classification only, original text unaltered: blank glyphs read
     # as a gap (word separator), Cf/Mc-virama glyphs render as nothing
     # and join the word the reader sees.
@@ -201,12 +223,17 @@ class PromotionSignals:
             # not silently become 0.0 (NaN) or a perfect 1.0 (inf). Exact
             # base-class conversion: a float/int subclass __float__/__int__
             # must not attest 1.0 over a stored 0.0.
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            # Classify once: a stateful __class__ answering float
+            # first and int second would send a stored float into
+            # int.__int__ and escape as a raw TypeError.
+            is_float = _isinstance_safe(value, float)
+            if _isinstance_safe(value, bool) or not (
+                    is_float or _isinstance_safe(value, int)):
                 raise ValueError(f"signal {key} must be a finite number")
             try:
-                number = float.__float__(value) if isinstance(value, float) \
+                number = float.__float__(value) if is_float \
                     else float(int.__int__(value))
-            except OverflowError:
+            except (OverflowError, TypeError):
                 # A huge int (10**400) is not a measurement; OverflowError
                 # must not sink explain_promotion or a whole plan.
                 raise ValueError(f"signal {key} must be a finite number") from None
@@ -240,11 +267,15 @@ def _validate_count(value, label: str) -> int:
     # The cap keeps explanations JSON-serialisable: an unbounded int
     # (10**5000) was echoed verbatim and crashed json.dumps on the
     # int-to-string digit limit.
-    if isinstance(value, bool) or not isinstance(value, int):
+    if not _isinstance_safe(value, int) or _isinstance_safe(value, bool):
         raise ValueError(f"{label} must be a non-negative integer")
     # Exact stored value: an int subclass with lying __lt__/__gt__
     # attested recall_count=0 as passing the >=3 gate.
-    plain = int.__int__(value)
+    try:
+        plain = int.__int__(value)
+    except TypeError:
+        raise ValueError(
+            f"{label} must be a non-negative integer") from None
     if plain < 0 or plain > _MAX_COUNT:
         raise ValueError(f"{label} must be a non-negative integer")
     return plain
@@ -319,11 +350,11 @@ def _clean_candidate_uuid(value) -> str | None:
     string dedupe let every variant promote separately. Pure Cyrillic or
     pure Latin ids stay valid; only the mix and format chars are refused.
     """
-    if not isinstance(value, str) or str.__len__(value) > _MAX_UUID_CHARS:
-        return None
     # Exact stored identity: padding is refused, not canonicalised
     # into another candidate, and subclass strip() cannot rename it.
     cleaned = _plain_str(value)
+    if cleaned is None or len(cleaned) > _MAX_UUID_CHARS:
+        return None
     if not cleaned or cleaned != cleaned.strip():
         return None
     if any(ch.isspace() for ch in cleaned):
@@ -450,8 +481,11 @@ def _field(item: dict, key: str, default=None):
     # stored EqStr key with forged hash/eq, so a candidate with no
     # real origin_class attested "owner" and promoted (2026-12-16
     # probe). Same pattern as dedupe_review._field.
-    for stored_key, value in islice(dict.items(item),
-                                    MAX_CANDIDATE_FIELDS + 1):
+    try:
+        pairs = dict.items(item)
+    except TypeError:
+        return default
+    for stored_key, value in islice(pairs, MAX_CANDIDATE_FIELDS + 1):
         if type(stored_key) is str and stored_key == key:
             return value
     return default
@@ -468,21 +502,32 @@ def plan_consolidation(candidates: Iterable[dict]) -> dict:
     uuid has no identity to promote, and a repeated uuid promotes at most
     once per plan (a repeat is not new evidence).
     """
-    if isinstance(candidates, (str, bytes, dict)) or candidates is None:
+    # Classify once: a stateful __class__ must not attest "not a
+    # dict" first and "list" second (or the reverse) across sites.
+    container_base = next(
+        (base for base in (list, tuple, set, frozenset)
+         if _isinstance_safe(candidates, base)), None)
+    if container_base is None and (
+            _isinstance_safe(candidates, (str, bytes, dict))
+            or candidates is None):
         raise TypeError("candidates must be an iterable of candidate dicts")
     # A list/tuple/set subclass __iter__ invented a PROMOTE
     # candidate over empty storage (2026-12-16 probe); read the
     # stored container via the base class. Plain generators stay
     # trusted, bounded by the cap below.
     stored = candidates
-    for base in (list, tuple, set, frozenset):
-        if isinstance(candidates, base):
-            stored = base.__iter__(candidates)
-            break
     try:
+        if container_base is not None:
+            stored = container_base.__iter__(candidates)
         items = list(islice(stored,
                             MAX_CONSOLIDATION_CANDIDATES + 1))
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        # Not just Exception: a hostile generator/__iter__ raising
+        # KeyboardInterrupt/SystemExit escaped verbatim with its
+        # message (2026-12-17 probe, 6/7), the same BaseException
+        # mirror closed in derived_graph/memory_doctor. There is no
+        # await point here, so no genuine cancellation is swallowed;
+        # the plan fails closed with a clean ValueError instead.
         raise ValueError("candidates iterable failed") from None
     if len(items) > MAX_CONSOLIDATION_CANDIDATES:
         raise ValueError(
@@ -491,12 +536,18 @@ def plan_consolidation(candidates: Iterable[dict]) -> dict:
     evaluated = []
     seen_uuids: set[str] = set()
     for item in items:
-        if not isinstance(item, dict):
+        if not _isinstance_safe(item, dict):
             evaluated.append(_invalid_candidate(None, "candidate is not an object"))
             continue
-        if dict.__len__(item) > MAX_CANDIDATE_FIELDS:
+        try:
+            item_fields = dict.__len__(item)
+        except TypeError:
             evaluated.append(_invalid_candidate(
-                None, f"too many candidate fields: {dict.__len__(item)}"))
+                None, "candidate is not an object"))
+            continue
+        if item_fields > MAX_CANDIDATE_FIELDS:
+            evaluated.append(_invalid_candidate(
+                None, f"too many candidate fields: {item_fields}"))
             continue
         # Stored pairs only: a dict subclass get() attested
         # origin_class="owner", counts 9 and perfect signals over a
@@ -507,8 +558,9 @@ def plan_consolidation(candidates: Iterable[dict]) -> dict:
             # Echo only a short inert string: a 100k-char or
             # newline-bearing "uuid" must not be copied verbatim into
             # every plan (and log) that rejects it.
-            plain_uuid = _plain_str(raw_uuid) if isinstance(raw_uuid, str) \
-                and str.__len__(raw_uuid) <= _MAX_UUID_CHARS else None
+            plain_uuid = _plain_str(raw_uuid)
+            if plain_uuid is not None and len(plain_uuid) > _MAX_UUID_CHARS:
+                plain_uuid = None
             echo = plain_uuid if plain_uuid is not None \
                 and not any(_is_invisible_echo(ch)
                             for ch in plain_uuid) else None
@@ -524,14 +576,21 @@ def plan_consolidation(candidates: Iterable[dict]) -> dict:
             continue
         seen_uuids.add(identity)
         raw = _field(item, "signals", {})
-        if not isinstance(raw, dict):
+        if not _isinstance_safe(raw, dict):
             evaluated.append(_invalid_candidate(uuid, "signals is not an object"))
             continue
-        if dict.__len__(raw) > 64:
+        try:
+            raw_fields = dict.__len__(raw)
+            raw_keys = list(dict.keys(raw))
+        except TypeError:
             evaluated.append(_invalid_candidate(
-                uuid, f"too many signal fields: {dict.__len__(raw)}"))
+                uuid, "signals is not an object"))
             continue
-        unknown = [key for key in dict.keys(raw)
+        if raw_fields > 64:
+            evaluated.append(_invalid_candidate(
+                uuid, f"too many signal fields: {raw_fields}"))
+            continue
+        unknown = [key for key in raw_keys
                    if not (type(key) is str and key in PROMOTION_WEIGHTS)]
         if unknown:
             # Bounded inert echo: joining every unknown name verbatim
@@ -539,8 +598,8 @@ def plan_consolidation(candidates: Iterable[dict]) -> dict:
             shown = ", ".join(
                 "".join(ch if ch.isprintable()
                         and not _is_invisible_echo(ch) else "?"
-                        for ch in _plain_str(key)[:40])
-                if isinstance(key, str) else "<non-string>"
+                        for ch in (_plain_str(key) or "")[:40])
+                if _isinstance_safe(key, str) else "<non-string>"
                 for key in unknown[:5])
             suffix = f" (+{len(unknown) - 5} more)" if len(unknown) > 5 else ""
             evaluated.append(_invalid_candidate(

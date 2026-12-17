@@ -51,13 +51,48 @@ _KINDS = ("identical", "multi_glyph", "caps_only", "homoglyph",
 _LEVELS = ("identical", "likely_twin", "review", "caps_code_risk", "none")
 # Blank-rendering glyphs other modules refuse in identifiers; here
 # they only hide a twin from the detector, so comparison strips them.
+# U+0640 tatweel and U+FFFD likewise only stretch/replace a glyph
+# inside a token ("adـmin"/"admin", 2026-12-17 probe).
 _BLANK_GLYPHS = frozenset(
-    "ᅟᅠ⠀\u303f￼\U00013441\U00013442\U0001d159")
-# Combining diacritical blocks: stress/accent marks (incl. the
-# precomposed forms NFKC creates, decomposed again in _normalised).
-_DIACRITIC_RANGES = ((0x0300, 0x036F), (0x1AB0, 0x1AFF),
-                     (0x1DC0, 0x1DFF), (0x20D0, 0x20FF),
-                     (0xFE00, 0xFE0F), (0xFE20, 0xFE2F))
+    "ᅟᅠ⠀\u303f￼�ـ\U00013441\U00013442\U0001d159")
+# Combining diacritical blocks need no range table: every member
+# is Mn/Me (dropped in _normalised) or Cn (dropped earlier).
+
+
+# Every (kind, level, twin_score, merge_fp_risk) row the detector
+# emits, with the exact reasons it emits for that row; TwinRisk
+# refuses any other combination -- including a forged reason such
+# as "auto-merge authorised" riding on an honest row -- as forged
+# (2026-12-17 probe).
+_EMITTED = {
+    ("identical", "identical", 1.0, 0.0): frozenset({
+        "exact same spelling"}),
+    ("unrelated", "none", 0.0, 0.0): frozenset({
+        "empty token", "no visible token after normalisation",
+        "no multi-glyph or caps relation"}),
+    ("caps_only", "caps_code_risk", 0.25, 0.85): frozenset({
+        "case-distinct code names must not auto-merge",
+        "short acronym caps: API/api class risk"}),
+    ("caps_only", "review", 0.5, 0.5): frozenset({
+        "Capitalized/lower: name vs word ambiguous"}),
+    ("caps_only", "likely_twin", 0.9, 0.1): frozenset({
+        "caps/mixed-case respelling of one prose word"}),
+    ("respelling", "likely_twin", 0.85, 0.35): frozenset({
+        "identifier-like invisible/accent/padding twin"}),
+    ("respelling", "review", 0.5, 0.5): frozenset({
+        "invisible/accent/padding respelling -- NLI/Велан decides"}),
+    ("homoglyph", "likely_twin", 0.85, 0.35): frozenset({
+        "identifier-like homoglyph twin"}),
+    ("homoglyph", "review", 0.5, 0.5): frozenset({
+        "homoglyph pair: twin or honest distinct words -- "
+        "NLI/Велан decides"}),
+    ("multi_glyph", "likely_twin", 0.85, 0.35): frozenset({
+        "identifier-like rn/m, cl/d or vv/w twin"}),
+    ("multi_glyph", "review", 0.5, 0.5): frozenset({
+        "pure-alpha multi-glyph pair: twin or honest distinct "
+        "words (burn/bum) -- NLI/Велан decides"}),
+}
+_EMITTED_ROWS = frozenset(_EMITTED)
 
 
 @dataclass(frozen=True)
@@ -98,6 +133,17 @@ class TwinRisk:
             or self.merge_fp_risk >= FLAG_THRESHOLD))
         if self.flag != expected_flag:
             raise ValueError("twin_risk: flag inconsistent with scores")
+        # Only the (kind, level, scores) rows assess_twin_risk itself
+        # emits are attestable; a forged row pairing e.g. kind
+        # "unrelated" with level "identical" or twin_score 0.9 with
+        # level "none" must not mint a detector verdict it never gave
+        # (2026-12-17 probe).
+        row = (self.kind, self.level, float(self.twin_score),
+               float(self.merge_fp_risk))
+        if row not in _EMITTED_ROWS:
+            raise ValueError("twin_risk: kind/level/scores not emitted")
+        if self.reason not in _EMITTED[row]:
+            raise ValueError("twin_risk: reason not emitted for row")
 
     def __reduce__(self):
         return (TwinRisk, (self.kind, self.level, self.twin_score,
@@ -126,22 +172,100 @@ def _folded(token: str) -> str:
     return unicodedata.normalize("NFKC", token).casefold()
 
 
+# ASCII is NFKC/NFD/NFC-stable and carries no combining marks, so a
+# translate table does in C what the per-char category scan did in
+# Python (~0.25 s per 300 heavy tokens, 2026-12-17 probe). Derived
+# from the same category rules as _normalised; the ASCII Sm/Sc
+# glyphs $+<=> survive the table so _drop_internal_symbols can
+# apply the internal-only rule to them (|~^` drop everywhere, as in
+# the non-ASCII path).
+_ASCII_DROP = str.maketrans("", "", "".join(
+    chr(cp) for cp in range(128)
+    if chr(cp) not in "$+<=>"
+    and (unicodedata.category(chr(cp)) in {
+        "Cc", "Cf", "Cs", "Cn", "Co", "Zl", "Zp", "Zs",
+        "Sm", "Sk", "Sc"}
+        or unicodedata.category(chr(cp)).startswith("P"))))
+_ASCII_INTERNAL_SYMBOL = re.compile(r"(?<=[A-Za-z0-9])[$+<=>]+(?=[A-Za-z0-9])")
+
+
+def _drop_internal_symbols(text: str) -> str:
+    """Drop Sm/Sk/Sc runs flanked by letters/numbers on both sides.
+
+    A math/currency/modifier symbol between word chars is a
+    separator ("ad+min"/"ad$min"/"ad←min" read unrelated while
+    "ad-min" flagged, 2026-12-17 probe; Sm/Sk/Sc is the separator
+    set memory_doctor/model_policy already use). At an edge it is
+    part of the name ("C++"/"C" and "$100"/"100" stay distinct,
+    pinned control), and other symbols (So: ©/°/★) or modifier
+    letters/numbers (Lm/No: ʰ/²) carry visible meaning anywhere,
+    so "ad©min"/"h₂o" do not collapse."""
+    if text.isascii():
+        return _ASCII_INTERNAL_SYMBOL.sub("", text)
+    out = []
+    i = 0
+    while i < len(text):
+        if unicodedata.category(text[i]) in {"Sm", "Sk", "Sc"}:
+            j = i
+            while j < len(text) and unicodedata.category(
+                    text[j]) in {"Sm", "Sk", "Sc"}:
+                j += 1
+            flanked = (
+                out and unicodedata.category(out[-1])[0] in "LN"
+                and j < len(text)
+                and unicodedata.category(text[j])[0] in "LN")
+            if not flanked:
+                out.append(text[i:j])
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
 def _normalised(token: str) -> str:
     """Comparison-only form: padding, invisible/format/control and
     blank glyphs, and accent/stress marks must not hide a twin from
     a flag-only detector (\"bu\\u200brn\"/\"bum\", \"deléte\"/\"delete\",
     \"burn \"/\"bum\" all read unrelated, 2026-12-17 probe). Stored
     tokens stay verbatim; nothing merges on this form."""
+    if token.isascii():
+        return _drop_internal_symbols(
+            token.translate(_ASCII_DROP)).casefold()
     text = unicodedata.normalize("NFKC", token).strip()
+    # Internal space separators hide a twin too ("ad min"/"admin");
+    # flag-only comparison drops them wherever they sit. Separator
+    # punctuation likewise ("ad_min"/"ad-min"/"admin",
+    # "well-known"/"wellknown" read unrelated, 2026-12-17 probe):
+    # separator-differing spellings are exactly the review candidate,
+    # never a merge. Unassigned (Cn) and private-use (Co) glyphs
+    # render blank/unknown in most fonts and hid twins the same way.
+    # Broken bar U+00A6 is So by category but a pipe twin by shape
+    # (the identifier pipe/backslash registry refuses it likewise).
+    # Sm/Sk/Sc symbols survive this pass; _drop_internal_symbols
+    # below removes only the internal separator runs.
     text = "".join(
         ch for ch in text
-        if ch not in _BLANK_GLYPHS
-        and unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"})
+        if ch not in _BLANK_GLYPHS and ch not in "|~^`\u00a6"
+        and unicodedata.category(ch)
+        not in {"Cc", "Cf", "Cs", "Cn", "Co", "Zl", "Zp", "Zs"}
+        and not unicodedata.category(ch).startswith("P"))
     decomposed = unicodedata.normalize("NFD", text)
+    # Nonspacing marks in every script, not only Latin diacritic
+    # blocks: Hebrew niqqud, Arabic harakat, Thai tone marks and
+    # Devanagari nukta hid twins the Latin ranges missed
+    # (2026-12-17 probe). Enclosing marks (Me, e.g. U+0488) hid
+    # twins too. Spacing marks (Mc) stay: they carry vowels. The
+    # combining-diacritical blocks add nothing past Mn/Me here:
+    # their only other members are Cn, already dropped above
+    # (verified over all six blocks, 2026-12-17), so the per-char
+    # range scan that dominated heavy-token cost is gone.
     text = "".join(
         ch for ch in decomposed
-        if not any(lo <= ord(ch) <= hi for lo, hi in _DIACRITIC_RANGES))
-    return unicodedata.normalize("NFC", text).strip().casefold()
+        if unicodedata.category(ch) not in {"Mn", "Me"})
+    text = _drop_internal_symbols(
+        unicodedata.normalize("NFC", text).strip())
+    return text.casefold()
 
 
 def _multi_fold(text: str) -> str:
@@ -150,15 +274,102 @@ def _multi_fold(text: str) -> str:
     return text
 
 
-def _skeletons(token: str) -> frozenset:
+_MAX_FOLD_VARIANTS = 128
+
+
+def _multi_variants(text: str) -> frozenset:
+    """All multi-glyph fold parses, capped. Greedy replace reads
+    "vvv" only as "wv"; the "vw" parse is the same twin respelt
+    (2026-12-17 probe). The cap keeps a 512-char run of v's from
+    exploding the variant set; past it the greedy fold still runs."""
+    variants = {text}
+    frontier = [text]
+    while frontier and len(variants) <= _MAX_FOLD_VARIANTS:
+        current = frontier.pop()
+        for twin, plain in _MULTI_GLYPH_FOLD:
+            start = 0
+            while True:
+                index = current.find(twin, start)
+                if index < 0:
+                    break
+                folded = current[:index] + plain + current[index + 2:]
+                if folded not in variants:
+                    variants.add(folded)
+                    frontier.append(folded)
+                start = index + 1
+    variants.add(_multi_fold(text))
+    return frozenset(variants)
+
+
+def _skeletons(norm: str) -> frozenset:
     # Both fold orders: identity-first turns "cl" into "c1" before
     # cl->d can fire, multi-first misses a homoglyph inside the
     # pair ("c" + palochka). A stacked twin matches on either order.
-    norm = _normalised(token)
-    return frozenset({
-        _identity_key(_multi_fold(norm)),
-        _multi_fold(_identity_key(norm)),
-    })
+    skeletons = set()
+    for variant in _multi_variants(norm):
+        skeletons.add(_identity_key(variant))
+    for variant in _multi_variants(_identity_key(norm)):
+        skeletons.add(variant)
+    return frozenset(skeletons)
+
+
+def _skeleton_length_range(norm: str) -> tuple:
+    """Conservative (min, max) length any skeleton of ``norm`` can
+    have, without building the variant set. Each multi-glyph fold
+    removes one char and at most half the chars can fold, so a
+    variant keeps >= ceil(len/2); identity translation is 1:1 and
+    casefold never shrinks a char below one, while its expansion is
+    at most 3x. Disjoint ranges therefore prove no common skeleton
+    -- the cheap refusal that keeps a short candidate scanned
+    against heavy existing tokens ("v"*512) from paying the
+    variant explosion per token (~1.3 s per 300, ~35 s at the
+    10 000 cap, 2026-12-17 probe)."""
+    n = len(norm)
+    return ((n + 1) // 2, 3 * n)
+
+
+class _Side:
+    """One token's comparison forms, computed lazily once.
+
+    flag_twin_candidates assesses one candidate against up to
+    _MAX_CANDIDATES existing tokens; recomputing the candidate's
+    normalised/skeleton forms per pair made a heavy candidate
+    ("v"*200) cost ~0.31s per 300 existing (~10s at the cap,
+    2026-12-17 probe). The candidate side is built once and reused;
+    each existing side is still built exactly once."""
+
+    __slots__ = ("raw", "_folded", "_norm", "_identity", "_skeletons")
+
+    def __init__(self, raw: str):
+        self.raw = raw
+        self._folded = None
+        self._norm = None
+        self._identity = None
+        self._skeletons = None
+
+    @property
+    def folded(self) -> str:
+        if self._folded is None:
+            self._folded = _folded(self.raw)
+        return self._folded
+
+    @property
+    def norm(self) -> str:
+        if self._norm is None:
+            self._norm = _normalised(self.raw)
+        return self._norm
+
+    @property
+    def identity(self) -> str:
+        if self._identity is None:
+            self._identity = _identity_key(self.norm)
+        return self._identity
+
+    @property
+    def skeletons(self) -> frozenset:
+        if self._skeletons is None:
+            self._skeletons = _skeletons(self.norm)
+        return self._skeletons
 
 
 def _identifier_like(a: str, b: str, context: str) -> bool:
@@ -182,13 +393,18 @@ def assess_twin_risk(a: str, b: str, *, context: str = "auto") -> TwinRisk:
     b = _plain(b, "b")
     if type(context) is not str or context not in _CONTEXTS:
         raise ValueError(f"context must be one of {_CONTEXTS}")
+    return _assess(_Side(a), _Side(b), context)
+
+
+def _assess(sa: _Side, sb: _Side, context: str) -> TwinRisk:
+    a, b = sa.raw, sb.raw
     if a == b:
         return _result("identical", "identical", 1.0, 0.0,
                        "exact same spelling")
     if not a or not b:
         return _result("unrelated", "none", 0.0, 0.0, "empty token")
 
-    if _folded(a) == _folded(b):
+    if sa.folded == sb.folded:
         # Caps-only difference. In code/identifier context case is
         # meaning (Admin class vs admin instance, API vs api), so the
         # merge-FP risk dominates; in prose a shout is the same word.
@@ -206,7 +422,7 @@ def assess_twin_risk(a: str, b: str, *, context: str = "auto") -> TwinRisk:
         return _result("caps_only", "likely_twin", 0.9, 0.1,
                        "caps/mixed-case respelling of one prose word")
 
-    norm_a, norm_b = _normalised(a), _normalised(b)
+    norm_a, norm_b = sa.norm, sb.norm
     if not norm_a or not norm_b:
         return _result("unrelated", "none", 0.0, 0.0,
                        "no visible token after normalisation")
@@ -221,7 +437,7 @@ def assess_twin_risk(a: str, b: str, *, context: str = "auto") -> TwinRisk:
                        "invisible/accent/padding respelling -- "
                        "NLI/Велан decides")
 
-    if _identity_key(norm_a) == _identity_key(norm_b):
+    if sa.identity == sb.identity:
         # Cross-script / same-script homoglyph twin (аdmin/admin,
         # ep1/epl, epO/ep0) under the central identity registry.
         if _identifier_like(a, b, context):
@@ -231,7 +447,9 @@ def assess_twin_risk(a: str, b: str, *, context: str = "auto") -> TwinRisk:
                        "homoglyph pair: twin or honest distinct "
                        "words -- NLI/Велан decides")
 
-    if _skeletons(a) & _skeletons(b):
+    lo_a, hi_a = _skeleton_length_range(norm_a)
+    lo_b, hi_b = _skeleton_length_range(norm_b)
+    if lo_a <= hi_b and lo_b <= hi_a and sa.skeletons & sb.skeletons:
         # Multi-glyph rn/m, cl/d or vv/w respelling (caps may differ
         # too; skeleton is casefolded). Identifier-like twins are the
         # spoof shape L1 already folds; pure-alpha pairs include
@@ -252,17 +470,46 @@ def flag_twin_candidates(candidate: str, existing, *,
     """Flagged (existing_token, TwinRisk) pairs for one candidate,
     strongest twin_score first. Review queue only; merges nothing."""
     candidate = _plain(candidate, "candidate")
+    # Context is refused up front: an empty existing must not let a
+    # bogus context pass silently as "no twins" (2026-12-17 probe).
+    if type(context) is not str or context not in _CONTEXTS:
+        raise ValueError(f"context must be one of {_CONTEXTS}")
     if type(existing) in (str, bytes):
         raise TypeError("existing must be an iterable of tokens, not str")
+    candidate_side = _Side(candidate)
     flagged = []
     seen = set()
+    # Duplicate existing tokens are assessed once: a registry list
+    # repeating one heavy token paid its skeleton cost per copy
+    # (2026-12-17 probe). Bounded by the candidate cap below.
+    assessed = {}
     # Lazy cap: materialising first let a generator run unbounded
-    # before the bound refused it (2026-12-17 probe).
-    for index, token in enumerate(existing):
+    # before the bound refused it (2026-12-17 probe). Iteration is
+    # caller code: a hostile __iter__/__next__/generator raising
+    # KeyboardInterrupt/SystemExit/custom BaseException must fail
+    # closed clean, never escape verbatim with its message; token
+    # assessment stays outside so its own refusals stay exact.
+    try:
+        iterator = iter(existing)
+    except BaseException:
+        raise ValueError("existing iterable failed") from None
+    index = 0
+    while True:
+        try:
+            token = next(iterator)
+        except StopIteration:
+            break
+        except BaseException:
+            raise ValueError("existing iterable failed") from None
         if index >= _MAX_CANDIDATES:
             raise ValueError(
                 f"existing exceeds {_MAX_CANDIDATES} tokens")
-        risk = assess_twin_risk(candidate, token, context=context)
+        index += 1
+        token = _plain(token, "b")
+        risk = assessed.get(token)
+        if risk is None:
+            risk = _assess(candidate_side, _Side(token), context)
+            assessed[token] = risk
         if risk.flag and risk.kind != "identical" and token not in seen:
             seen.add(token)
             flagged.append((token, risk))

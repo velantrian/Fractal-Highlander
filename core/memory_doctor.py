@@ -17,6 +17,7 @@ from typing import Any
 from core.config import get_config
 from core.driver_bounds import bounded_await
 from core.memory_ops import MemoryOps
+from core.model_policy import is_reasoning_model
 from core.text_utils import (
     MC_VIRAMA_GLYPHS,
     safe_type_name,
@@ -188,7 +189,22 @@ def _is_clean_model_name(value: Any) -> bool:
         return False
     if is_mixed_script_identifier(value):
         return False
-    return _has_visible_identity(value)
+    if not _has_visible_identity(value):
+        return False
+    # Authoritative runtime gate, not another copied twin set: the
+    # manual mirrors above drifted when model_policy learned the
+    # small-capital/IPA twins ("ɢᴘᴛ-5" attested "ok" here while
+    # _reject_dirty refused it and the env name silently fell back
+    # to a different model, probed 2026-12-17: 104/3026 differential
+    # fuzz cases doctor-only) and the o/digit family twins
+    # ("ο3", "gpt-ƽ") only is_reasoning_model refuses. Ask the
+    # runtime itself, exactly as llm._clean_model_name does; the
+    # stricter doctor checks above (padding, colon twins) stay.
+    try:
+        is_reasoning_model(value)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _safe_text(value: Any, *, cap: int = 200) -> str:
@@ -227,7 +243,13 @@ def _safe_count(value: Any) -> int | None:
 
 
 def _error_details(exc: BaseException) -> list[str]:
-    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+    # Real-type classification: isinstance consults __class__, so a
+    # hostile exception whose __class__ property raises leaked its
+    # secret verbatim past this sanitiser, and a __class__=TimeoutError
+    # spoof forged the timeout line (probed 2026-12-17, HOLES=8/8
+    # with the deep check below). Honest TimeoutError subclasses
+    # still classify by their real type.
+    if issubclass(type(exc), (asyncio.TimeoutError, TimeoutError)):
         return ["TimeoutError: probe exceeded its time budget"]
     # A forged exception class __name__ must not forge report lines.
     return [_safe_text(safe_type_name(exc))]
@@ -247,8 +269,11 @@ async def collect_memory_status(
     state, and neither probe may run past its time budget.
     """
     # deep="false"/1 must never silently start the provider-backed probe:
-    # only a real bool selects the mode (CY, 2026-12-15).
-    if not isinstance(deep, bool):
+    # only a real bool selects the mode (CY, 2026-12-15). Exact type,
+    # not isinstance: a hostile __class__ property raised its secret
+    # verbatim here and a __class__=bool spoof started deep mode
+    # (probed 2026-12-17); bool has no subclasses to preserve.
+    if type(deep) is not bool:
         raise ValueError("deep must be a bool")
     timeout_seconds = _validate_timeout(timeout_seconds, "timeout_seconds")
     deep_timeout_seconds = _validate_timeout(

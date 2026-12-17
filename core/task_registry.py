@@ -35,6 +35,22 @@ from core.text_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 4/5 direct sites plus
+    # the _on_done callback) escaped verbatim with its message --
+    # masking why spawn() refused work, crashing pending_count()
+    # during prune, and aborting drain() before it could cancel or
+    # count background tasks. Same guard as core.memory_ops/api.jobs.
+    # The logger call itself is sync with no await point, so no
+    # genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
 _tasks: set[asyncio.Task[Any]] = set()
 # Overlapping drains on one loop share a claim pool: a task is counted
 # (finished or forced) by the first overlapping drain to report it and
@@ -165,7 +181,13 @@ def _clean_label(text: str) -> str:
 def _sanitize_name(name: str | None) -> str | None:
     if name is None:
         return None
-    if not isinstance(name, str):
+    # Classify by real type, never isinstance(): a hostile __class__
+    # property raises KeyboardInterrupt/SystemExit/custom BaseException
+    # verbatim (with its message) out of isinstance, and a spoofed
+    # __class__ = str passes isinstance only to crash raw inside
+    # _clean_label's str.__getitem__ (2026-12-17 probe, 8/12). A real
+    # str subclass still cleans through the base class in _clean_label.
+    if not issubclass(type(name), str):
         raise TypeError("task name must be a string or None")
     return _clean_label(name) or "background-task"
 
@@ -267,11 +289,16 @@ def _on_done(task: asyncio.Task[Any]) -> None:
             # done-callback must still log the failure by category
             # instead of dying as an unretrieved callback exception.
             error_type = None
-        logger.error(
+        _safe_log("error", 
             "Background task failed: category=%s error_type=%s",
             _category(task),
+            # Real-type check, not isinstance(): __name__ can return an
+            # object whose hostile __class__ raises out of isinstance
+            # (killing the done-callback) or whose spoofed __class__ = str
+            # crashes raw in _clean_label (2026-12-17 probe). Anything
+            # that is not really a str degrades to "Exception".
             _clean_label(error_type) or "Exception"
-            if isinstance(error_type, str)
+            if issubclass(type(error_type), str)
             else "Exception",
         )
 
@@ -305,7 +332,7 @@ def _prune_dead() -> None:
         _tasks.difference_update(dead)
         stranded = {task for task in dead if not task.done()}
         if stranded:
-            logger.warning(
+            _safe_log("warning", 
                 "Dropped %d background tasks stranded on a closed event loop: %s",
                 len(stranded),
                 _categories(stranded),
@@ -339,7 +366,7 @@ def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio
             except BaseException:  # noqa: BLE001 - preserve the spawn failure
                 # Even KeyboardInterrupt from a hostile close() must not
                 # mask why spawn() refused the work.
-                logger.debug("Failed to close unspawned coroutine", exc_info=True)
+                _safe_log("debug", "Failed to close unspawned coroutine", exc_info=True)
         raise
     _tasks.add(task)
     task.add_done_callback(_on_done)
@@ -385,10 +412,11 @@ async def drain(
     The calling task itself is never awaited or cancelled: a registered
     background task that triggers shutdown used to wait the full timeout
     on itself, then cancel itself, losing the counts and aborting the
-    grace wait for every other task (2026-12-16 probe). If the caller is
-    cancelled from outside mid-drain, pending tasks still receive the
-    cancellation signal before the CancelledError propagates, so a
-    force-cancelled shutdown does not orphan background writes silently.
+    grace wait for every other task (2026-12-16 probe). If the drain is
+    interrupted mid-flight — external cancellation, KeyboardInterrupt/
+    SystemExit, or an internal failure — pending tasks still receive
+    the cancellation signal before the interruption propagates, so a
+    force-stopped shutdown does not orphan background writes silently.
     Overlapping drains on the same loop report disjoint counts: each
     task is claimed by the first of them to report it.
     """
@@ -404,20 +432,37 @@ async def drain(
     try:
         return await _drain(
             loop, current, timeout_seconds, grace_seconds, own_claims)
-    except asyncio.CancelledError:
-        # This drain will never report its claims; release them so an
-        # overlapping drain still running can count those tasks itself.
+    except BaseException:
+        # Any interruption of the drain itself — external cancellation,
+        # KeyboardInterrupt/SystemExit delivered into the await, or a
+        # hostile logger/category failure inside _drain — must not
+        # orphan background writes or leak this drain's claims into an
+        # overlapping drain's counts (2026-12-17 probe: only
+        # CancelledError was mirrored, so a KeyboardInterrupt drain
+        # left sleepers running unsignalled). This drain will never
+        # report its claims; release them so an overlapping drain
+        # still running can count those tasks itself, then signal
+        # whatever is stranded before the interruption propagates.
         _drain_claimed.difference_update(own_claims)
-        stranded = _pending(loop, exclude=current)
+        try:
+            stranded = _pending(loop, exclude=current)
+        except BaseException:  # noqa: BLE001 - never mask the interruption
+            stranded = set()
         if stranded:
-            logger.warning(
-                "Drain cancelled from outside; signalling %d background "
-                "tasks instead of orphaning them: %s",
-                len(stranded),
-                _categories(stranded),
-            )
+            try:
+                _safe_log("warning", 
+                    "Drain interrupted; signalling %d background "
+                    "tasks instead of orphaning them: %s",
+                    len(stranded),
+                    _categories(stranded),
+                )
+            except BaseException:  # noqa: BLE001 - signalling still owed
+                pass
             for task in stranded:
-                task.cancel()
+                try:
+                    task.cancel()
+                except BaseException:  # noqa: BLE001 - signal the rest
+                    pass
         raise
     finally:
         remaining = _active_drains.get(loop, 1) - 1
@@ -441,7 +486,7 @@ async def _drain(
     own_claims: set[asyncio.Task[Any]],
 ) -> tuple[int, int]:
     if current is not None and current in _snapshot():
-        logger.warning(
+        _safe_log("warning", 
             "Drain called from a registered background task; "
             "the caller is excluded from its own drain"
         )
@@ -475,7 +520,7 @@ async def _drain(
     pending = _pending(loop, exclude=current)
     observed.update(pending)
     if pending:
-        logger.warning(
+        _safe_log("warning", 
             "Cancelling %d background tasks after %.3fs: %s",
             len(pending),
             timeout_seconds,
@@ -510,7 +555,7 @@ async def _drain(
             claim(task)
             task.cancel()
     if unresolved:
-        logger.error(
+        _safe_log("error", 
             "Background tasks still pending after %.3fs cancellation grace: %s",
             grace_seconds,
             _categories(unresolved),
@@ -520,7 +565,7 @@ async def _drain(
         task for task in _pending(exclude=current) if task.get_loop() is not loop
     }
     if other_loop_pending:
-        logger.warning(
+        _safe_log("warning", 
             "Drain ignored %d background tasks owned by another event loop: %s",
             len(other_loop_pending),
             _categories(other_loop_pending),

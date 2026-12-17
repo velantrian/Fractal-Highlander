@@ -67,8 +67,18 @@ def _plain_str(value: str) -> str:
     return str.__getitem__(value, slice(None))
 
 
+def _is_str(value) -> bool:
+    # isinstance consults __class__: a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped with its
+    # secret verbatim (2026-12-17 probe: 16/18 across label/metadata/
+    # digest/source paths), and a spoofed __class__=str reached
+    # str.__len__. type() reads the real class, so a genuine str
+    # subclass still passes and neither forgery is consulted.
+    return issubclass(type(value), str)
+
+
 def _label(value, field: str, *, identifier: bool = False) -> str:
-    if not isinstance(value, str):
+    if not _is_str(value):
         raise TypeError(f"{field} must be a string")
     # Raw length before the plain copy (str.__len__ bypasses subclass
     # lies): a 5M-char label was duplicated whole before the cap saw it.
@@ -259,7 +269,7 @@ def _normalized_metadata(metadata: dict) -> dict:
             normalized[field] = _label(metadata[field], field, identifier=(field == "provenance_id"))
     if "payload_sha256" in metadata:
         digest = metadata["payload_sha256"]
-        if not isinstance(digest, str):
+        if not _is_str(digest):
             raise TypeError("payload_sha256 must be a string")
         digest = _plain_str(digest)
         if len(digest) > 256:
@@ -290,8 +300,31 @@ async def _execute(graphiti, query: str, **params):
             timeout=QUERY_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except BaseException:
+        # bounded_await already converts BaseException raised *inside*
+        # the awaitable, but evaluating graphiti.driver.execute_query(...)
+        # is synchronous caller-side code: a hostile driver property or
+        # execute_query raising KeyboardInterrupt/SystemExit/custom
+        # BaseException escaped verbatim with its message (bolt URI
+        # credentials) and could kill the process (probed 2026-12-17:
+        # 4/4 sync shapes leaked). Same tradeoff as driver_bounds: an
+        # untrusted driver must not own process death; genuine outer
+        # cancellation still arrives as CancelledError at the await.
         raise RuntimeError("graph query failed") from None
+
+
+def _records_of(result, what: str):
+    # result.records is driver-controlled: a hostile property raising
+    # BaseException (or a secret-carrying Exception) escaped verbatim
+    # past every caller's except Exception (probed 2026-12-17). No await
+    # point here, so even a forged CancelledError is just malformed
+    # driver output, never outer cancellation.
+    try:
+        return getattr(result, "records", None)
+    except BaseException:
+        raise ValueError(
+            f"driver returned malformed records for provenance {what}"
+        ) from None
 
 
 async def persist_provenance_metadata(
@@ -324,7 +357,7 @@ async def persist_provenance_metadata(
             "MATCH (e:Episodic {uuid:$uuid}) RETURN e.uuid AS uuid",
             uuid=uuid,
         )
-        probe_records = getattr(probe, "records", None)
+        probe_records = _records_of(probe, "probe")
         if type(probe_records) not in (list, tuple) or len(probe_records) > 1 or (
             probe_records
             and not (
@@ -347,7 +380,7 @@ async def persist_provenance_metadata(
         f"SET {assignments} RETURN e.uuid AS uuid",
         **params,
     )
-    records = getattr(result, "records", None)
+    records = _records_of(result, "update")
     if type(records) not in (list, tuple):
         # A truthy non-list (e.g. a string) must never attest "updated".
         raise ValueError("driver returned malformed records for provenance update")
@@ -367,7 +400,7 @@ async def persist_provenance_metadata(
                 f"RETURN e.{only_if_absent} AS existing",
                 uuid=uuid,
             )
-            probe_records = getattr(probe, "records", None)
+            probe_records = _records_of(probe, "probe")
             if type(probe_records) not in (list, tuple) or len(probe_records) > 1 or (
                 probe_records and type(probe_records[0]) is not dict
             ):

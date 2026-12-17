@@ -75,6 +75,47 @@ _FORBIDDEN_ID_CHARS = (
 # never an environment edit alone. The refusal never echoes either id.
 _PINNED_OWNER: str | None = None
 _PIN_LOCK = threading.Lock()
+# Last (raw env value, validated owner) pair. get_instance_user_id runs
+# on the request path and re-audited the unchanged configured id on
+# every call (~6.5 us for a short id, ~37 us at the 128-char cap:
+# strip, per-char category scan, NFKC, mixed-script and twin checks).
+# An exact plain-str raw value identical to the last validated one has
+# the same verdict by construction, so it returns the cached owner;
+# any different value -- a rotation attempt above all -- takes the
+# full audit below unchanged. Only successes are cached: an invalid
+# value re-raises through the full path every time. The tuple swap is
+# atomic; a racing pair of different values can only thrash the cache,
+# never return the other value's owner, because the hit requires exact
+# equality with the raw value that produced it.
+_VALIDATED_CACHE: tuple[object, str] | None = None
+# Identity seal for the cache entry above: the exact tuple object this
+# module stored after a full audit. A planted (raw, "attacker") pair --
+# or a tuple subclass lying in __getitem__, or any foreign container
+# whose indexing leaks -- is not that object, so it never attests an
+# owner; the full audit below runs instead (probed 2026-12-17: planted
+# cache attested "attacker" and a dirty "bad/id", hostile __getitem__
+# leaked KeyboardInterrupt+secret). Same identity-token shape as the
+# gateway/agent_v6 state seals.
+_SEALED_CACHE: tuple[object, str] | None = None
+_LOCK_TYPE = type(threading.Lock())
+
+
+def _checked_lock():
+    # A planted lock object would run foreign __enter__ on the request
+    # path (probed 2026-12-17: KeyboardInterrupt+secret leaked). Only
+    # the exact lock type is ever entered; anything else fails closed.
+    if type(_PIN_LOCK) is not _LOCK_TYPE:
+        raise RuntimeError(
+            "instance owner state is corrupted; restart the process"
+        )
+    return _PIN_LOCK
+
+
+def _store_cache(raw, owner: str) -> None:
+    global _VALIDATED_CACHE, _SEALED_CACHE
+    entry = (raw, owner)
+    _SEALED_CACHE = entry
+    _VALIDATED_CACHE = entry
 
 
 def reset_instance_user_id() -> None:
@@ -84,15 +125,34 @@ def reset_instance_user_id() -> None:
     Nothing in the request path calls this; an environment change by
     itself never reaches it.
     """
-    global _PINNED_OWNER
+    global _PINNED_OWNER, _VALIDATED_CACHE, _SEALED_CACHE, _PIN_LOCK
+    if type(_PIN_LOCK) is not _LOCK_TYPE:
+        # Explicit operator reset is the recovery path: install a real
+        # lock rather than entering a planted one.
+        _PIN_LOCK = threading.Lock()
     with _PIN_LOCK:
         _PINNED_OWNER = None
+        _VALIDATED_CACHE = None
+        _SEALED_CACHE = None
 
 
 def get_instance_user_id() -> str:
     candidate = _configured_instance_user_id()
     global _PINNED_OWNER
-    with _PIN_LOCK:
+    if type(candidate) is not str:
+        raise RuntimeError(
+            "instance owner state is corrupted; restart the process"
+        )
+    with _checked_lock():
+        # A planted pinned owner must never be compared through its
+        # own __eq__/__ne__: an always-equal object attested a rotated
+        # env owner and a raising one leaked (probed 2026-12-17).
+        # Only an exact plain str pinned by this module is trusted.
+        if _PINNED_OWNER is not None and type(_PINNED_OWNER) is not str:
+            raise RuntimeError(
+                "instance owner state is corrupted; restart the process "
+                "or reset explicitly"
+            )
         if _PINNED_OWNER is None:
             _PINNED_OWNER = candidate
         elif candidate != _PINNED_OWNER:
@@ -106,7 +166,29 @@ def get_instance_user_id() -> str:
 
 def _configured_instance_user_id() -> str:
     raw = os.getenv("FRACTAL_USER_ID")
+    cached = _VALIDATED_CACHE
+    # Identity seal first, before any indexing: only the exact tuple
+    # this module stored after a full audit may attest, and its owner
+    # must still be the exact plain str bound to this raw value.
+    if (
+        cached is not None
+        and cached is _SEALED_CACHE
+        and type(cached) is tuple
+        and len(cached) == 2
+        and type(cached[1]) is str
+        and (
+            (raw is None and cached[0] is None and cached[1] == "velan")
+            or (
+                type(raw) is str
+                and type(cached[0]) is str
+                and raw == cached[0]
+                and cached[1] == raw.strip()
+            )
+        )
+    ):
+        return cached[1]
     if raw is None:
+        _store_cache(None, "velan")
         return "velan"
     if type(raw) is not str or len(raw) > 4096:
         # Cap the raw value before strip() scans/copies it; an owner id is
@@ -150,6 +232,7 @@ def _configured_instance_user_id() -> str:
             "FRACTAL_USER_ID must be a single-line id of at most "
             f"{MAX_USER_ID_CHARS} characters"
         )
+    _store_cache(raw, user_id)
     return user_id
 
 

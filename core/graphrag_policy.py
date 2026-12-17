@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import unicodedata
 from dataclasses import dataclass
 from enum import Enum
@@ -17,7 +18,7 @@ from functools import lru_cache
 
 from core.text_utils import (
     MC_VIRAMA_GLYPHS, fold_seen_lookalikes, safe_type_name,
-    word_token_spans)
+    word_token_spans, word_tokens)
 
 
 class RetrievalMode(str, Enum):
@@ -46,7 +47,13 @@ class RetrievalPlan:
         # weights multiply retrieval scores: a forged plan must not be able to
         # smuggle authoritative=True or NaN/negative weights into ranking.
         for name in ("requested_mode", "effective_mode"):
-            if not isinstance(getattr(self, name), RetrievalMode):
+            # Real type, not isinstance: isinstance consults __class__, so
+            # a hostile property raised KeyboardInterrupt/SystemExit with
+            # its secret verbatim and a __class__=RetrievalMode spoof
+            # passed here only to crash raw (KeyError) on the canonical
+            # lookup below (probed 2026-12-17). An Enum with members
+            # cannot be subclassed, so exact type loses no honest value.
+            if type(getattr(self, name)) is not RetrievalMode:
                 raise TypeError(f"{name} must be a RetrievalMode")
         if self.effective_mode is RetrievalMode.AUTO:
             raise ValueError("effective_mode must resolve to local|global|drift")
@@ -180,6 +187,18 @@ def _is_variation_selector(ch: str) -> bool:
     return "\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef"
 
 
+# Characters that can never be dropped/separated by _normalize_query:
+# printable ASCII, lowercase Cyrillic, German äöüß and plain quote/dash
+# punctuation. None is a blank/Mc-virama/format-Mn glyph, none is
+# Co/Cn/Me/Cf or a variation selector, and the only whitespace among
+# them is the plain space (verified over the whole set 2026-12-17).
+# A folded query made only of these needs no per-character audit:
+# set(folded) + category per unique char cost ~1.4 ms of the ~2.1 ms
+# normalisation of a 32k paste, on the fast-answer path. Anything
+# outside the set takes the full audit below, unchanged.
+_SAFE_QUERY_CHARS_RE = re.compile(r"[^\x20-\x7eа-яёäöüß«»—–…]")
+
+
 def _normalize_query(query: str) -> str:
     """Cue-matching form only; the stored query is never rewritten.
 
@@ -190,6 +209,14 @@ def _normalize_query(query: str) -> str:
     spaces stays a separator.
     """
     folded = unicodedata.normalize("NFKC", query).lower()
+    if _SAFE_QUERY_CHARS_RE.search(folded) is None:
+        # No droppable glyph can be present and plain space is the
+        # only possible whitespace, so split/join only strips ends
+        # and collapses space runs; already-clean text is itself.
+        if folded[:1] != " " and folded[-1:] != " " \
+                and "  " not in folded:
+            return folded
+        return " ".join(folded.split())
     # The drop/space decision depends only on the character itself, so
     # decide once per unique char and apply with str.translate: NFKC
     # expands some glyphs ~18x (U+FDFA), and a per-char Python loop
@@ -214,7 +241,12 @@ def _normalize_query(query: str) -> str:
 
 
 def _coerce_mode(mode: str | RetrievalMode | None) -> RetrievalMode:
-    if isinstance(mode, RetrievalMode):
+    # Real type, not isinstance (see RetrievalPlan.__post_init__): a
+    # hostile __class__ leaked its secret through plan_retrieval and a
+    # __class__=RetrievalMode spoof was returned as the mode, crashing
+    # raw on .value (probed 2026-12-17). Spoofs fall through to the
+    # exact-str refusal below.
+    if type(mode) is RetrievalMode:
         return mode
     if mode is None:
         return RetrievalMode.AUTO
@@ -463,19 +495,34 @@ def plan_retrieval(query: str, mode: str | RetrievalMode | None = None) -> Retri
     reason = f"explicit_{requested.value}"
     if requested is RetrievalMode.AUTO:
         spans = _quoted_spans(normalized)
-        words = []
-        span_at = 0
-        for token, start, _end in word_token_spans(
-                normalized, include_digits=False,
-                boundary_chars=_CLAUSE_BOUNDARY_CHARS):
-            while span_at < len(spans) and spans[span_at][1] < start:
-                span_at += 1
-            quoted = (span_at < len(spans)
-                      and spans[span_at][0] < start < spans[span_at][1])
-            # Quoted tokens become clause boundaries: quoted speech
-            # neither routes nor carries negation into the request.
-            words.append(_fold_token(token) if not quoted
-                         and token not in _CLAUSE_BOUNDARY_CHARS else None)
+        if not spans:
+            # No paired quotes (the common case): token positions
+            # decide nothing, so take the findall token list instead
+            # of building a (token, start, end) tuple per token —
+            # same central tokeniser, same sequence, ~1/3 cheaper
+            # on a long paste. An unpaired quote suppresses nothing
+            # either, so it lands here too, as before.
+            words = [
+                _fold_token(token)
+                if token not in _CLAUSE_BOUNDARY_CHARS else None
+                for token in word_tokens(
+                    normalized, include_digits=False,
+                    boundary_chars=_CLAUSE_BOUNDARY_CHARS)]
+        else:
+            words = []
+            span_at = 0
+            for token, start, _end in word_token_spans(
+                    normalized, include_digits=False,
+                    boundary_chars=_CLAUSE_BOUNDARY_CHARS):
+                while span_at < len(spans) and spans[span_at][1] < start:
+                    span_at += 1
+                quoted = (span_at < len(spans)
+                          and spans[span_at][0] < start < spans[span_at][1])
+                # Quoted tokens become clause boundaries: quoted speech
+                # neither routes nor carries negation into the request.
+                words.append(_fold_token(token) if not quoted
+                             and token not in _CLAUSE_BOUNDARY_CHARS
+                             else None)
         if (_has_cue(words, _GLOBAL_WORDS, _GLOBAL_STEMS, _GLOBAL_PHRASES)
                 and not _restricted_to_one(words)):
             effective = RetrievalMode.GLOBAL
@@ -521,6 +568,29 @@ def _clean_score(item: dict) -> float:
     return max(-1e6, min(1e6, value))
 
 
+def _digest_scalar(value) -> bytes:
+    """Bounded, total encoding of one key/value for the content digest.
+
+    repr() is neither: a hostile key's __repr__ raised BaseException
+    with its secret message out of the digest (after the collections
+    were already weighted, so a retry compounded the weights), and a
+    huge-int field (10**5000) hit the int->str limit the same way
+    (probe 2026-12-17, HOLES=5/7). Exact scalars encode by value
+    without repr; anything else binds by type name and identity only,
+    like nested values always did.
+    """
+    if value is None or type(value) is bool or type(value) is float:
+        return f"{safe_type_name(value)}:{value!r};".encode()
+    if type(value) is int:
+        magnitude = abs(value)
+        body = magnitude.to_bytes((magnitude.bit_length() + 7) // 8, "little")
+        return b"int:" + (b"-" if value < 0 else b"+") + body + b";"
+    if type(value) is str:
+        raw = value.encode("utf-8", "surrogatepass")
+        return b"str:" + str(len(raw)).encode() + b":" + raw + b";"
+    return f"{safe_type_name(value)}@{id(value)};".encode()
+
+
 def _content_digest(result, collections: dict[str, list]) -> str:
     """Digest of the weighted state the applied signature attests.
 
@@ -536,21 +606,23 @@ def _content_digest(result, collections: dict[str, list]) -> str:
         collection = collections[name]
         digest.update(name.encode())
         digest.update(str(len(collection)).encode())
-        total = getattr(result, f"total_{name}", None)
-        digest.update(f"|total:{safe_type_name(total)}:{total!r}|".encode(
-            "utf-8", "surrogatepass"))
+        try:
+            total = getattr(result, f"total_{name}", None)
+        except BaseException:
+            # A hostile totals property is caller code: its
+            # KeyboardInterrupt/SystemExit(secret) must not escape.
+            raise ValueError("result totals are not readable") from None
+        digest.update(b"|total:" + _digest_scalar(total) + b"|")
         for item in collection:
             digest.update(f"|item:{id(item)}|".encode())
-            for key in sorted(item, key=repr):
-                value = dict.get(item, key)
-                digest.update(f"{safe_type_name(key)}:{key!r}=".encode(
-                    "utf-8", "surrogatepass"))
-                if type(value) in (str, int, float, bool, type(None)):
-                    digest.update(f"{safe_type_name(value)}:{value!r};".encode(
-                        "utf-8", "surrogatepass"))
-                else:
-                    digest.update(
-                        f"{safe_type_name(value)}@{id(value)};".encode())
+            entries = sorted(
+                (_digest_scalar(key), _digest_scalar(dict.get(item, key)))
+                for key in item
+            )
+            for key_bytes, value_bytes in entries:
+                digest.update(key_bytes)
+                digest.update(b"=")
+                digest.update(value_bytes)
     return digest.hexdigest()
 
 
@@ -573,7 +645,12 @@ def apply_mode_weights(result, plan: RetrievalPlan):
     # result is rejected whole rather than half-weighted.
     collections: dict[str, list] = {}
     for name in _COLLECTIONS:
-        collection = getattr(result, name, None)
+        try:
+            collection = getattr(result, name, None)
+        except BaseException:
+            # Hostile property on the result: caller code must not
+            # escape as KeyboardInterrupt/SystemExit(secret).
+            raise TypeError(f"result.{name} is not readable") from None
         # Exact plain containers only: list/dict subclasses can lie in
         # iteration, get(), clear() and sort() during weighting.
         if type(collection) is not list or not all(
@@ -590,7 +667,10 @@ def apply_mode_weights(result, plan: RetrievalPlan):
         plan.use_communities, plan.community_weight, plan.local_weight,
         plan.requested_mode, plan.effective_mode,
     )
-    already = getattr(result, _APPLIED_ATTR, None)
+    try:
+        already = getattr(result, _APPLIED_ATTR, None)
+    except BaseException:
+        raise ValueError("mode-weights signature is not readable") from None
     if already is not None:
         # Never trust a foreign __eq__: an object whose __eq__ always
         # returns True attested "already weighted" and skipped GLOBAL
@@ -622,13 +702,22 @@ def apply_mode_weights(result, plan: RetrievalPlan):
     # no-op (Страж 2026-12-16). Refuse whole, like the totals preflight.
     try:
         setattr(result, _APPLIED_ATTR, signature)
-    except Exception as exc:
+    except BaseException:
         raise TypeError(
-            "result does not accept the mode-weights signature") from exc
+            "result does not accept the mode-weights signature") from None
     try:
         delattr(result, _APPLIED_ATTR)
-    except Exception:
+    except BaseException:
         pass  # a leftover plan-only mark fails closed on re-application
+    # Surface hostile totals before mutating anything: the digest reads
+    # them, and a failure there must reject the result whole.
+    _content_digest(result, collections)
+    original_totals = {}
+    for name in _COLLECTIONS:
+        try:
+            original_totals[name] = getattr(result, f"total_{name}", None)
+        except BaseException:
+            raise ValueError("result totals are not readable") from None
 
     # AUTO chose GLOBAL from a cue, not the user: if no community context
     # exists, discarding the local evidence would answer from nothing.
@@ -658,44 +747,73 @@ def apply_mode_weights(result, plan: RetrievalPlan):
     final_lengths = {
         name: len(collections[name]) if keep[name] else 0 for name in _COLLECTIONS
     }
-    result.total_episodes = final_lengths["episodes"]
-    result.total_entities = final_lengths["entities"]
-    result.total_edges = final_lengths["edges"]
-    result.total_communities = final_lengths["communities"]
-
-    # id(item) -> (weight applied, original cleaned score). The same dict
-    # shared by collections with different weights (episodes vs communities
-    # in DRIFT) cannot carry both scores: later occurrences get a copy
-    # weighted for their own collection instead of the first one's weight.
-    weighted: dict[int, tuple[float, float]] = {}
+    # Snapshot before the first write: a stateful setter can accept the
+    # preflight and raise BaseException(secret) on a later totals or
+    # signature write, after GLOBAL clearing / weighting already
+    # happened. Any failure from here rolls the result back whole and
+    # surfaces as a clean TypeError, never the caller's exception and
+    # never a half-weighted result a retry would compound.
+    snapshot_lists = {name: list(collections[name]) for name in _COLLECTIONS}
+    snapshot_items = {}
     for name in _COLLECTIONS:
-        collection = collections[name]
-        if not keep[name]:
-            collection.clear()
-            continue
-        weight = weights[name]
-        for index, item in enumerate(collection):
-            prior = weighted.get(id(item))
-            if prior is None:
-                original = _clean_score(item)
-                weighted[id(item)] = (weight, original)
-                item["score"] = original * weight
-            elif prior[0] != weight:
-                replacement = dict(item)
-                replacement["score"] = prior[1] * weight
-                collection[index] = replacement
-        collection.sort(key=lambda item: item["score"], reverse=True)
+        for item in collections[name]:
+            snapshot_items.setdefault(id(item), (item, dict(item)))
 
-    result.total_episodes = len(collections["episodes"])
-    result.total_entities = len(collections["entities"])
-    result.total_edges = len(collections["edges"])
-    result.total_communities = len(collections["communities"])
+    def _rollback() -> None:
+        for item, saved in snapshot_items.values():
+            dict.clear(item)
+            dict.update(item, saved)
+        for name in _COLLECTIONS:
+            collections[name][:] = snapshot_lists[name]
+            try:
+                setattr(result, f"total_{name}", original_totals[name])
+            except BaseException:
+                pass
+        try:
+            delattr(result, _APPLIED_ATTR)
+        except BaseException:
+            pass  # a leftover mark fails closed on re-application
+
     try:
-        setattr(result, _APPLIED_ATTR,
-                signature + (_content_digest(result, collections),))
-    except Exception as exc:
+        result.total_episodes = final_lengths["episodes"]
+        result.total_entities = final_lengths["entities"]
+        result.total_edges = final_lengths["edges"]
+        result.total_communities = final_lengths["communities"]
+
+        # id(item) -> (weight applied, original cleaned score). The same
+        # dict shared by collections with different weights (episodes vs
+        # communities in DRIFT) cannot carry both scores: later
+        # occurrences get a copy weighted for their own collection
+        # instead of the first one's weight.
+        weighted: dict[int, tuple[float, float]] = {}
+        for name in _COLLECTIONS:
+            collection = collections[name]
+            if not keep[name]:
+                collection.clear()
+                continue
+            weight = weights[name]
+            for index, item in enumerate(collection):
+                prior = weighted.get(id(item))
+                if prior is None:
+                    original = _clean_score(item)
+                    weighted[id(item)] = (weight, original)
+                    item["score"] = original * weight
+                elif prior[0] != weight:
+                    replacement = dict(item)
+                    replacement["score"] = prior[1] * weight
+                    collection[index] = replacement
+            collection.sort(key=lambda item: item["score"], reverse=True)
+
+        result.total_episodes = len(collections["episodes"])
+        result.total_entities = len(collections["entities"])
+        result.total_edges = len(collections["edges"])
+        result.total_communities = len(collections["communities"])
         # Never attest silently: without the signature a re-application
         # would compound the weights, so fail loudly instead.
+        setattr(result, _APPLIED_ATTR,
+                signature + (_content_digest(result, collections),))
+    except BaseException:
+        _rollback()
         raise TypeError(
-            "result does not accept the mode-weights signature") from exc
+            "result does not accept mode weighting whole") from None
     return result

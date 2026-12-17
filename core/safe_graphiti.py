@@ -9,6 +9,38 @@ from core.text_utils import safe_type_name
 
 logger = logging.getLogger(__name__)
 
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, HOLES=20/40 direct
+    # escapes) escaped verbatim with its message -- replacing the
+    # degraded-error filter result, the malformed-results accounting
+    # and the entity/edge validation outcome; warning sites inside
+    # the validation try also reclassified a plain drop as errored.
+    # Same guard as core.memory_ops/core.task_registry. The logger
+    # call itself is sync with no await point, so no genuine
+    # cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped the
+    # direct helpers (_clean_str/_clean_text/_field) verbatim with its
+    # secret, a spoofed __class__=str/dict crashed the unbound base
+    # reads (str.__len__, dict.items) with raw TypeError and was
+    # misclassified errored instead of a clean drop, and a real
+    # frozenset lying __class__=set lost its honest records
+    # (2026-12-17 probe: 22/43). Real-type classification never
+    # consults __class__: honest subclasses still pass and read via
+    # the base class, anything else is honestly "not that type".
+    # Same mirror as core.context_guard/core.chat_persistence.
+    return issubclass(type(value), types)
+
+
 # Read/filter outcome statuses (aligned with core.context_guard vocabulary).
 FILTER_OK = "OK"
 FILTER_EMPTY = "EMPTY"
@@ -88,7 +120,7 @@ def _clean_str(
     scripts (a Cyrillic o in "project" is a parallel identity); human
     names keep both.
     """
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return None
     # Bound before copying: legitimate padding is small, a megabyte of
     # spaces around a label is a flood, not a label.
@@ -151,7 +183,7 @@ def _clean_text_checked(value: Any) -> Tuple[str, bool, bool]:
     """
     if value is None:
         return "", False, False
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return "", False, True
     scan_cap = _MAX_TEXT_CHARS * 50
     truncated = str.__len__(value) > scan_cap
@@ -205,7 +237,7 @@ def _clean_text(value: Any) -> str:
     twin. The slice goes through str.__getitem__ so a subclass cannot
     forge the text validation sees.
     """
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return ""
     out = []
     for ch in _plain_str(value, _MAX_TEXT_CHARS):
@@ -263,7 +295,7 @@ def _identity_key(value: str) -> str:
 
 
 def _field(item: Any, key: str) -> Any:
-    if isinstance(item, dict):
+    if _real_isinstance(item, dict):
         # Read stored pairs with exact plain-str keys: dict.get let a
         # forged-hash/eq key stored as "xxx" answer for "uuid" and
         # mint an entity the mapping never held.
@@ -302,7 +334,7 @@ def _entity_checked(item: Any) -> Optional[Dict[str, Any]]:
         uuid = _clean_str(_field(item, "uuid"), identifier=True, compact=True)
         name = _clean_str(_field(item, "name"))
         if uuid is None or name is None:
-            logger.warning(
+            _safe_log("warning", 
                 "Skipping entity with missing/invalid fields: uuid_ok=%s name_ok=%s",
                 uuid is not None, name is not None,
             )
@@ -311,14 +343,14 @@ def _entity_checked(item: Any) -> Optional[Dict[str, Any]]:
         raw_node_type = _field(item, "node_type")
         node_type = _clean_str(raw_node_type, identifier=True, compact=True)
         if node_type is None and raw_node_type is not None and not (
-            isinstance(raw_node_type, str)
+            _real_isinstance(raw_node_type, str)
             and str.__len__(raw_node_type) <= _MAX_LABEL_CHARS * 8
             and not _plain_str(raw_node_type).strip()
         ):
             # A present-but-invalid type must not be silently attested
             # as "Entity": that invents a classification the provider
             # never made. Only a missing/blank type defaults.
-            logger.warning("Skipping entity with invalid node_type")
+            _safe_log("warning", "Skipping entity with invalid node_type")
             return None
         summary_text, summary_truncated, summary_invalid = \
             _clean_text_checked(summary)
@@ -333,9 +365,14 @@ def _entity_checked(item: Any) -> Optional[Dict[str, Any]]:
         if summary_invalid:
             entity["summary_invalid"] = True
         return entity
-    except Exception as e:
-        logger.error("Error validating entity: %s", safe_type_name(e))
-        raise _ValidationError(safe_type_name(e)) from e
+    except BaseException as e:
+        # Provider property/__class__ can throw KeyboardInterrupt /
+        # SystemExit / custom BaseException verbatim with its secret
+        # (2026-12-17 probe, 28/28 surfaces); sync surface, no await
+        # point, so no genuine cancellation is swallowed. from None:
+        # the cause chain must not retain the secret-bearing original.
+        _safe_log("error", "Error validating entity: %s", safe_type_name(e))
+        raise _ValidationError(safe_type_name(e)) from None
 
 
 def safe_edge(item: Any) -> Optional[Dict[str, Any]]:
@@ -365,7 +402,7 @@ def _edge_checked(item: Any) -> Optional[Dict[str, Any]]:
             _field(item, "relationship_type"), identifier=True, compact=True
         )
         if source is None or target is None or rel_type is None:
-            logger.warning(
+            _safe_log("warning", 
                 "Skipping edge with missing/invalid fields: source_ok=%s target_ok=%s type_ok=%s",
                 source is not None, target is not None, rel_type is not None,
             )
@@ -390,9 +427,10 @@ def _edge_checked(item: Any) -> Optional[Dict[str, Any]]:
         if fact_invalid:
             edge["fact_invalid"] = True
         return edge
-    except Exception as e:
-        logger.error("Error validating edge: %s", safe_type_name(e))
-        raise _ValidationError(safe_type_name(e)) from e
+    except BaseException as e:
+        # Same provider BaseException surface as _entity_checked.
+        _safe_log("error", "Error validating edge: %s", safe_type_name(e))
+        raise _ValidationError(safe_type_name(e)) from None
 
 
 def _as_item_list(value: Any) -> Tuple[Optional[List[Any]], int]:
@@ -410,21 +448,25 @@ def _as_item_list(value: Any) -> Tuple[Optional[List[Any]], int]:
         # A present-but-None container has not established an empty
         # extraction, same as a missing field.
         return None, 1
-    if isinstance(value, (str, bytes, dict)):
-        return None, 1
-    # A list/tuple/set subclass can override __iter__ and invent records
-    # its stored contents do not hold (an empty EvilList attested a
-    # "Ghost" entity). Read the stored items through the base class.
-    if isinstance(value, list):
-        iterable: Any = list.__iter__(value)
-    elif isinstance(value, tuple):
-        iterable = tuple.__iter__(value)
-    elif isinstance(value, (set, frozenset)):
-        iterable = set.__iter__(value) if isinstance(value, set) else frozenset.__iter__(value)
-    else:
-        iterable = value
     items: List[Any] = []
     try:
+        # isinstance itself consults a hostile __class__ property, and
+        # a foreign iterator can throw BaseException mid-stream: both
+        # escaped verbatim with their secret (2026-12-17 probe). Sync
+        # surface, no await point, so nothing genuine is swallowed.
+        if _real_isinstance(value, (str, bytes, dict)):
+            return None, 1
+        # A list/tuple/set subclass can override __iter__ and invent
+        # records its stored contents do not hold (an empty EvilList
+        # attested a "Ghost" entity). Read stored items via base class.
+        if _real_isinstance(value, list):
+            iterable: Any = list.__iter__(value)
+        elif _real_isinstance(value, tuple):
+            iterable = tuple.__iter__(value)
+        elif _real_isinstance(value, (set, frozenset)):
+            iterable = set.__iter__(value) if _real_isinstance(value, set) else frozenset.__iter__(value)
+        else:
+            iterable = value
         # Bounded materialisation: an endless/huge provider container must
         # degrade honestly, not hang or exhaust memory in a sync loop.
         for item in iterable:
@@ -432,7 +474,7 @@ def _as_item_list(value: Any) -> Tuple[Optional[List[Any]], int]:
                 return None, len(items) + 1
             items.append(item)
         return items, 0
-    except Exception:
+    except BaseException:
         return None, len(items) + 1
 
 
@@ -457,12 +499,18 @@ def filter_graphiti_results(results: Any) -> Dict[str, List]:
     # extraction was empty: reporting EMPTY/dropped=0 attested a clean
     # extraction that never happened. Each missing side errors.
     _missing = object()
-    if results is None or isinstance(
-        results, (str, bytes, dict, list, tuple, set, frozenset)
-    ):
+    try:
+        # isinstance consults a hostile __class__ property; that
+        # BaseException escaped verbatim (2026-12-17 probe).
+        _malformed = results is None or _real_isinstance(
+            results, (str, bytes, dict, list, tuple, set, frozenset)
+        )
+    except BaseException:
+        _malformed = True
+    if _malformed:
         raw_entities, min_dropped_entities = None, 1
         raw_edges, min_dropped_edges = None, 1
-        logger.error("Malformed Graphiti results object: %s", safe_type_name(results))
+        _safe_log("error", "Malformed Graphiti results object: %s", safe_type_name(results))
     else:
         try:
             found_entities = getattr(results, "extracted_entities", _missing)
@@ -470,8 +518,8 @@ def filter_graphiti_results(results: Any) -> Dict[str, List]:
                 raw_entities, min_dropped_entities = None, 1
             else:
                 raw_entities, min_dropped_entities = _as_item_list(found_entities)
-        except Exception as e:  # property itself raised: extraction not established
-            logger.error("Error reading extracted_entities: %s", safe_type_name(e))
+        except BaseException as e:  # property raised (incl. forged BaseException): extraction not established
+            _safe_log("error", "Error reading extracted_entities: %s", safe_type_name(e))
             raw_entities, min_dropped_entities = None, 1
         try:
             found_edges = getattr(results, "extracted_edges", _missing)
@@ -479,8 +527,8 @@ def filter_graphiti_results(results: Any) -> Dict[str, List]:
                 raw_edges, min_dropped_edges = None, 1
             else:
                 raw_edges, min_dropped_edges = _as_item_list(found_edges)
-        except Exception as e:
-            logger.error("Error reading extracted_edges: %s", safe_type_name(e))
+        except BaseException as e:
+            _safe_log("error", "Error reading extracted_edges: %s", safe_type_name(e))
             raw_edges, min_dropped_edges = None, 1
     if raw_entities is None:
         errored_entities += 1
@@ -551,7 +599,7 @@ def filter_graphiti_results(results: Any) -> Dict[str, List]:
         status = FILTER_EMPTY
 
     if dropped_entities > 0 or dropped_edges > 0:
-        logger.warning(
+        _safe_log("warning", 
             "Dropped malformed graph elements: entities=%s, edges=%s",
             dropped_entities, dropped_edges,
         )

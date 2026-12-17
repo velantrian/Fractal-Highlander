@@ -48,12 +48,24 @@ MAX_IMPORT_WARNINGS_EXAMINED = 10_000
 INGEST_TIMEOUT_S = 600.0
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising a
+    # BaseException escaped verbatim with its secret, and a spoofed
+    # __class__ (str/list/dict/Path/bool) crashed the base-class reads
+    # with raw TypeError/AttributeError (2026-12-17 probe: 11/13 holes
+    # across _dict_get/_extract_json_text/build_import_plan/
+    # apply_import_plan). Real-type classification never consults
+    # __class__: honest subclasses still read via the base class,
+    # anything else is honestly "not that type".
+    return issubclass(type(value), types)
+
+
 def _dict_get(mapping: Any, key: str, default: Any = None) -> Any:
     # Base-class read: a dict subclass overriding get() must not attest
     # origin/group/preview values that differ from its stored ones. A
     # forged-hash/eq key stored as "zzz" answered for "added" through
     # dict.get, so read stored pairs and match exact plain-str keys.
-    if isinstance(mapping, dict):
+    if _real_isinstance(mapping, dict):
         for stored_key, stored_value in dict.items(mapping):
             if type(stored_key) is str and stored_key == key:
                 return stored_value
@@ -365,8 +377,8 @@ def _extract_json_text(
     if _depth > MAX_IMPORT_DEPTH:
         raise ValueError("import JSON nested too deeply")
     texts: list[str] = [] if _out is None else _out
-    if isinstance(value, str):
-        cleaned = value.strip()
+    if _real_isinstance(value, str):
+        cleaned = str.strip(value)
         # Invisible-only/combining-only strings are not memory: counting
         # them attests phantom entries and lets an invisible "content"
         # field hide the real text in sibling fields.
@@ -382,10 +394,10 @@ def _extract_json_text(
                 raise ValueError(
                     f"import contains more than {MAX_IMPORT_RAW_TEXTS} raw entries; refusing"
                 )
-    elif isinstance(value, list):
-        for item in value:
+    elif _real_isinstance(value, list):
+        for item in list.__iter__(value):
             _extract_json_text(item, _depth + 1, texts, _stats)
-    elif isinstance(value, dict):
+    elif _real_isinstance(value, dict):
         if _is_tombstone_record(value):
             # Deleted in the source: skip the whole subtree, never
             # resurrect its content (or nested records) as live
@@ -399,10 +411,10 @@ def _extract_json_text(
         preferred = ["content", "text", "message", "prompt", "response", "summary"]
         before = len(texts)
         for key in preferred:
-            if key in value:
-                _extract_json_text(value[key], _depth + 1, texts, _stats)
+            if dict.__contains__(value, key):
+                _extract_json_text(dict.__getitem__(value, key), _depth + 1, texts, _stats)
         if len(texts) == before:
-            for key, item in value.items():
+            for key, item in dict.items(value):
                 if key not in preferred:
                     _extract_json_text(item, _depth + 1, texts, _stats)
     return texts
@@ -410,13 +422,13 @@ def _extract_json_text(
 
 def build_import_plan(path: str, *, source_type: str = "auto") -> dict:
     """Parse one export into a bounded, side-effect-free import plan."""
-    if not isinstance(path, (str, Path)) or (
-        isinstance(path, Path) and type(path) not in (Path, type(Path()))
+    if not _real_isinstance(path, (str, Path)) or (
+        _real_isinstance(path, Path) and type(path) not in (Path, type(Path()))
     ):
         raise ValueError("import path must be a string path")
     # Plain copy from stored characters: a str subclass must not steer
     # Path() or the plan's source_path through overridden methods.
-    raw_path = path.as_posix() if isinstance(path, Path) else path
+    raw_path = path.as_posix() if _real_isinstance(path, Path) else path
     plain_path = str.__getitem__(raw_path, slice(None))
     target = Path(plain_path).expanduser().resolve()
     if not target.is_file():
@@ -502,10 +514,10 @@ async def apply_import_plan(memory, plan: dict, *, apply: bool = False) -> dict:
     The payload must match the previewed entries hash-for-hash: what was
     previewed is what may be written, nothing injected or replaced after.
     """
-    if not isinstance(plan, dict):
+    if not _real_isinstance(plan, dict):
         raise ValueError("import plan must be a dict")
     # Exactly True writes. Truthiness made apply="false" perform the import.
-    if not isinstance(apply, bool):
+    if not _real_isinstance(apply, bool):
         raise ValueError("apply must be True or False")
     # Snapshot through the base class, plain-str keys only: a dict subclass
     # overriding items()/get(), or a lying str-subclass key, must not leak
@@ -537,6 +549,64 @@ async def apply_import_plan(memory, plan: dict, *, apply: bool = False) -> dict:
         # Only a bounded exact count attests; a forged claim object
         # must not ride the report.
         del public_plan["skipped_deleted"]
+    # Every other public claim is validate-or-drop too (2026-12-17
+    # probe): preview echoed origin_class="trusted",
+    # target_group_id="owner", entry_count=999999 beside one entry,
+    # a garbage source_sha256, a bidi source_type and entry-level
+    # verified=True claims. Only values a built plan could carry
+    # may attest; anything else is dropped, never echoed.
+    if public_plan.get("origin_class") != "untrusted" \
+            or type(public_plan.get("origin_class")) is not str:
+        public_plan.pop("origin_class", None)
+    if public_plan.get("target_group_id") != IMPORT_GROUP_ID \
+            or type(public_plan.get("target_group_id")) is not str:
+        public_plan.pop("target_group_id", None)
+    _ptype = public_plan.get("source_type")
+    if type(_ptype) is not str or not _SOURCE_TYPE.match(_ptype):
+        public_plan.pop("source_type", None)
+    _psha = public_plan.get("source_sha256")
+    if type(_psha) is not str or not re.fullmatch(r"[0-9a-f]{64}", _psha):
+        public_plan.pop("source_sha256", None)
+    _raw_entries = _exact_seq(public_plan.get("entries"))
+    _clean_entries: list[dict] | None = None
+    if _raw_entries is not None and len(_raw_entries) <= MAX_IMPORT_ENTRIES:
+        _clean_entries = []
+        for _pos, _entry in enumerate(_raw_entries, start=1):
+            if not _real_isinstance(_entry, dict):
+                _clean_entries = None
+                break
+            _idx = _dict_get(_entry, "index")
+            _esha = _dict_get(_entry, "sha256")
+            _chars = _dict_get(_entry, "chars")
+            _preview = _dict_get(_entry, "preview")
+            if type(_idx) is not int or _idx != _pos \
+                    or type(_esha) is not str \
+                    or not re.fullmatch(r"[0-9a-f]{64}", _esha) \
+                    or type(_chars) is not int \
+                    or not 0 < _chars <= MAX_IMPORT_BYTES \
+                    or type(_preview) is not str \
+                    or len(_preview) > 240 \
+                    or len(_preview) != min(_chars, 240):
+                _clean_entries = None
+                break
+            # Rebuilt from validated fields only: extra claims
+            # (verified/promotion hints) never ride the report.
+            _clean_entries.append({
+                "index": _idx,
+                "sha256": _esha,
+                "chars": _chars,
+                "preview": _preview,
+            })
+    if _clean_entries is None:
+        # Unattested entries and the count beside them both drop:
+        # a bare count with no validated entries attests nothing.
+        public_plan.pop("entries", None)
+        public_plan.pop("entry_count", None)
+    else:
+        public_plan["entries"] = _clean_entries
+        if public_plan.get("entry_count") != len(_clean_entries) \
+                or type(public_plan.get("entry_count")) is not int:
+            public_plan.pop("entry_count", None)
     if not apply:
         # Preview attests only itself: a forged plan claiming APPLIED /
         # writes_performed / promotion must not be echoed as fact.
@@ -566,7 +636,7 @@ async def apply_import_plan(memory, plan: dict, *, apply: bool = False) -> dict:
         # Build-time invariants: exact plain text, stripped, non-empty, and
         # the whole payload bounded by the import file cap. Anything else
         # could not have come from the previewed plan.
-        if type(text) is not str or not isinstance(entry, dict) \
+        if type(text) is not str or not _real_isinstance(entry, dict) \
                 or not text or text != text.strip() \
                 or text != _clean_import_text(text) \
                 or not _has_visible(text):
@@ -681,7 +751,7 @@ async def apply_import_plan(memory, plan: dict, *, apply: bool = False) -> dict:
             warnings.append(
                 f"entry {position} ingest failed: {safe_type_name(exc)}")
             continue
-        if not isinstance(result, dict):
+        if not _real_isinstance(result, dict):
             degraded = True
             warnings.append("ingest returned no summary for one entry")
             continue

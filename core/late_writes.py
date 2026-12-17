@@ -26,6 +26,7 @@ durable records, not from memory):
 from __future__ import annotations
 
 import asyncio
+import logging
 import unicodedata
 from itertools import islice
 from uuid import uuid4
@@ -45,6 +46,25 @@ from core.text_utils import (
     MODEL_SEPARATOR_BOX_LOOKALIKES, has_identifier_dot_lookalike,
     has_non_ascii_decimal_digit, is_mixed_script_identifier,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 17/17) escaped verbatim
+    # with its message through the local `log` and inline
+    # logging.getLogger(__name__) sites -- breaking the "Never raises"
+    # promise of finish_chat_attempts and aborting containment sweeps
+    # mid-way. Same guard as core.embeddings/api.jobs/simple_chat_agent.
+    # The logger call itself is sync with no await point, so no genuine
+    # cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
 
 
 _MAX_ROWS = 10_000
@@ -86,6 +106,36 @@ _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 _DRIVER_TIMEOUT_S = 180.0
 
 
+def _real_isinstance(value, types) -> bool:
+    # Real type only: isinstance() consults a hostile __class__ property,
+    # which raised RuntimeError/KeyboardInterrupt/SystemExit with a secret
+    # verbatim through _genuine_cancellation and _rows (2026-12-17 probe,
+    # 11/16); a __class__=list/tuple spoof crashed base-class reads raw.
+    # Honest subclasses still pass and are read via the base class.
+    return issubclass(type(value), types)
+
+
+def _class_claim_is_real(value) -> bool:
+    # Generic-stream arm guard (mirror of core/read_receipts): an
+    # object whose __class__ claim raises or disagrees with its real
+    # type must not fall through to its inventing __iter__ and attest
+    # settlement rows it never stored (2026-12-17 probe: claim=str
+    # invented a row). Honest generators claim their real type.
+    try:
+        return value.__class__ is type(value)
+    except BaseException:
+        return False
+
+
+def _genuine_cancellation(exc: BaseException) -> bool:
+    """True only for the caller's own cancellation, not a forged one
+    raised by driver/caller code (which must not masquerade as it)."""
+    if not _real_isinstance(exc, asyncio.CancelledError):
+        return False
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
+
+
 async def _rows(graphiti, cypher: str, **params) -> list[dict]:
     # Bounded consumption: a broken/endless records iterable must not hang
     # the erasure fence in a sync loop no outer timeout can interrupt.
@@ -98,51 +148,64 @@ async def _rows(graphiti, cypher: str, **params) -> list[dict]:
         # Evaluating the call itself is driver code too: a synchronous
         # raise (even TimeoutError) is a driver error, not budget expiry.
         awaitable = graphiti.driver.execute_query(cypher, **params)
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+    except BaseException as exc:  # noqa: BLE001 - driver surface, incl. properties
+        if _genuine_cancellation(exc):
             raise
-        raise _failed() from None
-    except Exception:
         raise _failed() from None
     try:
         result = await bounded_await(awaitable, _DRIVER_TIMEOUT_S)
-        records = result.records
-    except asyncio.CancelledError:
-        # bounded_await already un-masquerades a self-cancelling driver;
-        # a records property raising CancelledError must not either.
-        current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+    except asyncio.CancelledError as exc:
+        # bounded_await already un-masquerades a self-cancelling driver.
+        if _genuine_cancellation(exc):
             raise
         raise _failed() from None
     except TimeoutError:
         raise RuntimeError("late-write driver query timed out") from None
-    except Exception:
+    except BaseException:  # noqa: BLE001
+        raise _failed() from None
+    try:
+        # Separate arm: a records property raising TimeoutError/
+        # CancelledError/BaseException is malformed driver output,
+        # not budget expiry or the caller's cancellation.
+        records = result.records
+    except BaseException as exc:  # noqa: BLE001
+        if _genuine_cancellation(exc):
+            raise
         raise _failed() from None
     # A dict/str records container iterates keys/characters, and a junk
     # record (str/list of pairs) would forge a row or crash dict() with a
     # driver-shaped message. Malformed driver output fails closed, cleanly.
-    if records is None or isinstance(records, (str, bytes, dict)):
+    if records is None or _real_isinstance(records, (str, bytes, dict)):
         raise ValueError("malformed driver records")
     # A list/tuple subclass __iter__ invented a settlement row over
     # empty storage (2026-12-16 probe); read the stored container
     # via the base class, as recall_telemetry._bounded_records does.
-    if isinstance(records, list):
+    if _real_isinstance(records, list):
         records = list.__iter__(records)
-    elif isinstance(records, tuple):
+    elif _real_isinstance(records, tuple):
         records = tuple.__iter__(records)
+    elif not _class_claim_is_real(records):
+        raise ValueError("malformed driver records")
     rows = _Rows()
     # One past the cap distinguishes "exactly at the cap, exhausted"
     # from silent truncation.
-    for r in islice(records, _MAX_ROWS + 1):
+    try:
+        yield_rows = list(islice(records, _MAX_ROWS + 1))
+    except BaseException as exc:  # noqa: BLE001 - hostile records stream
+        if _genuine_cancellation(exc):
+            raise
+        raise ValueError("malformed driver records") from None
+    for r in yield_rows:
         if len(rows) >= _MAX_ROWS:
             rows.truncated = True
             break
-        if r is None or isinstance(r, (str, bytes, list, tuple, set, frozenset)):
+        if r is None or _real_isinstance(r, (str, bytes, list, tuple, set, frozenset)):
             raise ValueError("malformed driver record")
         try:
             row = dict(r)
-        except Exception:
+        except BaseException as exc:  # noqa: BLE001 - hostile row mapping
+            if _genuine_cancellation(exc):
+                raise
             raise ValueError("malformed driver record") from None
         # A str-subclass key with a forged hash/eq could answer row.get("id")
         # for a column the driver never returned; keys must be exact strings.
@@ -476,8 +539,6 @@ async def _contain_batches(graphiti, cypher: str, key_field: str, process):
 async def contain_known_unsettled_writes(graphiti) -> dict:
     """Recovery after a restart: attempts whose episode UUID was recorded are contained and settled."""
     from core.erasure_scope import mark_late_write
-    import logging
-    log = logging.getLogger(__name__)
 
     async def contain_claim(c) -> bool:
         # Per-row isolation: one dirty/failing row must not strand every
@@ -500,8 +561,10 @@ async def contain_known_unsettled_writes(graphiti) -> dict:
             if len(updated) != 1 or not _attests(updated[0].get("k"), c["k"]):
                 raise RuntimeError("ingest claim settlement did not land")
             return True
-        except Exception as exc:  # noqa: BLE001
-            log.error(
+        except BaseException as exc:  # noqa: BLE001
+            if _genuine_cancellation(exc):
+                raise
+            _safe_log("error", 
                 "Could not contain an unsettled ingest claim (%s); it stays unsettled", safe_type_name(exc))
             return False
 
@@ -514,8 +577,10 @@ async def contain_known_unsettled_writes(graphiti) -> dict:
             if not await settle_chat_write_attempt(graphiti, a["id"], "contained"):
                 raise RuntimeError("chat attempt was not OPEN at settlement")
             return True
-        except Exception as exc:  # noqa: BLE001
-            log.error(
+        except BaseException as exc:  # noqa: BLE001
+            if _genuine_cancellation(exc):
+                raise
+            _safe_log("error", 
                 "Could not contain an unsettled chat attempt (%s); it stays unsettled", safe_type_name(exc))
             return False
 
@@ -537,7 +602,7 @@ async def contain_known_unsettled_writes(graphiti) -> dict:
     if result.truncated:
         # Honest signal, not silent completeness: rows past the cap
         # stay unsettled and the next sweep must run again.
-        log.warning(
+        _safe_log("warning", 
             "contain_known_unsettled_writes truncated at %d examined rows "
             "per section; unsettled rows remain for the next sweep",
             _MAX_ROWS)
@@ -607,8 +672,7 @@ async def list_unsettled_writes(graphiti) -> list[dict]:
                a.episode_uuid AS episode_uuid, toString(a.started_at) AS attempted_at, events LIMIT {_CONTAIN_BATCH}""")
     truncated = ingest.truncated or chat.truncated
     if truncated:
-        import logging
-        logging.getLogger(__name__).warning(
+        _safe_log("warning", 
             "list_unsettled_writes truncated at %d examined rows per "
             "section; settle what is listed and list again", _MAX_ROWS)
     # Diagnostics decide settlement, so a dirty row must not attest a
@@ -644,7 +708,6 @@ async def finish_chat_attempts(graphiti, attempts: list[dict] | None, *, complet
     An attempt whose episode UUID is known is contained (a no-op unless an erasure is newer than
     the write's snapshot) and settled. An attempt whose reply was lost (no UUID) stays OPEN: its
     objects are unknown, so the erasures it crossed are reopened and the group stays paused."""
-    import logging
     if attempts is None:
         return
     # Type before truthiness: an EvilList with __bool__=False skipped
@@ -655,13 +718,13 @@ async def finish_chat_attempts(graphiti, attempts: list[dict] | None, *, complet
         # can lie about len/iteration (an endless __iter__ hangs the finish
         # path and the reopen sweep below never runs); the durable attempts
         # stay OPEN either way, but say so once, not per character.
-        logging.getLogger(__name__).error(
+        _safe_log("error", 
             "finish_chat_attempts got a non-list; durable attempts still pause their groups")
         attempts = ()
     elif len(attempts) == 0:
         return
     elif len(attempts) > 1000:
-        logging.getLogger(__name__).error(
+        _safe_log("error", 
             "finish_chat_attempts capped at 1000; excess durable attempts stay OPEN")
         attempts = attempts[:1000]
     from core.erasure_scope import mark_late_write
@@ -690,21 +753,25 @@ async def finish_chat_attempts(graphiti, attempts: list[dict] | None, *, complet
                 claims = by_id.setdefault(attempt_id, [])
                 if claim not in claims:
                     claims.append(claim)
-        except Exception:  # noqa: BLE001
-            logging.getLogger(__name__).error(
+        except BaseException as exc:  # noqa: BLE001
+            if _genuine_cancellation(exc):
+                raise
+            _safe_log("error", 
                 "Could not settle a chat write attempt; the durable attempt still pauses the group")
     for attempt_id, claims in by_id.items():
         conflict = len(claims) > 1
         for group, revision, episode_uuid in claims:
             try:
                 await mark_late_write(graphiti, group, revision, [episode_uuid], any_group=True)
-            except Exception:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001
+                if _genuine_cancellation(exc):
+                    raise
                 conflict = True  # unmarked claim: never settle over it
-                logging.getLogger(__name__).error(
+                _safe_log("error", 
                     "Could not settle a chat write attempt; the durable attempt still pauses the group")
         if conflict:
             if len(claims) > 1:
-                logging.getLogger(__name__).error(
+                _safe_log("error", 
                     "Conflicting duplicate chat write attempt entries; "
                     "every claimed episode marked, attempt left OPEN")
             continue
@@ -714,11 +781,15 @@ async def finish_chat_attempts(graphiti, attempts: list[dict] | None, *, complet
                 # Not OPEN at settlement: the durable attempt may still
                 # pause the group, so this must not pass silently.
                 raise RuntimeError("chat attempt was not OPEN at settlement")
-        except Exception:  # noqa: BLE001
-            logging.getLogger(__name__).error(
+        except BaseException as exc:  # noqa: BLE001
+            if _genuine_cancellation(exc):
+                raise
+            _safe_log("error", 
                 "Could not settle a chat write attempt; the durable attempt still pauses the group")
     try:
         await reopen_for_unsettled_writes(graphiti)
-    except Exception:  # noqa: BLE001
-        logging.getLogger(__name__).error(
+    except BaseException as exc:  # noqa: BLE001
+        if _genuine_cancellation(exc):
+            raise
+        _safe_log("error", 
             "Could not reopen erasures for unsettled writes; the durable attempts still pause the group")

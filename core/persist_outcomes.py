@@ -132,7 +132,14 @@ def _plain_bounded(value: Any, limit: int) -> str | None:
     prefix. Slicing through str.__getitem__ reads the stored
     characters; str.__len__ is the real length.
     """
-    if not isinstance(value, str) or str.__len__(value) > limit:
+    # Classify by the real type, never isinstance: isinstance consults
+    # __class__, so a hostile property raising KeyboardInterrupt /
+    # SystemExit / custom BaseException escaped verbatim with its
+    # secret through every entry point (persist_id, user_id, status,
+    # error, episode, kind), and a __class__=str spoof crashed
+    # str.__len__ with a raw TypeError (probe 2026-12-17: 38/38).
+    # A real str subclass still passes and is read via the base class.
+    if not issubclass(type(value), str) or str.__len__(value) > limit:
         return None
     return str.__getitem__(value, slice(None))
 
@@ -264,10 +271,16 @@ def _clean_error(value: Any) -> str | None:
             # Mc viramas / enclosing marks after a foreign base render
             # as nothing: "disk full"+U+A9C0 is a twin, not evidence.
             continue
-        elif ch in ("\ufe0e", "\ufe0f") and not (
-                out and unicodedata.category(out[-1]) == "So"):
-            # Stray variation selector twins the error; "❤️" keeps its
-            # selector after a symbol base.
+        elif ("\ufe00" <= ch <= "\ufe0f"
+                or "\U000e0100" <= ch <= "\U000e01ef") and not (
+                ch in ("\ufe0e", "\ufe0f")
+                and out and unicodedata.category(out[-1]) == "So"):
+            # Stray variation selector twins the error (probed
+            # 2026-12-17: VS1-VS14 and VS17-VS256 survived, 254/256,
+            # while _clean_id already refused them; the echoed error
+            # rendered identically to the honest one). Only the
+            # text/emoji presentation selectors after a symbol base
+            # stay: "❤️" keeps its selector.
             continue
         else:
             out.append(ch)
@@ -288,7 +301,10 @@ def _plain_dict(value: Any, max_items: int) -> dict[str, Any] | None:
     str-subclass key can claim a whitelisted name. dict.items/len
     unbound read the real mapping; keys are rebuilt plain.
     """
-    if not isinstance(value, dict) or dict.__len__(value) > max_items:
+    # Real-type classification as in _plain_bounded: a hostile
+    # __class__ leaked BaseException+secret through outcome/chunks,
+    # a __class__=dict spoof crashed dict.__len__ (probe 2026-12-17).
+    if not issubclass(type(value), dict) or dict.__len__(value) > max_items:
         return None
     out: dict[str, Any] = {}
     for key, item in dict.items(value):

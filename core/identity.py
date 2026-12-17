@@ -29,9 +29,26 @@ from core.text_utils import (
     has_non_ascii_decimal_digit,
     is_mixed_script_identifier,
     redact_credential_text,
+    safe_type_name,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 5/5 on the success path)
+    # escaped verbatim with its message after the link was already
+    # committed and attested, turning success into the logger's own
+    # exception. Same guard as core.llm/core.memory_ops/
+    # core.datetime_utils. The logger call itself is sync with no
+    # await point, so no genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
+
 
 _MAX_LABEL_CHARS = 200
 # Raw cap before strip: a multi-megabyte padding shell around a short
@@ -100,7 +117,12 @@ def _plain(value: Any) -> Optional[str]:
     Length is read through the base class first, so an oversized value
     is refused before any copy is made.
     """
-    if not isinstance(value, str):
+    # Real type only: isinstance() consults a hostile __class__
+    # property (probed 2026-12-17: KeyboardInterrupt/SystemExit/custom
+    # BaseException with a secret escaped verbatim through the public
+    # labels, and a __class__=str spoof hit str.__len__ as raw
+    # TypeError). Honest str subclasses still pass, read via base.
+    if not issubclass(type(value), str):
         return None
     if str.__len__(value) > _MAX_RAW_CHARS:
         return None
@@ -328,16 +350,23 @@ def _record_field(record: Any, key: str) -> Any:
     real driver Record objects keep their own ``get`` (their values are
     still exact-type validated by the caller).
     """
-    if isinstance(record, dict):
+    # Real type only (same hostile-__class__ probe): isinstance()
+    # leaked the forged BaseException, __class__=dict spoof hit
+    # dict.get as raw TypeError instead of the no-getter None.
+    if issubclass(type(record), dict):
         return dict.get(record, key)
     try:
         getter = getattr(record, "get", None)
         if not callable(getter):
             return None
         return getter(key)
-    except Exception:
+    except BaseException:
         # A raising driver-record getter is an inconsistent answer,
         # not a raw exception (with driver detail) for the caller.
+        # BaseException, not Exception (probed 2026-12-17): a sync
+        # getter has no await point, so even KeyboardInterrupt /
+        # CancelledError here is forged driver code escaping verbatim
+        # with its secret-bearing message past except Exception.
         raise LookupError(
             "personal identity entity could not be linked") from None
 
@@ -351,7 +380,9 @@ def _validated_link_facts(result: Any) -> tuple[int, int, str]:
     """
     try:
         records = getattr(result, "records", None)
-    except Exception:
+    except BaseException:
+        # Sync property, no await point: forged BaseException too
+        # (probed 2026-12-17, escaped verbatim with its secret).
         raise LookupError(
             "personal identity entity could not be linked") from None
     if type(records) not in (list, tuple) or len(records) != 1:
@@ -399,11 +430,21 @@ def _validated_link_facts(result: Any) -> tuple[int, int, str]:
     return counts[0], counts[1], uuid
 
 
-def _driver_error(exc: Exception) -> RuntimeError:
+def _driver_error(exc: BaseException) -> RuntimeError:
     # Raw driver/client text carried the bolt URI with its password
     # into callers/logs (2026-12-16 probe); keep a bounded, redacted,
     # single-line detail so the failure stays diagnosable.
-    text = str(exc)[:512]
+    try:
+        raw = str(exc)
+    except BaseException:
+        # A hostile __str__ must not replace the sanitised failure
+        # with its own secret-bearing BaseException (2026-12-17).
+        return RuntimeError(
+            f"identity link failed ({safe_type_name(exc)})")
+    if type(raw) is not str:
+        raw = str.__getitem__(
+            raw, slice(0, min(str.__len__(raw), 512)))
+    text = raw[:512]
     # Central redactor: the local two-regex copy leaked quoted/
     # multi-word passphrases, prefixed keys, auth headers and
     # homoglyph/fullwidth spellings (probed 2026-12-17).
@@ -412,40 +453,64 @@ def _driver_error(exc: Exception) -> RuntimeError:
     return RuntimeError(f"identity link failed: {text}")
 
 
-async def ensure_user_identity_entity(
-    user_id: str,
-    person_name: str,
-    *,
-    group_id: Optional[str] = None,
-) -> dict[str, Any]:
-    """Ensure (u:User)-[:IS]->(p:Entity) inside the personal partition.
+class _SanitisedDriverError(RuntimeError):
+    """Already-sanitised failure; the outer arm must not rewrap it."""
 
-    Raises ValueError for missing/invalid labels, RuntimeError when the
-    person is already another user's identity or this user already has a
-    different identity (identity is not silently shared or multiplied),
-    LookupError when the link query returns no record (e.g. duplicate
-    same-named entities in the partition — never pick one silently),
-    and propagates driver failures. Returns the link facts on success.
-    An existing entity keeps its uuid; only a missing one is minted.
+
+def _driver_sync(thunk):
+    # Evaluate a sync driver surface separately from the bounded
+    # await (probed 2026-12-17, mirroring authorship): inline
+    # argument evaluation let get_graphiti_client()/ensure_ready()/
+    # graphiti.driver/execute_query() raise KeyboardInterrupt/
+    # SystemExit/custom BaseException verbatim with the secret, a
+    # forged sync CancelledError masquerade as outer cancellation,
+    # and a sync TimeoutError masquerade as budget expiry though no
+    # call was ever attempted. No await point here, so every raise
+    # is driver code; honest Exceptions keep the redacted detail.
+    try:
+        return thunk()
+    except BaseException as exc:
+        # Real type only: an exception subclass with a hostile
+        # __class__ property made isinstance() itself raise the
+        # forged BaseException with its secret (probed 2026-12-17),
+        # escaping the sanitiser this arm exists to apply.
+        if issubclass(type(exc), Exception) and not issubclass(
+                type(exc), (TimeoutError, asyncio.CancelledError)):
+            raise _SanitisedDriverError(
+                str(_driver_error(exc))) from None
+        raise _SanitisedDriverError(
+            f"identity link failed ({safe_type_name(exc)})") from None
+
+
+_LINK_CYPHER_CACHE: dict[bool, str] = {}
+
+
+def _link_cypher(personal_literal: bool) -> str:
+    """The link query, built once per variant and reused verbatim.
+
+    Only two variants exist (literal 'personal' vs $group_id param),
+    but the skeleton chain is ~1,021 replace() calls per expression
+    and six expressions per query: rebuilding minted a fresh
+    118,545-char query and burned ~7 ms on every ensure (probed
+    2026-12-17, fake driver), before the driver even parsed it.
+    The cached text is byte-identical to the per-call build; the
+    key is a strict bool so no caller value can poison the cache.
     """
-    user_id = _clean_label(user_id, "user_id")
-    person_name = _clean_label(person_name, "person_name")
-    explicit_group = group_id is not None
-    if group_id is None:
-        from core.config import get_config
+    key = personal_literal is True
+    cached = _LINK_CYPHER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    built = _build_link_cypher(key)
+    _LINK_CYPHER_CACHE[key] = built
+    return built
 
-        group_id = get_config().memory.personal_group_id
-    group_id = _clean_label(group_id, "group_id")
-    _check_cross_field(user_id, person_name, group_id)
 
+def _build_link_cypher(personal_literal: bool) -> str:
     # The default personal partition is matched by its literal group_id
     # 'personal' (Codex contract); an explicit or configured partition
     # stays a parameter. One query template either way, so the conflict
     # checks below cannot drift between the two forms.
-    if not explicit_group and group_id == "personal":
-        group_expr, params = "'personal'", {}
-    else:
-        group_expr, params = "$group_id", {"group_id": group_id}
+    group_expr = "'personal'" if personal_literal else "$group_id"
     # No skeleton params: the query computes the skeleton on both
     # sides (twin candidate and the $param/literal it would twin),
     # so the driver parameter contract is unchanged.
@@ -459,7 +524,7 @@ async def ensure_user_identity_entity(
     # call (or another writer, with no stored skeleton key) blocks
     # the write and surfaces as a conflict count; an exact
     # re-ensure of the same user/person/partition is excluded.
-    cypher = """
+    return ("""
         OPTIONAL MATCH (existing:Entity {name: $person_name, group_id: __GROUP__})
         OPTIONAL MATCH (other:User)-[:IS]->(existing)
         WHERE other.user_id <> $user_id
@@ -509,7 +574,38 @@ async def ensure_user_identity_entity(
         .replace("__SKEL_USER__", _cypher_skeleton_expr("$user_id")) \
         .replace("__SKEL_PERSON__",
                  _cypher_skeleton_expr("$person_name")) \
-        .replace("__SKEL_GROUP__", _cypher_skeleton_expr(group_expr))
+        .replace("__SKEL_GROUP__", _cypher_skeleton_expr(group_expr)))
+
+
+async def ensure_user_identity_entity(
+    user_id: str,
+    person_name: str,
+    *,
+    group_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Ensure (u:User)-[:IS]->(p:Entity) inside the personal partition.
+
+    Raises ValueError for missing/invalid labels, RuntimeError when the
+    person is already another user's identity or this user already has a
+    different identity (identity is not silently shared or multiplied),
+    LookupError when the link query returns no record (e.g. duplicate
+    same-named entities in the partition — never pick one silently),
+    and propagates driver failures. Returns the link facts on success.
+    An existing entity keeps its uuid; only a missing one is minted.
+    """
+    user_id = _clean_label(user_id, "user_id")
+    person_name = _clean_label(person_name, "person_name")
+    explicit_group = group_id is not None
+    if group_id is None:
+        from core.config import get_config
+
+        group_id = get_config().memory.personal_group_id
+    group_id = _clean_label(group_id, "group_id")
+    _check_cross_field(user_id, person_name, group_id)
+
+    personal_literal = not explicit_group and group_id == "personal"
+    params = {} if personal_literal else {"group_id": group_id}
+    cypher = _link_cypher(personal_literal)
 
     # Client acquisition is a driver boundary too: a hung ensure_ready
     # hung identity linking forever and a raising one leaked its raw
@@ -522,31 +618,35 @@ async def ensure_user_identity_entity(
     # The abandoned call is discarded, never attested.
     try:
         graphiti = await bounded_await(
-            get_graphiti_client().ensure_ready(),
+            _driver_sync(lambda: get_graphiti_client().ensure_ready()),
             timeout=_QUERY_TIMEOUT_SECONDS,
         )
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
         raise TimeoutError("identity link timed out") from None
-    except Exception as exc:
+    except BaseException as exc:
+        if type(exc) is _SanitisedDriverError:
+            raise
         raise _driver_error(exc) from None
     async with _ENSURE_LOCK:
         try:
             result = await bounded_await(
-                graphiti.driver.execute_query(
+                _driver_sync(lambda: graphiti.driver.execute_query(
                     cypher,
                     user_id=user_id,
                     person_name=person_name,
                     **params,
-                ),
+                )),
                 timeout=_QUERY_TIMEOUT_SECONDS,
             )
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
             raise TimeoutError("identity link timed out") from None
-        except Exception as exc:
+        except BaseException as exc:
+            if type(exc) is _SanitisedDriverError:
+                raise
             raise _driver_error(exc) from None
     other_users, other_persons, entity_uuid = _validated_link_facts(result)
     if other_users or other_persons:
@@ -556,7 +656,7 @@ async def ensure_user_identity_entity(
             f"user already linked to {other_persons} other person(s); "
             "resolve manually, identity was not shared or multiplied"
         )
-    logger.info("Identity linked in group %s", group_id)
+    _safe_log("info", "Identity linked in group %s", group_id)
     return {
         "linked": True,
         "user_id": user_id,

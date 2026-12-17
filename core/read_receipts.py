@@ -60,6 +60,21 @@ _MAX_STORED_SOURCES_CHARS = 200_000
 _MAX_REVISION = 10**12
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its secret at every unwrapped site below
+    # (delivered_text, _rows records, issue items/item, verify
+    # source_ids, merge receipt; 2026-12-17 probe 24/32 leaked).
+    # A spoofed (non-raising) __class__ was the residual: it passed
+    # isinstance, then the unbound base reads (list.__iter__ etc.)
+    # crashed _rows/issue with a raw TypeError instead of the clean
+    # refusal (2026-12-17 spoof probe 6/10). Classify by real type:
+    # never consults __class__, real subclasses still read via the
+    # base class, anything else is honestly "not that type".
+    return issubclass(type(value), types)
+
+
 def _plain_str(value, max_chars: int) -> str | None:
     """Rebuild a str without subclass hooks, or None if not a bounded str.
 
@@ -70,9 +85,13 @@ def _plain_str(value, max_chars: int) -> str | None:
     # __class__ spoof: isinstance passes, str.__len__ raises TypeError
     # whose message carries the forged type name (log-forging).
     try:
-        if not isinstance(value, str) or str.__len__(value) > max_chars:
+        if not _isinstance_safe(value, str) or str.__len__(value) > max_chars:
             return None
-    except Exception:
+    except BaseException:
+        # Sync surface, no await point: a forged KeyboardInterrupt/
+        # SystemExit/custom BaseException here is not genuine
+        # cancellation and must not escape with its message
+        # (2026-12-17 probe, same mirror as memory_doctor).
         return None
     # NOT "".join(value): a subclass __iter__ invented a different
     # identity/text ("owner" -> "mallory", sha of unshown text) and an
@@ -291,7 +310,7 @@ def _plain_row(record) -> dict | None:
     or source row has a handful of fields; more than _MAX_ROW_KEYS keys is
     not a row we issued a query for, so it is refused, not trimmed."""
     try:
-        if isinstance(record, dict):
+        if _isinstance_safe(record, dict):
             # Base-class view reads the real storage, ignoring subclass
             # items()/keys() overrides.
             pairs = islice(dict.items(record), _MAX_ROW_KEYS + 1)
@@ -301,7 +320,11 @@ def _plain_row(record) -> dict | None:
             items = []
             for key in islice(iter(keys), _MAX_ROW_KEYS + 1):
                 items.append((key, record[key]))
-    except Exception:
+    except BaseException:
+        # keys()/iter()/__getitem__ are caller code: forged
+        # KeyboardInterrupt/SystemExit/custom BaseException with a
+        # secret-bearing message escaped verbatim (2026-12-17 probe).
+        # Sync surface, no genuine cancellation to swallow.
         return None
     if len(items) > _MAX_ROW_KEYS:
         return None
@@ -345,7 +368,12 @@ class VerifiedReceipt:
         here, not smuggle forged expectations into the atomic statement."""
         # Snapshot once: a subclass property answered the len check
         # with ("s1",) and iteration with 200k sources (2026-12-16).
-        sources = self.sources
+        try:
+            sources = self.sources
+        except BaseException:
+            # Subclass property is caller code; forged BaseException
+            # escaped with its message (2026-12-17 probe).
+            raise ValueError("invalid read receipt sources") from None
         if type(sources) not in (tuple, list) or len(sources) > _MAX_SCANNED:
             raise ValueError("invalid read receipt sources")
         seen: set[str] = set()
@@ -404,7 +432,7 @@ def delivered_text(summary, content, name) -> str:
     for value in (summary, content, name):
         if value is None:
             continue
-        if isinstance(value, str):
+        if _isinstance_safe(value, str):
             plain = _plain_str(value, MAX_TEXT_CHARS)
             if plain is None:
                 return ""
@@ -427,38 +455,79 @@ async def _rows(graphiti, cypher: str, max_rows: int, _timeout: float | None = N
     hung driver hung issue/verify/merge with it: the query is bounded like
     every other driver call in core, and a timeout is an untrustworthy
     answer (None), never a forged success."""
+    # Sync driver surface first, separately: graphiti.driver /
+    # execute_query are evaluated before bounded_await sees a
+    # coroutine, so a descriptor/call raising forged
+    # KeyboardInterrupt/SystemExit/custom BaseException (or a forged
+    # CancelledError masquerading as outer cancellation) escaped
+    # verbatim with its secret-bearing message (2026-12-17 probe,
+    # same mirror as authorship). No await point here, so no
+    # genuine cancellation can be delivered or swallowed.
+    try:
+        awaitable = graphiti.driver.execute_query(cypher, **params)
+    except BaseException:
+        return None
     try:
         # bounded_await, not wait_for: a driver swallowing CancelledError
         # hung wait_for forever, and one returning after swallowing it
         # had its forged rows attested (2026-12-16 probe).
         result = await bounded_await(
-            graphiti.driver.execute_query(cypher, **params),
+            awaitable,
             timeout=_DRIVER_TIMEOUT_SECONDS if _timeout is None else _timeout)
-        records = result.records
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except BaseException:
         # Raw driver errors leaked bolt URIs/credentials and forged
         # log lines verbatim (2026-12-16 probe); recall _execute
         # already sanitises the same path. Untrustworthy = None.
         return None
-    if records is None or isinstance(records, (str, bytes, dict)):
+    try:
+        records = result.records
+    except BaseException:
+        # records property is caller code, sync after the await:
+        # forged BaseException/CancelledError escaped verbatim
+        # (2026-12-17 probe).
+        return None
+    try:
+        records_bad = records is None or _isinstance_safe(records, (str, bytes, dict))
+        records_is_list = _isinstance_safe(records, list)
+        records_is_tuple = _isinstance_safe(records, tuple)
+        records_is_set = _isinstance_safe(records, set)
+        records_is_frozenset = _isinstance_safe(records, frozenset)
+    except BaseException:
+        # Hostile __class__ on the records container itself: refuse,
+        # never fall through to its generic __iter__ (2026-12-17).
+        return None
+    if records_bad:
         return None
     # A list/tuple subclass __iter__ invented a receipt row over
     # empty storage (2026-12-16 probe); read the stored container
     # via the base class, as recall_telemetry._bounded_records does.
-    if isinstance(records, list):
+    if records_is_list:
         records = list.__iter__(records)
-    elif isinstance(records, tuple):
+    elif records_is_tuple:
         records = tuple.__iter__(records)
-    elif isinstance(records, (set, frozenset)):
+    elif records_is_set or records_is_frozenset:
         # Set subclass __iter__ invented a receipt row over empty
         # storage and verify passed on a nonexistent receipt.
-        records = (set.__iter__(records) if isinstance(records, set)
+        records = (set.__iter__(records) if records_is_set
                    else frozenset.__iter__(records))
+    else:
+        # Generic stream arm: real-type classification no longer
+        # consults __class__, so a container whose __class__ raises
+        # or lies (spoofed list with an inventing __iter__) would
+        # fall through here and attest invented rows. The claim
+        # must be readable and equal the real type; an honest
+        # generator/custom stream satisfies both.
+        try:
+            claimed = records.__class__
+        except BaseException:
+            return None
+        if claimed is not type(records):
+            return None
     try:
         iterator = iter(records)
-    except Exception:
+    except BaseException:
         return None
     rows: list[dict] = []
     try:
@@ -467,7 +536,9 @@ async def _rows(graphiti, cypher: str, max_rows: int, _timeout: float | None = N
             if row is None:
                 return None
             rows.append(row)
-    except Exception:
+    except BaseException:
+        # Records stream __next__ is caller code: forged
+        # BaseException mid-stream escaped verbatim (2026-12-17).
         return None
     if len(rows) > max_rows:
         return None
@@ -490,13 +561,14 @@ async def issue_read_receipt(graphiti, *, user_id: str, tool: str, items: list[d
     owner, tool_name = _clean_id(user_id), _clean_id(tool)
     if owner is None or tool_name is None:
         return None
-    if not isinstance(items, (list, tuple)):
+    items_is_list = _isinstance_safe(items, list)
+    if not items_is_list and not _isinstance_safe(items, tuple):
         return None
     sources: list[dict] = []
     seen: set[str] = set()
     scanned = 0
     dropped = 0
-    iterator = list.__iter__(items) if isinstance(items, list) else tuple.__iter__(items)
+    iterator = list.__iter__(items) if items_is_list else tuple.__iter__(items)
     # Bounded scan: an endless list subclass of invalid items used to hang
     # issue forever (the loop only stopped once 50 sources were collected).
     # Each item is snapshotted plain once — a lying dict get() used to pass
@@ -515,7 +587,7 @@ async def issue_read_receipt(graphiti, *, user_id: str, tool: str, items: list[d
         if len(sources) >= MAX_SOURCES:
             dropped += 1  # over-cap: counted, receipt is explicitly partial
             continue
-        if not isinstance(item, dict):
+        if not _isinstance_safe(item, dict):
             dropped += 1
             continue
         snap = _plain_row(item)
@@ -593,7 +665,7 @@ async def verify_read_receipt(graphiti, *, user_id: str, receipt_id: str, source
     # or invent ids over empty storage — read the stored list via the
     # base class, never the subclass iterator.
     ids: list[str] = []
-    if isinstance(source_ids, list):
+    if _isinstance_safe(source_ids, list):
         try:
             for raw_id in islice(list.__iter__(source_ids), MAX_SOURCES + 1):
                 clean = _clean_id(raw_id)
@@ -788,15 +860,22 @@ async def merge_lineage_into_existing(graphiti, *, group_id: str, fingerprint: s
     plain_content = _plain_str(content, MAX_TEXT_CHARS)
     if (owner is None or group is None or fp is None or plain_content is None
             or not _has_visible_text(plain_content)
-            or not isinstance(receipt, VerifiedReceipt)):
+            or not _isinstance_safe(receipt, VerifiedReceipt)):
         return False
-    receipt_id = _clean_id(receipt.receipt_id)
-    if receipt_id is None or _exact_revision(receipt.revision) is None:
+    try:
+        receipt_id = _clean_id(receipt.receipt_id)
+        revision_ok = _exact_revision(receipt.revision) is not None
+        # Snapshot once (property TOCTOU: len check saw ("s1",),
+        # iteration yielded 200k ids; cap was checked after an O(n^2)
+        # dedupe, 10k legit ids took 1.13s to refuse).
+        source_ids = receipt.source_ids
+    except BaseException:
+        # Subclass properties are caller code; forged BaseException
+        # escaped with its message (2026-12-17 probe). Sync reads,
+        # no genuine cancellation to swallow.
         return False
-    # Snapshot once (property TOCTOU: len check saw ("s1",),
-    # iteration yielded 200k ids; cap was checked after an O(n^2)
-    # dedupe, 10k legit ids took 1.13s to refuse).
-    source_ids = receipt.source_ids
+    if receipt_id is None or not revision_ok:
+        return False
     if type(source_ids) not in (tuple, list) or len(source_ids) > _MAX_SCANNED:
         return False
     ids: list[str] = []
@@ -814,7 +893,7 @@ async def merge_lineage_into_existing(graphiti, *, group_id: str, fingerprint: s
         return False
     try:
         checks = VerifiedReceipt.checks(receipt)  # unbound: no subclass override
-    except ValueError:
+    except BaseException:
         return False
     if [c["uuid"] for c in checks] != ids:
         return False

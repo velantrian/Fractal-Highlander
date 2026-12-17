@@ -523,7 +523,7 @@ async def settle_unsettled_write(graphiti, *, kind: str, key: str, group_id: str
             return _refuse("bad_uuid_list")
         if basis_kind not in NO_WRITE_BASES:
             return _refuse("basis_not_independent", allowed=list(NO_WRITE_BASES))
-        if not isinstance(evidence_ref, str) or len(evidence_ref.strip()) < 8 or len(evidence_ref) > 500:
+        if type(evidence_ref) is not str or len(evidence_ref.strip()) < 8 or len(evidence_ref) > 500:
             return _refuse("evidence_ref_required")
         if att["recorded"]:
             return _refuse("recorded_episode_exists")
@@ -554,7 +554,7 @@ async def settle_unsettled_write(graphiti, *, kind: str, key: str, group_id: str
         SET x.settling_audit=aid, x.settling_decision=$dh
         RETURN aid AS audit_id""", key=key, g=group_id, age=SETTLEMENT_MIN_AGE_SECONDS, dh=dh, uuids=uuids,
         contents=contents, audit_id=str(uuid4()), kind=kind, outcome=outcome, by=decided_by.strip(),
-        basis=basis_kind, ref=evidence_ref.strip() if isinstance(evidence_ref, str) else None,
+        basis=basis_kind, ref=evidence_ref.strip() if type(evidence_ref) is str else None,
         proof=json.dumps(proof, sort_keys=True))
     if len(rows) != 1:
         now = await _load(graphiti, kind, key)
@@ -654,7 +654,13 @@ def _audit_echo(a: dict, uuids: list) -> dict:
         value = a[field]
         if field in ("created_at", "committed_at", "cancelled_at") \
                 and value is not None and type(value) is not str:
-            value = str(value)  # driver datetime; capped below
+            # Driver datetime; capped below. A hostile __str__ raising
+            # BaseException+secret used to escape this read-only echo
+            # (sync call, no await point: no genuine cancellation).
+            try:
+                value = str(value)
+            except BaseException:  # noqa: BLE001 - corrupt audit value
+                value = None
         echo[field] = value if _exact_str(value, cap) is not None else None
     if "episode_uuids" in a:
         echo["episode_uuids"] = uuids if _clean_uuids(a["episode_uuids"]) is not None else None
@@ -692,12 +698,18 @@ async def explain_settlement(graphiti, *, kind: str, key: str) -> dict:
     # probe row when it is already fetched; otherwise look it up by the
     # pointer directly (same 51-row bound).
     pointed = att.get("audit") if att is not None else None
+    # Exact-str audit_id before ==: a hostile __eq__ on the driver value
+    # raised BaseException+secret out of this read-only path (probe
+    # 2026-12-17); same guard for outcome/basis_kind/decision_hash/
+    # group_id comparisons and proof-uuid sorting below.
     if pointed is not None and _clean_id(pointed, 200) is not None and not any(
             type(row) is dict and type(row.get("a")) is dict
-            and row["a"].get("audit_id") == pointed for row in examined):
+            and type(row["a"].get("audit_id")) is str
+            and row["a"]["audit_id"] == pointed for row in examined):
         extra = [row for row in audits[50:]
                  if type(row) is dict and type(row.get("a")) is dict
-                 and row["a"].get("audit_id") == pointed]
+                 and type(row["a"].get("audit_id")) is str
+                 and row["a"]["audit_id"] == pointed]
         if not extra:
             extra = await _rows(
                 graphiti,
@@ -733,6 +745,8 @@ async def explain_settlement(graphiti, *, kind: str, key: str) -> dict:
             audit_ok = False
             proof = []
         outcome = a.get("outcome")
+        if type(outcome) is not str:
+            outcome = None  # later == must never consult a hostile __eq__
         uuids = a.get("episode_uuids")
         if type(outcome) is not str or outcome not in ("contained", "no_write") \
                 or type(a.get("status")) is not str or a["status"] != "COMMITTED":
@@ -752,17 +766,21 @@ async def explain_settlement(graphiti, *, kind: str, key: str) -> dict:
                                        a.get("basis_kind"), a.get("evidence_ref"), uuids)
         except (TypeError, ValueError):
             recomputed = None
-        if not recomputed or recomputed != a.get("decision_hash") \
+        if not recomputed or type(a.get("decision_hash")) is not str \
+                or recomputed != a["decision_hash"] \
                 or (att is not None and recomputed != att.get("dh")):
             checks.append({"decision_hash_holds": False})
             audit_ok = False
         proof_uuids = [p.get("uuid") for p in proof if type(p) is dict]
         if outcome == "contained":
-            if not uuids or sorted(proof_uuids) != sorted(uuids) or len(proof) != len(uuids):
+            # Mixed-type proof uuids (int beside str) crashed sorted().
+            if not uuids or any(type(u) is not str for u in proof_uuids) \
+                    or sorted(proof_uuids) != sorted(uuids) or len(proof) != len(uuids):
                 checks.append({"proof_covers_episode_uuids": False})
                 audit_ok = False
         elif outcome == "no_write":
-            if uuids or proof or a.get("basis_kind") not in NO_WRITE_BASES \
+            if uuids or proof or type(a.get("basis_kind")) is not str \
+                    or a["basis_kind"] not in NO_WRITE_BASES \
                     or type(a.get("evidence_ref")) is not str \
                     or len(a["evidence_ref"].strip()) < 8 \
                     or (att is not None and (att.get("recorded") or not att.get("proof_key"))):
@@ -778,7 +796,8 @@ async def explain_settlement(graphiti, *, kind: str, key: str) -> dict:
             nodes = await _rows(graphiti, "MATCH (e:Episodic {uuid:$u}) RETURN e.group_id AS g, "
                                           "coalesce(e.content,'') AS c", u=p["uuid"])
             ok = (len(nodes) == 1 and type(nodes[0]) is dict
-                  and type(nodes[0].get("g")) is str and nodes[0]["g"] == a.get("group_id")
+                  and type(nodes[0].get("g")) is str and type(a.get("group_id")) is str
+                  and nodes[0]["g"] == a["group_id"]
                   and type(nodes[0].get("c")) is str and len(nodes[0]["c"]) <= 1_000_000
                   and _sha(nodes[0]["c"]) == p["content_sha256"] and att is not None)
             if ok and p["basis"] == "recorded_uuid":

@@ -74,11 +74,41 @@ _MEMORY_WORDS = {"remember", "memory", "episode", "память", "эпизод"
 _DOC_WORDS = {"document", "doc", "source", "документ", "источник", "файл"}
 
 
-def _plain(value, max_chars=_MAX_TEXT, fold_ws=False, verbatim=False):
-    if not isinstance(value, str) or str.__len__(value) > max_chars:
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its secret (2026-12-17 probe: every StageEntry
+    # field, get/dependents id).  Sync pure classification, no await
+    # point: a forged BaseException is just "not that type", i.e. an
+    # honest refusal.  Same mirror as core/dedupe_review.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
+def _plain_str_rebuild(value):
+    """Exact plain-str copy of a str(-subclass) value, or None.
+
+    A stateful __class__ (str on the isinstance check, int after)
+    made str.__len__/str.encode raise raw TypeError; classify-and-
+    rebuild once, and a flip is an honest refusal, not a crash.
+    """
+    if type(value) is str:
+        return value
+    if not _isinstance_safe(value, str):
+        return None
+    try:
+        return str.encode(value, "utf-8", "surrogatepass").decode(
+            "utf-8", "surrogatepass")
+    except (TypeError, ValueError):
+        return None
+
+
+def _plain_uncached(value, max_chars=_MAX_TEXT, fold_ws=False, verbatim=False):
+    text = _plain_str_rebuild(value)
+    if text is None or str.__len__(text) > max_chars:
         raise ValueError("expected bounded plain text")
-    text = value if type(value) is str else str.encode(
-        value, "utf-8", "surrogatepass").decode("utf-8", "surrogatepass")
     ascii_only = text.isascii()
     if (_INVISIBLE_ASCII_RE if ascii_only else _INVISIBLE_RE).search(text):
         raise ValueError("invisible characters are not allowed")
@@ -115,6 +145,39 @@ def _plain(value, max_chars=_MAX_TEXT, fold_ws=False, verbatim=False):
     return cleaned
 
 
+@lru_cache(maxsize=8192)
+def _plain_cached(text, max_chars, fold_ws, verbatim):
+    return _plain_uncached(text, max_chars, fold_ws, verbatim)
+
+
+def _plain(value, max_chars=_MAX_TEXT, fold_ws=False, verbatim=False):
+    # plan() rebuilds (revalidates) all 512 index entries on every
+    # question as anti-forgery; _plain is a pure function of its
+    # arguments, so an exact plain str may reuse the validated
+    # result (2026-12-17 profile: rebuild was ~74% of a max-size
+    # plan, 35 ms -> 13 ms warm).  Exact type only into the cache,
+    # same rule as _identity_key: a subclass with forged hash/eq
+    # must not read or poison another text's validation.  Texts
+    # over 512 chars (gist/evidence) stay uncached, bounding cache
+    # memory; refusals raise on every call (exceptions not cached).
+    # Cache-key arguments are validated exact first: a hostile
+    # max_chars/fold_ws/verbatim object leaked its own hash/bool
+    # BaseException (secret included) through the cache lookup
+    # before any text check ran (2026-12-17 probe).
+    if type(max_chars) is not int or max_chars < 0 \
+            or type(fold_ws) is not bool or type(verbatim) is not bool:
+        raise ValueError("expected bounded plain text")
+    if type(value) is str and str.__len__(value) <= 512:
+        return _plain_cached(value, max_chars, fold_ws, verbatim)
+    return _plain_uncached(value, max_chars, fold_ws, verbatim)
+
+
+@lru_cache(maxsize=8192)
+def _has_visible_base_cached(text):
+    return any(unicodedata.category(ch)[0] in "LN"
+               or unicodedata.category(ch) == "So" for ch in text)
+
+
 def _has_visible_base(text):
     """A letter/digit/symbol the reader can actually see.
 
@@ -124,7 +187,15 @@ def _has_visible_base(text):
     still attested a phantom essence, label, contradiction position,
     question and evidence block.  Emoji (So), Cyrillic, "$100" and
     café (combining mark after a base) stay.
+
+    Pure function of the text, so an exact plain str may reuse the
+    verdict (2026-12-17 profile: ~2.5k calls per max-size plan,
+    every label/keyword re-scanned per question).  Exact type only
+    into the cache, same rule as _plain/_identity_key: a subclass
+    with forged hash/eq must not read another text's verdict.
     """
+    if type(text) is str and str.__len__(text) <= 512:
+        return _has_visible_base_cached(text)
     return any(unicodedata.category(ch)[0] in "LN"
                or unicodedata.category(ch) == "So" for ch in text)
 
@@ -136,7 +207,7 @@ def _plain_visible(value, max_chars=_MAX_TEXT):
     return text
 
 
-def _plain_id(value, max_chars=256):
+def _plain_id_uncached(value, max_chars=256):
     """Single-line identity: no whitespace/control, no mixed look-alike
     scripts — a newline id forged evidence lines, a homoglyph id minted
     a twin place to look.  NFKC-unstable ids (fullwidth, ligature, NFD)
@@ -151,9 +222,8 @@ def _plain_id(value, max_chars=256):
         has_non_ascii_decimal_digit,
         is_mixed_script_identifier,
     )
-    if isinstance(value, str):
-        stored = value if type(value) is str else str.encode(
-            value, "utf-8", "surrogatepass").decode("utf-8", "surrogatepass")
+    stored = _plain_str_rebuild(value)
+    if stored is not None:
         if unicodedata.normalize("NFKC", stored.strip()) != stored.strip():
             raise ValueError("identifier is not NFKC-stable")
     text = _plain(value, max_chars)
@@ -181,21 +251,43 @@ def _plain_id(value, max_chars=256):
     return text
 
 
+@lru_cache(maxsize=8192)
+def _plain_id_cached(text, max_chars):
+    return _plain_id_uncached(text, max_chars)
+
+
+def _plain_id(value, max_chars=256):
+    # Same pure-function cache as _plain: a max-size plan validates
+    # ~500 excluded ids per question.  Exact plain str only; a
+    # subclass twin takes the uncached path and is re-checked.
+    if type(max_chars) is not int or max_chars < 0:
+        raise ValueError("expected bounded plain text")
+    if type(value) is str and str.__len__(value) <= 512:
+        return _plain_id_cached(value, max_chars)
+    return _plain_id_uncached(value, max_chars)
+
+
 def _plain_tuple(values, max_items=_MAX_ITEMS):
-    if isinstance(values, (str, bytes, dict)):
+    if _isinstance_safe(values, (str, bytes, dict)):
         raise ValueError("expected a sequence, not text/mapping")
-    if isinstance(values, list):
-        iterator = list.__iter__(values)
-    elif isinstance(values, tuple):
-        iterator = tuple.__iter__(values)
-    else:
-        raise ValueError("expected list/tuple")
-    items = []
-    for value in iterator:
-        items.append(value)
-        if len(items) > max_items:
-            raise ValueError("too many items")
+    # Classify once and materialise through the base iterator: a
+    # stateful __class__ flip made list.__iter__ raise raw TypeError.
+    try:
+        if _isinstance_safe(values, list):
+            iterator = list.__iter__(values)
+        elif _isinstance_safe(values, tuple):
+            iterator = tuple.__iter__(values)
+        else:
+            raise ValueError("expected list/tuple")
+        items = []
+        for value in iterator:
+            items.append(value)
+            if len(items) > max_items:
+                raise ValueError("too many items")
+    except TypeError:
+        raise ValueError("expected list/tuple") from None
     return tuple(items)
+
 
 
 # Separator/dot twins folded only for dedupe identity: "yes<U+2010>always"
@@ -533,18 +625,37 @@ def _hit_index(tokens):
     for token in folded:
         for key in _match_keys(token):
             buckets.setdefault(key, []).append(token)
-    return folded, buckets
+    # Per-index verdict memo: plan() asks the same question index
+    # about every entry, and entry vocabulary repeats heavily across
+    # a 512-entry index, so each distinct non-exact token is matched
+    # once per plan instead of once per entry carrying it
+    # (2026-12-17 profile: _hits_from_index was the top cost).
+    # The memo lives and dies with this index; exact plain tokens
+    # only, so no forged hash/eq can read another token's verdict.
+    return folded, buckets, {}
 
 
-def _hits_from_index(index, entry_tokens):
-    question_tokens, buckets = index
-    entry_tokens = {_fold(t) for t in entry_tokens}
+def _hits_from_index(index, entry_tokens, *, folded=False):
+    question_tokens, buckets, memo = index
+    if not folded:
+        entry_tokens = {_fold(t) for t in entry_tokens}
     exact = question_tokens & entry_tokens
     hits = len(exact)
     for token in entry_tokens - exact:
-        candidates = {c for key in _match_keys(token)
-                      for c in buckets.get(key, ())}
-        if any(_token_match(token, candidate) for candidate in candidates):
+        if type(token) is str:
+            verdict = memo.get(token)  # bool stored; None = miss
+            if verdict is None:
+                candidates = {c for key in _match_keys(token)
+                              for c in buckets.get(key, ())}
+                verdict = any(_token_match(token, candidate)
+                              for candidate in candidates)
+                memo[token] = verdict
+        else:
+            candidates = {c for key in _match_keys(token)
+                          for c in buckets.get(key, ())}
+            verdict = any(_token_match(token, candidate)
+                          for candidate in candidates)
+        if verdict:
             hits += 1
     return hits
 
@@ -562,6 +673,43 @@ def _route_hit(question_tokens, route_words):
     return _token_hits(question_tokens, route_words) > 0
 
 
+def _index_entry_fields_uncached(entry_id, kind, label, keywords,
+                                 source_ref):
+    entry_id = _plain_id(entry_id)
+    kind = _plain(kind, 64).casefold()
+    if kind not in {"subgraph", "memory", "document", "operator", "claim"}:
+        raise ValueError("unknown index kind")
+    label = _plain_visible(label, 1_000)
+    keywords = _text_tuple(keywords, _MAX_KEYWORDS)
+    source_ref = _plain_visible(source_ref, 1_000)
+    if not entry_id or not label:
+        raise ValueError("entry_id and label are required")
+    return entry_id, kind, label, keywords, source_ref
+
+
+@lru_cache(maxsize=4096)
+def _index_entry_fields_cached(entry_id, kind, label, keywords,
+                               source_ref):
+    return _index_entry_fields_uncached(
+        entry_id, kind, label, keywords, source_ref)
+
+
+def _entry_fields_cacheable(fields):
+    # Bounded exact plain fields only: cache memory stays bounded
+    # (4096 entries of short labels/keywords) and no forged hash/eq
+    # or hostile __len__/__iter__ can reach the cache lookup.
+    entry_id, kind, label, keywords, source_ref = fields
+    return (type(entry_id) is str and str.__len__(entry_id) <= 256
+            and type(kind) is str and str.__len__(kind) <= 64
+            and type(label) is str and str.__len__(label) <= 512
+            and type(source_ref) is str
+            and str.__len__(source_ref) <= 512
+            and type(keywords) is tuple
+            and tuple.__len__(keywords) <= _MAX_KEYWORDS
+            and all(type(kw) is str and str.__len__(kw) <= 512
+                    for kw in keywords))
+
+
 @dataclass(frozen=True)
 class IndexEntry:
     """One place the observer may look: subgraph, memory, document, tool."""
@@ -572,17 +720,25 @@ class IndexEntry:
     source_ref: str = ""
 
     def __post_init__(self):
-        object.__setattr__(self, "entry_id", _plain_id(self.entry_id))
-        kind = _plain(self.kind, 64).casefold()
-        if kind not in {"subgraph", "memory", "document", "operator", "claim"}:
-            raise ValueError("unknown index kind")
-        object.__setattr__(self, "kind", kind)
-        object.__setattr__(self, "label", _plain_visible(self.label, 1_000))
-        object.__setattr__(self, "keywords",
-                           _text_tuple(self.keywords, _MAX_KEYWORDS))
-        object.__setattr__(self, "source_ref", _plain_visible(self.source_ref, 1_000))
-        if not self.entry_id or not self.label:
-            raise ValueError("entry_id and label are required")
+        # plan() rebuilds all 512 entries per question as anti-forgery;
+        # validation is a pure function of the exact plain fields, so a
+        # previously validated field tuple may reuse its normalised
+        # form (2026-12-17 profile: rebuild ~half of a 12.5 ms warm
+        # max-size plan).  Exact plain types only into the cache (a
+        # subclass with forged hash/eq revalidates uncached), the
+        # normalised fields are stored on a fresh entry every time
+        # (no shared mutable entry across states), and a forged
+        # mutation changes the key, so it misses and revalidates.
+        fields = (self.entry_id, self.kind, self.label,
+                  self.keywords, self.source_ref)
+        if _entry_fields_cacheable(fields):
+            fields = _index_entry_fields_cached(*fields)
+        else:
+            fields = _index_entry_fields_uncached(*fields)
+        for name, value in zip(
+                ("entry_id", "kind", "label", "keywords", "source_ref"),
+                fields):
+            object.__setattr__(self, name, value)
 
 
 @dataclass(frozen=True)
@@ -844,7 +1000,9 @@ class ObserverPlanner:
         scored = []
         for entry in state.index:
             entry_tokens = _entry_tokens(entry)
-            question_hits = _hits_from_index(q_index, entry_tokens)
+            # _entry_tokens are already folded by _tokens.
+            question_hits = _hits_from_index(
+                q_index, entry_tokens, folded=True)
             # Essence ranks places to look; it must not invent relevance
             # for a question that matches nothing in the index, nor bury
             # a stronger question match under an essence favourite:
@@ -852,7 +1010,8 @@ class ObserverPlanner:
             # hits are only a tie-break, so entries the question does
             # not name never need them computed.
             if question_hits:
-                essence_hits = _hits_from_index(essence_index, entry_tokens)
+                essence_hits = _hits_from_index(
+                    essence_index, entry_tokens, folded=True)
                 scored.append((question_hits, essence_hits, entry.entry_id,
                                entry.kind, entry))
         scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
@@ -935,8 +1094,9 @@ class ObserverPlanner:
                 missing = True
                 omitted.append(entry_id)
                 continue
-            if isinstance(raw, str) \
-                    and str.__len__(raw) > plan.budget_chars:
+            raw_plain = _plain_str_rebuild(raw)
+            if raw_plain is not None \
+                    and str.__len__(raw_plain) > plan.budget_chars:
                 # Over budget is omitted, never a crash; in-budget
                 # evidence may exceed the old fixed 100k cap.
                 omitted.append(entry_id)

@@ -62,6 +62,17 @@ _DENIAL_CUES = ("false that", "not true that", "is not true", "never said",
                 "отрицает, что", "отрицает что")
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults __class__: a hostile property raised
+    # KeyboardInterrupt/SystemExit/custom BaseException (secret message
+    # verbatim) out of estimate_tokens/_parse_date and out of run() via
+    # the model raw/usage payload, and a __class__=str/dict spoof crashed
+    # raw TypeError in the base-class reads (probed 2026-12-17, 19/25).
+    # Classify by the real type only; honest subclasses still pass and
+    # are read via the base class, spoofs attest nothing.
+    return issubclass(type(value), types)
+
+
 def _candidate_no_dup_keys(pairs):
     # json.loads is last-wins: a model candidate carrying a forged first
     # "result"/"status"/"quote" pair and an honest second pair verified
@@ -448,7 +459,7 @@ class CostGuard:
     def estimate_tokens(text):
         """Cyrillic-aware estimate: ~2 chars/token Cyrillic, ~4 other.
         len//4 undercounts Russian by roughly 2x (Claude audit v3)."""
-        if not isinstance(text, str):
+        if not _real_isinstance(text, str):
             return 0
         if type(text) is not str:
             # A str subclass estimates by its stored text, never 0:
@@ -1045,7 +1056,7 @@ class HighlanderAgent:
         # week without weekday inventing Monday) that decide which
         # source supersedes which (2026-12-16). Naive/date still mean
         # UTC, as before.
-        if not isinstance(value, (str, date)):
+        if not _real_isinstance(value, (str, date)):
             return None
         from core.datetime_utils import normalize_dt
         return normalize_dt(value)
@@ -1235,9 +1246,9 @@ class HighlanderAgent:
             # lying provider payload. Invalid usage falls back to the
             # local estimate, never to zero-cost attestation.
             usage = {}
-            if isinstance(raw, dict):
+            if _real_isinstance(raw, dict):
                 usage_raw = dict.get(raw, "usage")
-                if isinstance(usage_raw, dict):
+                if _real_isinstance(usage_raw, dict):
                     usage = {k: dict.get(usage_raw, k) for k in
                              ("input_tokens", "cached_tokens",
                               "output_tokens", "thinking_tokens")}
@@ -1290,7 +1301,7 @@ class HighlanderAgent:
                 candidate = result if type(result) is str else ""
                 quotes = obj.get("quotes")
                 single = obj.get("quote", "")
-                quote = quotes if isinstance(quotes, list) and quotes else \
+                quote = quotes if _real_isinstance(quotes, list) and quotes else \
                     (single if type(single) is str else "")
             if len(candidate) > _MAX_CANDIDATE or (self.mode == "SHORT" and len(candidate) > _SHORT_MAX_CHARS):
                 feedback = {"error": "oversized_candidate", "chars": len(candidate), "attempt": attempts}
@@ -1302,7 +1313,7 @@ class HighlanderAgent:
                 self._append_bounded(self.journal, {"task": task, "attempt": attempts, "status": "repair_stopped_no_new_information"})
                 break
             seen_candidates.add(digest)
-            if isinstance(quote, list) and quote:
+            if _real_isinstance(quote, list) and quote:
                 parts = [x.strip() for x in candidate.split(" | ")]
                 checks = [self.verify_quote_answer(part, q, sources, owner_scope=self.owner_scope, requester_id=self.requester_id)
                           for part, q in zip(parts, quote)] if len(parts) == len(quote) else []

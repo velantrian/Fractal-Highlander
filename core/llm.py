@@ -17,6 +17,20 @@ from core.text_utils import safe_type_name
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_log(level: str, *args) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 9/9) escaped verbatim
+    # with its message, turning "no key -> None", a sanitised provider
+    # failure and a real timeout into the logger's own exception.
+    # Same post-commit guard as core.authorship. Sync surface, no
+    # await point, so no genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args)
+    except BaseException:  # noqa: BLE001
+        pass
+
 _aclient = None
 # Digest of the OPENAI_* identity _aclient was built from (never the key
 # itself): a rotated/revoked key or a changed endpoint/org/project must
@@ -151,7 +165,7 @@ def get_async_client():
         # returning it would resurrect the old credential as configured.
         _aclient = None
         _aclient_identity = None
-        logger.warning("OPENAI_API_KEY not set, LLM calls will fail.")
+        _safe_log("warning", "OPENAI_API_KEY not set, LLM calls will fail.")
         return None
     identity = _client_identity(api_key, base_url, organization, project)
     if _aclient is not None and _aclient_identity == identity:
@@ -164,7 +178,8 @@ def get_async_client():
     if project:
         kwargs["project"] = project
     if _aclient is not None:
-        logger.warning(
+        _safe_log(
+            "warning",
             "OPENAI_* identity changed; rebuilding LLM client "
             "(previous credential/endpoint no longer attested).")
     _aclient = AsyncOpenAI(**kwargs)
@@ -277,6 +292,59 @@ def _first_choice_text(resp, *, what: str) -> str:
     return content
 
 
+def _require_client(client):
+    # A hostile injected client whose __bool__ raises a forged
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its message (2026-12-17 probe); an unusable
+    # client is simply unavailable, cleanly.
+    if client is None:
+        client = get_async_client()
+    try:
+        available = bool(client)
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        available = False
+    if not available:
+        raise RuntimeError("LLM client unavailable")
+    return client
+
+
+async def _call_provider(client, request, timeout, *, what, model):
+    # bounded_await only converts BaseException raised *inside* the
+    # awaitable (2026-12-17 probe): evaluating
+    # client.chat.completions.create(...) synchronously -- a hostile
+    # chat/completions property or a sync raise -- escaped verbatim
+    # with its secret message, and a sync TimeoutError/CancelledError
+    # masqueraded as budget expiry / outer cancellation. The response
+    # surface is sync too: hostile choices/finish_reason/content
+    # properties leaked the same way past _first_choice_text.
+    try:
+        awaitable = client.chat.completions.create(**request)
+    except BaseException as exc:  # noqa: BLE001 - sync surface
+        _safe_log("error", "LLM %s error with model %s: %s",
+                     what, model, safe_type_name(exc))
+        raise RuntimeError(f"LLM {what} provider failed") from None
+    try:
+        resp = await bounded_await(awaitable, timeout)
+    except TimeoutError as exc:
+        _safe_log("error", "LLM %s timed out after %.1fs (model %s)",
+                     what, timeout, model)
+        raise RuntimeError(f"LLM {what} provider timed out") from exc
+    except Exception as exc:  # noqa: BLE001
+        # Provider errors can echo credentials; log the type, never the text.
+        _safe_log("error", "LLM %s error with model %s: %s",
+                     what, model, safe_type_name(exc))
+        raise RuntimeError(f"LLM {what} provider failed") from exc
+    try:
+        return _first_choice_text(resp, what=what)
+    except RuntimeError:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - sync response surface
+        _safe_log("error", "LLM %s error with model %s: %s",
+                     what, model, safe_type_name(exc))
+        raise RuntimeError(
+            f"LLM {what} provider returned malformed response") from None
+
+
 async def llm_summarize(
     text_list: list[str],
     context: str = "general",
@@ -298,10 +366,7 @@ async def llm_summarize(
         raise TypeError("text_list must be a list of strings")
     items = text_list
 
-    if client is None:
-        client = get_async_client()
-    if not client:
-        raise RuntimeError("LLM client unavailable")
+    client = _require_client(client)
 
     model = _select_model_for_context(context)
     # Build the bounded prompt incrementally: joining an unbounded list
@@ -373,23 +438,14 @@ async def llm_summarize(
     # GPT-5 family models reject legacy sampling parameters such as temperature.
     if not is_reasoning_model(model):
         request["temperature"] = 0.3
-    try:
-        # bounded_await, not wait_for (2026-12-16 probe): a provider
-        # swallowing CancelledError attested a FORGED summary after the
-        # budget and a LATE one after ~5x it; a provider-raised
-        # TimeoutError masqueraded as budget expiry and a self-cancel
-        # as outer cancellation. Only a real budget expiry is
-        # TimeoutError here; the abandoned reply is never attested.
-        resp = await bounded_await(
-            client.chat.completions.create(**request), timeout)
-    except TimeoutError as exc:
-        logger.error("LLM summarize timed out after %.1fs (model %s)", timeout, model)
-        raise RuntimeError("LLM summarize provider timed out") from exc
-    except Exception as exc:  # noqa: BLE001
-        # Provider errors can echo credentials; log the type, never the text.
-        logger.error("LLM error with model %s: %s", model, safe_type_name(exc))
-        raise RuntimeError("LLM summarize provider failed") from exc
-    return _first_choice_text(resp, what="summarize")
+    # bounded_await via _call_provider, not wait_for (2026-12-16
+    # probe): a provider swallowing CancelledError attested a FORGED
+    # summary after the budget and a LATE one after ~5x it; a
+    # provider-raised TimeoutError masqueraded as budget expiry and a
+    # self-cancel as outer cancellation. Only a real budget expiry is
+    # TimeoutError here; the abandoned reply is never attested.
+    return await _call_provider(
+        client, request, timeout, what="summarize", model=model)
 
 
 _REASONING_EFFORTS = {"none", "low", "medium", "high"}
@@ -458,10 +514,7 @@ async def llm_chat_response(
     """
     timeout = _validate_timeout(timeout_seconds)
     messages = _validate_messages(messages)
-    if client is None:
-        client = get_async_client()
-    if not client:
-        raise RuntimeError("LLM client unavailable")
+    client = _require_client(client)
 
     # A plain-string effort outside the vocabulary ("HIGH") is a
     # caller bug, not a silent drop to the provider default.
@@ -478,20 +531,12 @@ async def llm_chat_response(
             and is_reasoning_model(model):
         request["reasoning_effort"] = reasoning_effort
 
-    try:
-        # bounded_await, not wait_for (2026-12-16 probe): a provider
-        # swallowing CancelledError attested a FORGED reply after the
-        # budget and a LATE one after ~5x it; a provider-raised
-        # TimeoutError masqueraded as budget expiry and a self-cancel
-        # as outer cancellation. Only a real budget expiry is
-        # TimeoutError here; the abandoned reply is never attested
-        # (and never persisted as the assistant's answer).
-        resp = await bounded_await(
-            client.chat.completions.create(**request), timeout)
-    except TimeoutError as exc:
-        logger.error("LLM chat timed out after %.1fs (model %s)", timeout, model)
-        raise RuntimeError("LLM chat provider timed out") from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.error("LLM chat error with model %s: %s", model, safe_type_name(exc))
-        raise RuntimeError("LLM chat provider failed") from exc
-    return _first_choice_text(resp, what="chat")
+    # bounded_await via _call_provider, not wait_for (2026-12-16
+    # probe): a provider swallowing CancelledError attested a FORGED
+    # reply after the budget and a LATE one after ~5x it; a
+    # provider-raised TimeoutError masqueraded as budget expiry and a
+    # self-cancel as outer cancellation. Only a real budget expiry is
+    # TimeoutError here; the abandoned reply is never attested
+    # (and never persisted as the assistant's answer).
+    return await _call_provider(
+        client, request, timeout, what="chat", model=model)

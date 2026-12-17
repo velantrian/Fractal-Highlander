@@ -202,7 +202,16 @@ def plan_legacy_artifact(record: dict) -> dict:
     if not uuid:
         # Present but unreadable (subclass, padding shell, corrupt text)
         # is INVALID, not MISSING: the two need different operator action.
-        if isinstance(raw_uuid, str) and not (
+        # isinstance consults __class__, so a hostile property raising
+        # KeyboardInterrupt/SystemExit/custom BaseException escaped the
+        # fail-closed plan verbatim with its secret (probed 2026-12-17:
+        # 4/10). Sync surface, no await point: a classification that
+        # itself raises is present-but-unreadable, i.e. INVALID.
+        try:
+            uuid_is_str = isinstance(raw_uuid, str)
+        except BaseException:
+            return _plan(uuid, kind, "BLOCKED_INVALID_UUID")
+        if uuid_is_str and not (
             type(raw_uuid) is str
             and len(raw_uuid) <= MAX_RAW_LABEL_CHARS
             and not str.strip(raw_uuid)
@@ -250,16 +259,15 @@ def plan_legacy_artifact(record: dict) -> dict:
 
 
 async def scan_legacy_derived(graphiti) -> list[dict]:
+    # Sync evaluation first, separately (2026-12-17 probe): the driver /
+    # execute_query property access and the synchronous call itself run
+    # before bounded_await ever sees an awaitable, so a forged
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped verbatim
+    # with its secret message, and a sync TimeoutError/CancelledError
+    # masqueraded as budget expiry / outer cancellation. bounded_await
+    # only converts BaseException raised *inside* the awaitable.
     try:
-        # bounded_await, not wait_for (2026-12-16 probe): a driver
-        # swallowing CancelledError and returning after the budget
-        # attested its forged/late scan as a READY migration plan, and
-        # a driver-raised TimeoutError leaked its raw message while
-        # masquerading as budget expiry. The abandoned call is
-        # discarded, never attested; only a real budget expiry raises
-        # TimeoutError here.
-        result = await bounded_await(
-            graphiti.driver.execute_query(
+        awaitable = graphiti.driver.execute_query(
         """
         MATCH (e:Episodic)
         WHERE e.episode_kind IN ['chat_summary','l3_profile']
@@ -271,14 +279,33 @@ async def scan_legacy_derived(graphiti) -> list[dict]:
                e.provenance_id AS provenance_id
         ORDER BY coalesce(e.created_at,e.valid_at) ASC, e.uuid ASC
         """
-            ),
-            timeout=_DRIVER_TIMEOUT_SECONDS,
         )
-        records = getattr(result, "records", None)
+    except BaseException as exc:  # noqa: BLE001 - sync surface, no await point
+        raise RuntimeError(
+            f"provenance scan driver failed: {safe_type_name(exc)}"
+        ) from None
+    try:
+        # bounded_await, not wait_for (2026-12-16 probe): a driver
+        # swallowing CancelledError and returning after the budget
+        # attested its forged/late scan as a READY migration plan, and
+        # a driver-raised TimeoutError leaked its raw message while
+        # masquerading as budget expiry. The abandoned call is
+        # discarded, never attested; only a real budget expiry raises
+        # TimeoutError here.
+        result = await bounded_await(
+            awaitable, timeout=_DRIVER_TIMEOUT_SECONDS)
     except (asyncio.CancelledError, TimeoutError):
         raise
-    except Exception as exc:
+    except BaseException as exc:  # noqa: BLE001
         # Raw driver text can carry bolt URIs/secrets; type only.
+        raise RuntimeError(
+            f"provenance scan driver failed: {safe_type_name(exc)}"
+        ) from None
+    try:
+        # Hostile records property: same sync surface as the driver
+        # access above, forged Cancelled/Timeout included.
+        records = getattr(result, "records", None)
+    except BaseException as exc:  # noqa: BLE001
         raise RuntimeError(
             f"provenance scan driver failed: {safe_type_name(exc)}"
         ) from None
@@ -293,9 +320,11 @@ async def scan_legacy_derived(graphiti) -> list[dict]:
     for record in iterator:
         try:
             plans.append(plan_legacy_artifact(dict(record)))
-        except Exception:
+        except BaseException:  # noqa: BLE001 - hostile row mapping, sync surface
             # One corrupt row must not kill the whole scan, and must not
-            # vanish silently either: it stays visible as blocked.
+            # vanish silently either: it stays visible as blocked. A
+            # hostile row whose keys() raises KeyboardInterrupt/SystemExit
+            # escaped verbatim past except Exception (2026-12-17 probe).
             plans.append(_plan("", "", "BLOCKED_INVALID_RECORD"))
     return plans
 
@@ -362,9 +391,11 @@ async def apply_ready_plan(graphiti, plan: dict) -> dict:
     expected_signature = _plan_signature(
         uuid, kind, source_ids, activity, agent, payload_digest, recorded_id
     )
-    if type(signature) is not str or not hmac.compare_digest(
-        signature, expected_signature
-    ):
+    # compare_digest raises raw TypeError on non-ASCII str; a forged
+    # non-ASCII signature is an invalid signature, not a crash
+    # (2026-12-17 probe).
+    if type(signature) is not str or not signature.isascii() \
+            or not hmac.compare_digest(signature, expected_signature):
         raise ValueError(
             "READY plan signature is missing or invalid; re-scan before applying"
         )
@@ -389,7 +420,7 @@ async def apply_ready_plan(graphiti, plan: dict) -> dict:
         )
     except (asyncio.CancelledError, TimeoutError, ValueError, LookupError):
         raise
-    except Exception as exc:
+    except BaseException as exc:  # noqa: BLE001 - mirror of the scan surface
         raise RuntimeError(
             f"provenance write driver failed: {safe_type_name(exc)}"
         ) from None

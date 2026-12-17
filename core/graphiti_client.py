@@ -34,6 +34,22 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 4/5 arms escaped verbatim
+    # with its message, the scheduled-close arm died as a task
+    # exception) blocked obtaining the replacement client -- the exact
+    # failure _close_client_best_effort exists to prevent. Same guard
+    # as core.embeddings/core.memory_ops. The logger call itself is
+    # sync with no await point, so no genuine cancellation is
+    # swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
+
+
 _MAX_EMBEDDING_DIMENSIONS = 65536
 _BLANK_GLYPHS = frozenset(
     "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc"
@@ -491,53 +507,83 @@ def _close_client_best_effort(client) -> None:
     without one it runs bounded on a temporary loop. A close failure never
     blocks obtaining the replacement client.
     """
+    # Sync surface first, separately from any await: a hostile close
+    # property or sync close() raising KeyboardInterrupt/SystemExit/a
+    # custom BaseException (message may carry the bolt secret) escaped
+    # the old ``except Exception`` arms verbatim and blocked the
+    # replacement (2026-12-17 probe, 16 holes). There is no await point
+    # during sync evaluation, so such a raise is never genuine outer
+    # cancellation.
     try:
         close = getattr(client, "close", None)
-    except Exception as exc:  # noqa: BLE001 - best effort, see docstring
-        logger.warning(
+    except BaseException as exc:  # noqa: BLE001 - best effort, see docstring
+        _safe_log("warning", 
             "Closing replaced Graphiti client failed: %s", safe_type_name(exc)
         )
         return
     if close is None:
         return
     try:
+        closing = close()
+    except BaseException as exc:  # noqa: BLE001 - best effort
+        _safe_log("warning", 
+            "Closing replaced Graphiti client failed: %s", safe_type_name(exc)
+        )
+        return
+    try:
+        is_coroutine = inspect.iscoroutine(closing)
+    except BaseException:  # noqa: BLE001 - hostile __class__ surface
+        is_coroutine = False
+    if not is_coroutine:
+        _safe_log("warning", 
+            "Closing replaced Graphiti client failed: TypeError"
+        )
+        return
+    try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
     if loop is not None:
+        async def _scheduled_close() -> None:
+            # Bounded like the no-loop arm (a hanging close previously
+            # leaked its task forever), and BaseException-contained:
+            # a bare task raising KeyboardInterrupt/SystemExit is
+            # re-raised by asyncio into the caller's loop, crashing
+            # unrelated work (2026-12-17 probe). bounded_await already
+            # converts the close's own BaseExceptions, so a
+            # CancelledError here is genuine outer cancellation.
+            try:
+                await bounded_await(
+                    closing, _BEST_EFFORT_CLOSE_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # noqa: BLE001 - best effort
+                _safe_log("warning", 
+                    "Closing replaced Graphiti client failed: %s",
+                    safe_type_name(exc),
+                )
+
         try:
-            closing = close()
-        except Exception as exc:  # noqa: BLE001 - best effort
-            logger.warning(
+            task = loop.create_task(_scheduled_close())
+        except BaseException as exc:  # noqa: BLE001 - best effort
+            closing.close()
+            _safe_log("warning", 
                 "Closing replaced Graphiti client failed: %s",
                 safe_type_name(exc),
             )
             return
-        if not inspect.iscoroutine(closing):
-            logger.warning(
-                "Closing replaced Graphiti client failed: TypeError"
-            )
-            return
-        task = loop.create_task(closing)
         _pending_closes.add(task)
-
-        def _done(done: asyncio.Task) -> None:
-            _pending_closes.discard(done)
-            if not done.cancelled() and done.exception() is not None:
-                logger.warning(
-                    "Closing replaced Graphiti client failed: %s",
-                    safe_type_name(done.exception()),
-                )
-
-        task.add_done_callback(_done)
+        task.add_done_callback(_pending_closes.discard)
         return
     try:
         # bounded_await, not wait_for: a close swallowing
         # CancelledError hung asyncio.run past every bound.
         asyncio.run(bounded_await(
-            close(), _BEST_EFFORT_CLOSE_TIMEOUT_SECONDS))
-    except Exception as exc:  # noqa: BLE001 - best effort, see docstring
-        logger.warning(
+            closing, _BEST_EFFORT_CLOSE_TIMEOUT_SECONDS))
+    except Exception as exc:  # noqa: BLE001 - best effort; bounded_await
+        # already converts the close's own BaseExceptions, so a
+        # KeyboardInterrupt here is the user's and must propagate.
+        _safe_log("warning", 
             "Closing replaced Graphiti client failed: %s", safe_type_name(exc)
         )
 

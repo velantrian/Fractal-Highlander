@@ -41,6 +41,23 @@ from core.text_utils import redact_credential_text, safe_type_name
 
 logger = logging.getLogger(__name__)
 
+
+def _emit_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 20/20) escaped verbatim
+    # with its message, replacing the original rate-limit error on the
+    # max-attempts and budget paths and killing the retry itself on
+    # the sleeping/callback-error paths. Same guard as
+    # core.memory_ops/core.task_registry; named _emit_log because
+    # _safe_log below is this module's text sanitizer. The logger
+    # call itself is sync with no await point, so no genuine
+    # cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
+
 T = TypeVar("T")
 
 _RATE_LIMIT_ERRORS = (openai.RateLimitError, GraphitiRateLimitError)
@@ -65,7 +82,14 @@ _RATE_LIMIT_ERRORS = (openai.RateLimitError, GraphitiRateLimitError)
 # A "-ms"/"Milliseconds" label suffix marks a bare number as
 # milliseconds, exactly as the retry-after-ms header does.
 _HINT_PREFIX_RE = re.compile(
-    r"\b(?:try\s+again\s+(?:in|after)|retry\s+(?:in|after)|wait"
+    # "wait for 3600 seconds" states the same limit as "wait 3600";
+    # without the optional "for" it read as no hint and the retry
+    # hammered early (2026-12-17 probe).  Descriptive "waiting
+    # 3600 seconds" stays garbage by the established contract.
+    r"\b(?:try\s+again\s+(?:in|after)|retry\s+(?:in|after)"
+    r"|wait(?:\s+for)?"
+    r"|(?:повторите|повторить|попробуйте(?:\s+снова)?|подождите)"
+    r"\s+через|через"
     r"|(?P<label>retry\s*[-_ ]?\s*(?:after|delay|in|at)"
     r"|reset\s*[-_ ]?\s*at)"
     r"(?:\s*[-_ ]?\s*(?:seconds|(?P<ms>ms|milliseconds)))?)"
@@ -111,8 +135,9 @@ _HINT_PART_RE = re.compile(
     r"|\d+(?:\.\d+|,\d{1,2}(?!\d))?|\.\d+)\s*"
     r"(milliseconds|millisecond|ms|sekunden|sekunde|stunden|stunde|"
     r"hours|hour|hrs|hr|h|minuten|minutes|minute|mins|min|"
-    r"seconds|second|secs|sec|m|s)"
-    r"(?![a-zA-Z])",  # digit may follow ("6m0s"); a letter may not ("2 months")
+    r"seconds|second|secs|sec|m|s|"
+    r"миллисекунд[ауы]?|секунд[ауы]?|минут[ауы]?|час(?:а|ов)?)"
+    r"(?![a-zA-Zа-яА-ЯёЁ])",  # digit may follow ("6m0s"); a letter may not
     re.IGNORECASE,
 )
 # "5s and6s" states 11s; requiring whitespace after "and" read only 5s
@@ -128,7 +153,14 @@ _UNIT_SECONDS = {"ms": 0.001, "millisecond": 0.001, "milliseconds": 0.001,
                  "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
                  "minuten": 60.0,
                  "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0,
-                 "stunde": 3600.0, "stunden": 3600.0}
+                 "stunde": 3600.0, "stunden": 3600.0,
+                 **{form: secs for secs, forms in (
+                     (0.001, ("миллисекунда", "миллисекунды",
+                              "миллисекунду", "миллисекунд")),
+                     (1.0, ("секунда", "секунды", "секунду", "секунд")),
+                     (60.0, ("минута", "минуты", "минуту", "минут")),
+                     (3600.0, ("час", "часа", "часов")))
+                    for form in forms}}
 
 # Invisible glyphs (blank renderers, private use, noncharacters, Mc
 # viramas, variation selectors): an invisible inside "try again in
@@ -174,6 +206,38 @@ MAX_CALLBACK_SECONDS = 10.0
 _HINT_SCAN_CHARS = 4000
 
 
+def _isinstance_safe(value, cls) -> bool:
+    """isinstance that a hostile __class__ descriptor cannot weaponise.
+
+    isinstance consults the instance's __class__ attribute, so a
+    property raising KeyboardInterrupt/SystemExit (secret in the
+    message) escaped every classification below verbatim and masked
+    the rate limit / killed the process (2026-12-17 probe, 20/20).
+    A value whose class cannot even be read is not one of ours.
+    """
+    try:
+        return isinstance(value, cls)
+    except BaseException:
+        return False
+
+
+def _inspect_safe(check, value) -> bool:
+    """inspect classification a hostile __class__ cannot weaponise.
+
+    inspect.isawaitable / iscoroutinefunction consult the value's
+    __class__ attribute, so a callback (or the awaitable it returns)
+    whose __class__ property raises KeyboardInterrupt/SystemExit with
+    a secret in the message escaped the callback guard verbatim and
+    killed the retry (2026-12-17 probe, 3/8).  Both checks are sync
+    with no await point, so a BaseException here is the descriptor,
+    never a genuine cancellation; an unreadable value is not ours.
+    """
+    try:
+        return bool(check(value))
+    except BaseException:
+        return False
+
+
 def _safe_text(value, limit: int = 4000) -> str:
     """Bounded plain text a hostile object cannot turn into a masking error.
 
@@ -181,15 +245,20 @@ def _safe_text(value, limit: int = 4000) -> str:
     whose __str__/__getitem__ lies cannot forge the text, and an exact str
     is sliced before any copy of the whole value is made.
     """
-    if isinstance(value, str):
-        return str.__getitem__(value, slice(0, limit))
+    if _isinstance_safe(value, str):
+        try:
+            return str.__getitem__(value, slice(0, limit))
+        except BaseException:
+            return f"<{safe_type_name(value)}>"[:limit]
     # A provider error's message is its single str arg: slice the stored
     # text through the base class instead of str(value) building a
     # multi-megabyte copy only to keep the first `limit` chars.
-    if isinstance(value, BaseException):
+    if _isinstance_safe(value, BaseException):
         try:
             args = BaseException.__getattribute__(value, "args")
-        except Exception:
+        except BaseException:
+            # A descriptor raising a BaseException subclass must not
+            # mask the rate limit either (2026-12-17 probe).
             args = ()
         if type(args) is tuple:
             # Stored str args only, each sliced through the base class;
@@ -198,8 +267,11 @@ def _safe_text(value, limit: int = 4000) -> str:
             pieces = []
             used = 0
             for arg in args[:8]:
-                if isinstance(arg, str) and used < limit:
-                    piece = str.__getitem__(arg, slice(0, limit - used))
+                if _isinstance_safe(arg, str) and used < limit:
+                    try:
+                        piece = str.__getitem__(arg, slice(0, limit - used))
+                    except BaseException:
+                        continue
                     pieces.append(piece)
                     used += len(piece) + 1
             if pieces:
@@ -253,7 +325,7 @@ def _safe_log(value) -> str:
     # An exception's raw text is provider-controlled and carried
     # "api_key=..." verbatim into the log; type only, as embeddings
     # already logs (hint parsing reads the message separately).
-    if isinstance(value, BaseException):
+    if _isinstance_safe(value, BaseException):
         return safe_type_name(value)
     # Slice before cleaning so a multi-megabyte message is not walked
     # whole just to keep 200 chars. Invisibles are dropped, not
@@ -309,6 +381,212 @@ def _duration_run(text: str, pos: int) -> tuple[float, int, int]:
     return total, parts, pos
 
 
+# Spelled-out durations state the same limit as digits: "try again in
+# two minutes" / "an hour" / "half an hour" / "1/2 hour" / RU "через
+# две минуты" / "через полчаса" all read as no hint (and "1/2 hour"
+# read as a bare 1s), so the retry hammered the stated limit early
+# (2026-12-17 probe, HOLES=15/16).  Vague quantifiers ("a few
+# minutes") state no exact wait and stay unread.
+_SPELLED_NUMBERS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+    "ninety": 90,
+    "один": 1, "одна": 1, "одну": 1, "одно": 1, "два": 2, "две": 2,
+    "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7,
+    "восемь": 8, "девять": 9, "десять": 10, "одиннадцать": 11,
+    "двенадцать": 12, "пятнадцать": 15, "двадцать": 20,
+    "тридцать": 30, "сорок": 40, "пятьдесят": 50, "шестьдесят": 60,
+    "девяносто": 90, "сто": 100,
+}
+_SPELLED_SCALES = {"hundred": 100, "thousand": 1000, "тысяча": 1000,
+                   "тысячи": 1000, "тысяч": 1000}
+_SPELLED_UNIT_RE = re.compile(
+    r"\s*(milliseconds?|ms|hours?|hrs?|h|minutes?|mins?|min|"
+    r"seconds?|secs?|sec|m|s|"
+    r"миллисекунд[ауы]?|секунд[ауы]?|минут[ауы]?|час(?:а|ов)?)"
+    r"(?![a-zA-Zа-яА-ЯёЁ])", re.IGNORECASE)
+_SPELLED_WORD_RE = re.compile(r"\s*([a-zA-Zа-яА-ЯёЁ]+)(?![a-zA-Zа-яА-ЯёЁ])")
+_FRACTION_RE = re.compile(
+    r"\s*(?:(\d{1,6})\s*/\s*(\d{1,6})|([½¼¾]))")
+_FRACTION_GLYPHS = {"½": 0.5, "¼": 0.25, "¾": 0.75}
+_HALF_WORDS = {"half": 0.5, "quarter": 0.25, "половина": 0.5,
+               "половину": 0.5, "четверть": 0.25}
+# RU fused half-units: "полчаса" / "полминуты" state the wait alone.
+_FUSED_HALF = {"полчаса": 1800.0, "полминуты": 30.0,
+               "полсекунды": 0.5}
+
+
+def _spelled_duration_run(text: str, pos: int) -> tuple[float, int, int]:
+    """Sum a spelled/fraction duration run at ``pos``.
+
+    Same contract as _duration_run: (seconds, parts, end); parts 0
+    means no exact stated wait here.
+    """
+    total = 0.0
+    parts = 0
+    while parts < _MAX_HINT_PARTS:
+        start = pos
+        # "one and a half hours" / "2 and a quarter minutes" state
+        # 1.5/2.25 of the unit; unread, they fell back to backoff and
+        # retried early (2026-12-17 probe).
+        and_half = re.match(
+            r"\s*(?:(\d{1,6})|([a-zA-Zа-яА-ЯёЁ]+))\s+and\s+"
+            r"(?:a\s+)?(half|quarter)(?![a-zA-Z])",
+            text[pos:], re.IGNORECASE)
+        if and_half and (and_half.group(1) is not None
+                         or and_half.group(2).casefold()
+                         in _SPELLED_NUMBERS):
+            base = (float(and_half.group(1)) if and_half.group(1)
+                    else float(_SPELLED_NUMBERS[
+                        and_half.group(2).casefold()]))
+            amount = base + (0.5 if and_half.group(3).casefold()
+                             == "half" else 0.25)
+            unit_match = _SPELLED_UNIT_RE.match(
+                text, pos + and_half.end())
+            if not unit_match:
+                break
+            total += amount * _UNIT_SECONDS[
+                unit_match.group(1).casefold()]
+            parts += 1
+            pos = unit_match.end()
+            separator = _HINT_SEPARATOR_RE.match(text, pos)
+            if separator:
+                pos = separator.end()
+            continue
+        dozen = re.match(r"\s*(\d{1,6})\s+dozen(?![a-zA-Z])",
+                         text[pos:], re.IGNORECASE)
+        if dozen:
+            amount = int(dozen.group(1)) * 12.0
+            pos += dozen.end()
+            unit_match = _SPELLED_UNIT_RE.match(text, pos)
+            if not unit_match:
+                break
+            total += amount * _UNIT_SECONDS[
+                unit_match.group(1).casefold()]
+            parts += 1
+            pos = unit_match.end()
+            separator = _HINT_SEPARATOR_RE.match(text, pos)
+            if separator:
+                pos = separator.end()
+            continue
+        fraction = _FRACTION_RE.match(text, pos)
+        if fraction:
+            if fraction.group(3):
+                amount = _FRACTION_GLYPHS[fraction.group(3)]
+            elif int(fraction.group(2)):
+                amount = int(fraction.group(1)) / int(fraction.group(2))
+            else:
+                break
+            pos = fraction.end()
+        else:
+            amount = None
+            current = 0.0
+            seen = False
+            while True:
+                word_match = _SPELLED_WORD_RE.match(text, pos)
+                if not word_match:
+                    break
+                word = word_match.group(1).casefold()
+                if word in _FUSED_HALF and not seen:
+                    total += _FUSED_HALF[word]
+                    parts += 1
+                    pos = word_match.end()
+                    amount = -1.0  # part already summed; no unit follows
+                    break
+                if word in _HALF_WORDS and not seen:
+                    current = _HALF_WORDS[word]
+                    seen = True
+                    pos = word_match.end()
+                    # "half an hour" / "quarter of an hour": the
+                    # optional "of" and article are part of the amount.
+                    article = _SPELLED_WORD_RE.match(text, pos)
+                    if article and article.group(1).casefold() == "of":
+                        pos = article.end()
+                        article = _SPELLED_WORD_RE.match(text, pos)
+                    if article and article.group(1).casefold() in (
+                            "a", "an"):
+                        pos = article.end()
+                    break
+                if word in ("a", "an") and not seen:
+                    current = 1.0
+                    seen = True
+                    pos = word_match.end()
+                    dozen = _SPELLED_WORD_RE.match(text, pos)
+                    if dozen and dozen.group(1).casefold() == "dozen":
+                        current = 12.0
+                        pos = dozen.end()
+                    elif dozen and dozen.group(1).casefold() in (
+                            _SPELLED_SCALES):
+                        # "a hundred seconds" / "a thousand seconds"
+                        # state 100s/1000s; breaking at the article
+                        # read no hint and retried early (2026-12-17).
+                        current = float(
+                            _SPELLED_SCALES[dozen.group(1).casefold()])
+                        pos = dozen.end()
+                    break
+                if word in _SPELLED_NUMBERS:
+                    current += _SPELLED_NUMBERS[word]
+                    seen = True
+                    pos = word_match.end()
+                    # Hyphenated composite: "twenty-five".
+                    if text[pos:pos + 1] == "-":
+                        nxt = _SPELLED_WORD_RE.match(text, pos + 1)
+                        if nxt and nxt.group(1).casefold() in (
+                                _SPELLED_NUMBERS):
+                            pos += 1
+                    continue
+                if word in _SPELLED_SCALES and seen:
+                    current = (current or 1.0) * _SPELLED_SCALES[word]
+                    pos = word_match.end()
+                    continue
+                if word == "dozen" and seen:
+                    current *= 12.0
+                    pos = word_match.end()
+                    continue
+                break
+            if amount == -1.0:
+                separator = _HINT_SEPARATOR_RE.match(text, pos)
+                if separator:
+                    pos = separator.end()
+                continue
+            if not seen:
+                # RU bare unit states one of it: "через минуту" /
+                # "через час" (accusative, no numeral needed).
+                unit_match = _SPELLED_UNIT_RE.match(text, start)
+                if unit_match and unit_match.group(1).casefold() in (
+                        "минуту", "секунду", "час"):
+                    total += _UNIT_SECONDS[
+                        unit_match.group(1).casefold()]
+                    parts += 1
+                    pos = unit_match.end()
+                    separator = _HINT_SEPARATOR_RE.match(text, pos)
+                    if separator:
+                        pos = separator.end()
+                    continue
+                pos = start
+                break
+            amount = current
+        unit_match = _SPELLED_UNIT_RE.match(text, pos)
+        if not unit_match:
+            pos = start
+            break
+        unit = unit_match.group(1).casefold()
+        unit_seconds = _UNIT_SECONDS.get(unit)
+        if unit_seconds is None:
+            return math.inf, _MAX_HINT_PARTS + 1, start
+        total += amount * unit_seconds
+        parts += 1
+        pos = unit_match.end()
+        separator = _HINT_SEPARATOR_RE.match(text, pos)
+        if separator:
+            pos = separator.end()
+    return total, parts, pos
+
+
 def _parse_retry_after(raw, *, _milliseconds: bool = False,
                        _depth: int = 0) -> float | None:
     """One Retry-After value as plain seconds, or None if not a valid hint.
@@ -332,14 +610,14 @@ def _parse_retry_after(raw, *, _milliseconds: bool = False,
     a comma-joined value ("3600, 7200", proxies merging duplicates)
     state several limits: the larger wins, as with duplicate keys.
     """
-    if isinstance(raw, (list, tuple)):
+    if _isinstance_safe(raw, (list, tuple)):
         if _depth:
             return None  # one level only; nested lists are not headers
-        base = list if isinstance(raw, list) else tuple
+        base = list if _isinstance_safe(raw, list) else tuple
         try:
             count = base.__len__(raw)
             items = base.__getitem__(raw, slice(0, 16))
-        except Exception:
+        except BaseException:
             return None  # __class__ spoof: no stored items behind it
         if count > 16:
             # More stated limits than the bounded scan reads: inf, not
@@ -350,16 +628,17 @@ def _parse_retry_after(raw, *, _milliseconds: bool = False,
                                _depth=_depth + 1) for item in items)
             if parsed is not None]
         return max(hints) if hints else None
-    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+    if _isinstance_safe(raw, bool) \
+            or not _isinstance_safe(raw, (str, int, float)):
         return None
-    if isinstance(raw, str):
+    if _isinstance_safe(raw, str):
         try:
             if str.__len__(raw) > 2048:
                 # Beyond the bounded scan a stated limit may hide;
                 # inf (honest raise), not silence (2026-12-16 probe).
                 return math.inf
             text = str.__getitem__(raw, slice(0, 2048))
-        except Exception:
+        except BaseException:
             return None  # __class__ spoof of str
         # Invisibles and combining marks (Mn/Me, and Mc vowel signs
         # like U+093E inside "3600<Mc>s") are dropped: they state no
@@ -372,10 +651,10 @@ def _parse_retry_after(raw, *, _milliseconds: bool = False,
             if unicodedata.category(ch) not in {"Mn", "Me", "Mc"}).strip()
         if len(text) > 128:
             return math.inf
-    elif isinstance(raw, int):
+    elif _isinstance_safe(raw, int):
         try:
             value = int.__int__(raw)
-        except Exception:
+        except BaseException:
             return None
         if value < 0:
             return None
@@ -384,7 +663,7 @@ def _parse_retry_after(raw, *, _milliseconds: bool = False,
     else:
         try:
             value = float.__float__(raw)
-        except Exception:
+        except BaseException:
             return None
         if math.isnan(value) or value < 0:
             return None
@@ -408,6 +687,10 @@ def _parse_retry_after(raw, *, _milliseconds: bool = False,
     total, parts, end = _duration_run(text, 0)
     if parts > _MAX_HINT_PARTS:
         return math.inf  # stated run longer than the cap: not None
+    if parts and text[end:].strip() in ("", "."):
+        return total
+    # Spelled/fraction form: "two minutes" / "an hour" / "1/2 hour".
+    total, parts, end = _spelled_duration_run(text, 0)
     if parts and text[end:].strip() in ("", "."):
         return total
     # HTTP-date form: "Retry-After: Wed, 21 Oct 2026 07:28:00 GMT"
@@ -453,10 +736,10 @@ def _header_name(key) -> str | None:
     the visible name outgrows "retry-after-ms" or carries a character
     no such name has, so a hostile key costs at most the bound.
     """
-    if isinstance(key, str):
+    if _isinstance_safe(key, str):
         try:
             text = str.__getitem__(key, slice(0, 2048))
-        except Exception:
+        except BaseException:
             return None  # __class__ spoof of str
     elif type(key) is bytes:
         text = key[:2048].decode("ascii", "ignore")
@@ -488,7 +771,11 @@ def _provider_hint_seconds(error: BaseException) -> float | None:
     # with its own exception.
     try:
         headers = getattr(getattr(error, "response", None), "headers", None)
-    except Exception:
+    except BaseException:
+        # A response/headers descriptor raising a BaseException
+        # subclass escaped the old ``except Exception`` and masked
+        # the rate limit with its secret-carrying exception
+        # (2026-12-17 probe; cf. driver_bounds' conversion rule).
         headers = None
     if headers is not None:
         # Header names are case-insensitive, and the larger valid hint
@@ -500,7 +787,7 @@ def _provider_hint_seconds(error: BaseException) -> float | None:
         # other mappings (httpx Headers) go through their own get() with
         # exact-type checks on the value below.
         hints = []
-        if isinstance(headers, dict):
+        if _isinstance_safe(headers, dict):
             try:
                 if dict.__len__(headers) > _MAX_HEADER_KEYS_SCAN:
                     # A larger stated limit may hide past the bounded
@@ -510,7 +797,7 @@ def _provider_hint_seconds(error: BaseException) -> float | None:
                     return math.inf
                 items = list(islice(dict.items(headers),
                                     _MAX_HEADER_KEYS_SCAN))
-            except Exception:
+            except BaseException:
                 items = []
             for key, raw in items:
                 name = _header_name(key)
@@ -526,17 +813,50 @@ def _provider_hint_seconds(error: BaseException) -> float | None:
                 if parsed is not None:
                     hints.append(parsed)
         else:
-            for key in ("retry-after", "Retry-After", "RETRY-AFTER",
-                        "retry-after-ms", "Retry-After-Ms",
-                        "RETRY-AFTER-MS"):
-                try:
-                    raw = headers.get(key)
-                except Exception:
-                    raw = None
-                parsed = _parse_retry_after(
-                    raw, _milliseconds=key.lower().endswith("-ms"))
-                if parsed is not None:
-                    hints.append(parsed)
+            # A non-dict mapping read only through six get() spellings
+            # missed a case-sensitive stack's "Retry-after" /
+            # "retry-after-mS" and retried the stated limit early
+            # (2026-12-17 probe).  Prefer the mapping protocol:
+            # bounded items() with the same name normalisation and
+            # larger-wins / over-cap-inf rules as the dict path.
+            # Only a get()-only object falls back to canonical
+            # spellings.  Hostile items()/get() raising any
+            # BaseException must not mask the rate limit.
+            items = None
+            try:
+                items_attr = getattr(headers, "items", None)
+                if callable(items_attr):
+                    items = list(islice(
+                        items_attr(), _MAX_HEADER_KEYS_SCAN + 1))
+            except BaseException:
+                items = None
+            if items is not None:
+                if len(items) > _MAX_HEADER_KEYS_SCAN:
+                    return math.inf  # as with an over-cap dict
+                for item in items:
+                    try:
+                        key, raw = item
+                    except BaseException:
+                        continue  # not a pair: not a header we read
+                    name = _header_name(key)
+                    if name not in ("retry-after", "retry-after-ms"):
+                        continue
+                    parsed = _parse_retry_after(
+                        raw, _milliseconds=name == "retry-after-ms")
+                    if parsed is not None:
+                        hints.append(parsed)
+            else:
+                for key in ("retry-after", "Retry-After", "RETRY-AFTER",
+                            "retry-after-ms", "Retry-After-Ms",
+                            "RETRY-AFTER-MS"):
+                    try:
+                        raw = headers.get(key)
+                    except BaseException:
+                        raw = None
+                    parsed = _parse_retry_after(
+                        raw, _milliseconds=key.lower().endswith("-ms"))
+                    if parsed is not None:
+                        hints.append(parsed)
         if hints:
             return max(hints)
     # Bounded, hostile-safe scan: __str__ raising must not mask the rate
@@ -561,6 +881,12 @@ def _provider_hint_seconds(error: BaseException) -> float | None:
     hints = []
     for prefix in _HINT_PREFIX_RE.finditer(text):
         total, parts, _end = _duration_run(text, prefix.end())
+        if not parts:
+            # Spelled/fraction wait ("two minutes", "1/2 hour"):
+            # before the bare-number read, which took "1/2 hour"
+            # as a bare 1s and retried almost immediately.
+            total, parts, _end = _spelled_duration_run(
+                text, prefix.end())
         if parts:
             # An overflowing hint ("try again in 999...m") is a very long
             # wait, not no hint: returning None would retry early and
@@ -633,8 +959,12 @@ def _validate(max_attempts: int, base_sleep: float, max_sleep: float,
     normalised = []
     for name, value in (("base_sleep", base_sleep), ("max_sleep", max_sleep),
                         ("max_total_sleep", max_total_sleep)):
+        # The 10**12 ceiling applies to floats too: an int bound
+        # over it was refused while 1e308 passed and would hang the
+        # retry (or overflow the loop timer) instead of attesting
+        # an honest contract error (2026-12-17 probe).
         if type(value) not in (int, float) or value <= 0 \
-                or (type(value) is int and value > 10**12) \
+                or value > 10**12 \
                 or not math.isfinite(value):
             raise ValueError(f"{name} must be a finite number > 0")
         normalised.append(float(value))
@@ -672,7 +1002,8 @@ async def with_rate_limit_retry(
             return await operation()
         except _RATE_LIMIT_ERRORS as e:
             if attempt >= max_attempts:
-                logger.error(
+                _emit_log(
+                    "error",
                     "[%s]%s Rate limit exceeded, max attempts (%s) reached. Error: %s",
                     op_name, req_tag, max_attempts, _safe_log(e))
                 raise
@@ -698,14 +1029,16 @@ async def with_rate_limit_retry(
                 sleep_s = max(sleep_s, MIN_SLEEP_SECONDS)
 
             if slept + sleep_s > max_total_sleep:
-                logger.error(
+                _emit_log(
+                    "error",
                     "[%s]%s Rate limit wait %.2fs exceeds remaining sleep budget "
                     "%.2fs (attempt %s/%s); not sleeping. Error: %s",
                     op_name, req_tag, sleep_s, max_total_sleep - slept,
                     attempt, max_attempts, _safe_log(e))
                 raise
 
-            logger.warning(
+            _emit_log(
+                "warning",
                 "[%s]%s Rate limit hit (attempt %s/%s). Sleeping %.2fs. Error: %s",
                 op_name, req_tag, attempt, max_attempts, sleep_s, _safe_log(e))
             wait_started = time.monotonic()
@@ -747,9 +1080,16 @@ async def with_rate_limit_retry(
                         # so a subclass cannot forge/throw here.
                         if type(awaitable) is types.CoroutineType:
                             awaitable.close()
-                        elif isinstance(awaitable, asyncio.Future):
+                        elif issubclass(type(awaitable), asyncio.Future):
+                            # Real type only: raw isinstance consults
+                            # __class__, whose hostile descriptor raised
+                            # KeyboardInterrupt(secret) here, outside
+                            # the guard below (2026-12-17 probe, 3/8);
+                            # a spoofed Future/Task claim attests
+                            # nothing and is simply abandoned.
                             try:
-                                if isinstance(awaitable, asyncio.Task):
+                                if issubclass(type(awaitable),
+                                              asyncio.Task):
                                     asyncio.Task.cancel(awaitable)
                                 else:
                                     asyncio.Future.cancel(awaitable)
@@ -759,19 +1099,20 @@ async def with_rate_limit_retry(
                     return await bounded_await(awaitable, remaining)
 
                 try:
-                    if inspect.iscoroutinefunction(on_rate_limit):
+                    if _inspect_safe(inspect.iscoroutinefunction,
+                                     on_rate_limit):
                         result = on_rate_limit(sleep_s, attempt)
                     else:
                         result = await _bounded(asyncio.to_thread(
                             on_rate_limit, sleep_s, attempt))
-                    if inspect.isawaitable(result):
+                    if _inspect_safe(inspect.isawaitable, result):
                         await _bounded(result)
                 except TimeoutError:
                     pass  # abandoned above; retry proceeds on budget
                 except asyncio.CancelledError:
                     raise  # outer cancellation is not a callback error
                 except Exception as cb_err:  # callback must not mask the limit
-                    logger.error("[%s]%s Error in on_rate_limit callback: %s",
+                    _emit_log("error", "[%s]%s Error in on_rate_limit callback: %s",
                                  op_name, req_tag, _safe_log(cb_err))
                 callback_elapsed = time.monotonic() - callback_started
             # Callback time is waiting time: sleeping the full sleep_s on

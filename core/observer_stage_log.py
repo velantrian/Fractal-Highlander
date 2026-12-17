@@ -39,7 +39,9 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.observer import _identity_key, _plain_id, _plain_tuple, _plain_visible
+from core.observer import (
+    _identity_key, _isinstance_safe, _plain_id, _plain_str_rebuild,
+    _plain_tuple, _plain_visible)
 from core.text_utils import strict_json_float
 
 EXPERIMENTAL = True
@@ -53,6 +55,19 @@ _FIELDS = {
     "alternative", "evidence", "dependencies", "verdict", "decision",
     "falsifier", "return_loop_reason", "direction", "refutes",
 }
+# Sealed import-time copies (probed 2026-12-17): the registries and
+# caps above are plain module globals, so a planted always-True /
+# raising __contains__/__eq__ attested a bogus verdict/direction or
+# an extra schema field, leaked KeyboardInterrupt+secret, and a
+# planted cap silently widened the evidence/dependency bounds.
+# Internal checks consult only these sealed copies; reassigning a
+# module global attests nothing.
+_SEALED_VERDICTS = frozenset(VERDICTS)
+_SEALED_DIRECTIONS = frozenset(DIRECTIONS)
+_SEALED_FIELDS = frozenset(_FIELDS)
+_SEALED_MAX_EVIDENCE = int(_MAX_EVIDENCE)
+_SEALED_MAX_DEPENDENCIES = int(_MAX_DEPENDENCIES)
+_SEALED_PATH_TYPE = type(Path())
 
 
 def _required_text(value, name, max_chars=2_000):
@@ -93,8 +108,8 @@ class StageEntry:
         object.__setattr__(self, "claim", _required_text(self.claim, "claim"))
         object.__setattr__(self, "check", _required_text(self.check, "check"))
         verdict = _plain_visible(self.verdict, 64).casefold()
-        if verdict not in VERDICTS:
-            raise ValueError(f"verdict must be one of {sorted(VERDICTS)}")
+        if verdict not in _SEALED_VERDICTS:
+            raise ValueError(f"verdict must be one of {sorted(_SEALED_VERDICTS)}")
         object.__setattr__(self, "verdict", verdict)
         object.__setattr__(self, "decision",
                            _required_text(self.decision, "decision"))
@@ -108,7 +123,7 @@ class StageEntry:
                            _optional_text(self.alternative, "alternative"))
         evidence = tuple(
             _required_text(item, "evidence item", 1_000)
-            for item in _plain_tuple(self.evidence, _MAX_EVIDENCE))
+            for item in _plain_tuple(self.evidence, _SEALED_MAX_EVIDENCE))
         # Skeleton key, not casefold: a Cyrillic-look-alike twin of an
         # evidence item is the same attestation spelled twice, not a
         # second independent evidence item.
@@ -122,7 +137,7 @@ class StageEntry:
         object.__setattr__(self, "evidence", evidence)
         dependencies = tuple(
             _plain_id(dep)
-            for dep in _plain_tuple(self.dependencies, _MAX_DEPENDENCIES))
+            for dep in _plain_tuple(self.dependencies, _SEALED_MAX_DEPENDENCIES))
         if len({_identity_key(d) for d in dependencies}) != len(dependencies):
             raise ValueError("duplicate dependencies")
         if _identity_key(self.stage_id) in {
@@ -133,8 +148,8 @@ class StageEntry:
             self, "return_loop_reason",
             _optional_text(self.return_loop_reason, "return_loop_reason"))
         direction = _plain_visible(self.direction, 64).casefold()
-        if direction not in DIRECTIONS:
-            raise ValueError(f"direction must be one of {sorted(DIRECTIONS)}")
+        if direction not in _SEALED_DIRECTIONS:
+            raise ValueError(f"direction must be one of {sorted(_SEALED_DIRECTIONS)}")
         if direction == "reversed" and not self.return_loop_reason:
             raise ValueError(
                 "a reversed direction must state return_loop_reason")
@@ -148,9 +163,10 @@ class StageEntry:
         # silently became "" -- a refutation attested as no refutation
         # (probed 2026-12-17).  A str subclass may also forge
         # __bool__, so emptiness reads the stored length, not truth.
-        if not isinstance(self.refutes, str):
+        refutes_plain = _plain_str_rebuild(self.refutes)
+        if refutes_plain is None:
             raise ValueError("refutes must be text")
-        refutes = _plain_id(self.refutes) if str.__len__(self.refutes) else ""
+        refutes = _plain_id(refutes_plain) if refutes_plain else ""
         if refutes and _identity_key(refutes) == _identity_key(self.stage_id):
             raise ValueError("a stage cannot refute itself")
         if refutes and verdict != "refuted":
@@ -183,7 +199,7 @@ class StageEntry:
 
     @classmethod
     def from_dict(cls, data):
-        if type(data) is not dict or set(data) != _FIELDS:
+        if type(data) is not dict or set(data) != _SEALED_FIELDS:
             raise ValueError("stage entry must have exactly the schema fields")
         return cls(
             stage_id=data["stage_id"], stage=data["stage"],
@@ -201,6 +217,7 @@ class StageEntry:
 # 2M chars leaves room for \\uXXXX escaping of every character while
 # refusing an unbounded line before it is parsed (probed 2026-12-17).
 _MAX_LINE_CHARS = 2_000_000
+_SEALED_MAX_LINE_CHARS = int(_MAX_LINE_CHARS)
 
 
 def _no_duplicate_keys(pairs):
@@ -239,26 +256,83 @@ class StageLog:
     """
 
     def __init__(self, path=None):
-        self._path = Path(path) if path is not None else None
+        # Path() runs caller code (__fspath__): a hostile path-like
+        # raising KeyboardInterrupt/SystemExit/custom BaseException
+        # escaped verbatim with its secret message (probed
+        # 2026-12-17).  Sync surface, no await point: refuse cleanly.
+        try:
+            self._path = Path(path) if path is not None else None
+        except BaseException:
+            raise ValueError("stage log path is not a usable path") from None
         self._entries = []
         self._by_key = {}
         self._last_hash = ""
+        # Withdrawn view maintained incrementally in append(): the
+        # derived recomputation called dependents() (a full children
+        # rebuild) once per refuted entry, and append() recomputed
+        # it on every append -- 600 mixed entries took 7.7s against
+        # 0.096s for an 800-entry chain (probed 2026-12-17).
+        # Incremental is exact: a premise is withdrawn the moment it
+        # is refuted (or appended refuted), append() refuses new
+        # dependencies on withdrawn stages, so no later entry can
+        # become withdrawn through an older refutation.
+        self._withdrawn = []
+        self._withdrawn_keys = set()
         if self._path is not None and self._path.exists():
             self._load()
+
+    def _checked_state(self):
+        # Planted hostile containers/state (probed 2026-12-17): a
+        # raising/always-True _by_key/_withdrawn_keys, a raising
+        # _entries/_withdrawn iterator, a hostile-str _last_hash or
+        # a foreign _path leaked KeyboardInterrupt+secret, hid
+        # standing stages, or would write through a planted path.
+        # Exact types only, fail-closed before any of them is read.
+        if type(self._entries) is not list \
+                or type(self._by_key) is not dict \
+                or type(self._withdrawn) is not list \
+                or type(self._withdrawn_keys) is not set \
+                or type(self._last_hash) is not str \
+                or not (self._path is None
+                        or type(self._path) is _SEALED_PATH_TYPE):
+            raise ValueError("stage log state is not intact")
+        if len(self._by_key) != len(self._entries) \
+                or len(self._withdrawn) != len(self._withdrawn_keys) \
+                or any(type(e) is not StageEntry for e in self._entries) \
+                or any(type(k) is not str or type(v) is not StageEntry
+                       for k, v in self._by_key.items()) \
+                or {id(v) for v in self._by_key.values()} \
+                != {id(e) for e in self._entries} \
+                or set(self._by_key) != {_identity_key(e.stage_id)
+                                         for e in self._entries} \
+                or any(type(x) is not str for x in self._withdrawn) \
+                or any(type(x) is not str
+                       for x in self._withdrawn_keys):
+            raise ValueError("stage log state is not intact")
+        if self._entries:
+            if len(self._last_hash) != 64 or any(
+                    c not in "0123456789abcdef" for c in self._last_hash):
+                raise ValueError("stage log state is not intact")
+        elif self._last_hash:
+            raise ValueError("stage log state is not intact")
 
     # -- reading -----------------------------------------------------
     @property
     def entries(self):
+        self._checked_state()
         return tuple(self._entries)
 
     def __len__(self):
+        self._checked_state()
         return len(self._entries)
 
     def get(self, stage_id):
+        self._checked_state()
         return self._by_key.get(_identity_key(_plain_id(stage_id)))
 
     def dependents(self, stage_id):
         """Stage ids that rest on ``stage_id``, transitively (DAG walk)."""
+        self._checked_state()
         root = _identity_key(_plain_id(stage_id))
         children = {}
         for entry in self._entries:
@@ -279,49 +353,27 @@ class StageLog:
     def withdrawn_ids(self):
         """Conclusions withdrawn because a premise they rest on was refuted.
 
-        History is kept; withdrawal is a derived view.  The refuting
+        History is kept; withdrawal is a derived view, maintained
+        incrementally by append() (see __init__).  The refuting
         entry itself is not withdrawn by its own refutation.
         """
-        withdrawn = []
-        seen = set()
-        for entry in self._entries:
-            # An entry whose own claim is refuted (and which refutes
-            # nothing else) does not stand, nor do its dependents; a
-            # refuting entry stands -- its verdict names its target.
-            if entry.verdict == "refuted" and not entry.refutes:
-                for dep_id in self.dependents(entry.stage_id):
-                    key = _identity_key(dep_id)
-                    if key not in seen:
-                        seen.add(key)
-                        withdrawn.append(dep_id)
-                key = _identity_key(entry.stage_id)
-                if key not in seen:
-                    seen.add(key)
-                    withdrawn.append(entry.stage_id)
-            if entry.refutes:
-                for dep_id in self.dependents(entry.refutes):
-                    key = _identity_key(dep_id)
-                    if key not in seen and key != _identity_key(entry.stage_id):
-                        seen.add(key)
-                        withdrawn.append(dep_id)
-                # The refuted premise itself no longer stands either.
-                key = _identity_key(entry.refutes)
-                if key not in seen:
-                    seen.add(key)
-                    withdrawn.append(entry.refutes)
-        return tuple(withdrawn)
+        self._checked_state()
+        return tuple(self._withdrawn)
 
     def standing_ids(self):
-        withdrawn = {_identity_key(i) for i in self.withdrawn_ids()}
+        self._checked_state()
+        withdrawn = self._withdrawn_keys
         return tuple(e.stage_id for e in self._entries
                      if _identity_key(e.stage_id) not in withdrawn)
 
     def return_loops(self):
         """Entries that returned to an earlier topic, with their reason."""
+        self._checked_state()
         return tuple(e for e in self._entries if e.return_loop_reason)
 
     # -- writing -----------------------------------------------------
     def append(self, entry):
+        self._checked_state()
         if type(entry) is not StageEntry:
             raise ValueError("entry must be exact StageEntry")
         # Rebuild from stored fields: a frozen entry mutated via
@@ -330,7 +382,7 @@ class StageLog:
         key = _identity_key(entry.stage_id)
         if key in self._by_key:
             raise ValueError(f"duplicate stage_id: {entry.stage_id}")
-        withdrawn = {_identity_key(i) for i in self.withdrawn_ids()}
+        withdrawn = self._withdrawn_keys
         for dep in entry.dependencies:
             if _identity_key(dep) not in self._by_key:
                 raise ValueError(f"dependency on unknown stage: {dep}")
@@ -377,20 +429,57 @@ class StageLog:
         self._entries.append(entry)
         self._by_key[key] = entry
         self._last_hash = entry_hash
+        self._note_withdrawn(entry)
         return entry
 
+    def _note_withdrawn(self, entry):
+        # Same order the old derived view produced: dependents of
+        # the refuted premise first, then the premise itself; a
+        # refuted entry that refutes nothing withdraws itself (its
+        # dependents cannot exist yet -- it is withdrawn from this
+        # moment and append() refuses dependencies on it).
+        if entry.refutes:
+            for dep_id in self.dependents(entry.refutes):
+                dep_key = _identity_key(dep_id)
+                if dep_key not in self._withdrawn_keys \
+                        and dep_key != _identity_key(entry.stage_id):
+                    self._withdrawn_keys.add(dep_key)
+                    self._withdrawn.append(dep_id)
+            premise_key = _identity_key(entry.refutes)
+            if premise_key not in self._withdrawn_keys:
+                self._withdrawn_keys.add(premise_key)
+                # Stored spelling of the premise, not the refuter's.
+                self._withdrawn.append(
+                    self._by_key[premise_key].stage_id)
+        elif entry.verdict == "refuted":
+            key = _identity_key(entry.stage_id)
+            if key not in self._withdrawn_keys:
+                self._withdrawn_keys.add(key)
+                self._withdrawn.append(entry.stage_id)
+
     def _load(self):
+        self._checked_state()
         prev_hash = ""
         # Stream line by line: read_text() held the whole journal in
         # memory before any cap could refuse an oversized line.
         with self._path.open(encoding="utf-8") as handle:
             lines = enumerate(handle, 1)
-            for lineno, raw_line in lines:
-                self._load_line(lineno, raw_line.rstrip("\r\n"), prev_hash)
-                prev_hash = self._last_hash
+            lineno = 0
+            try:
+                for lineno, raw_line in lines:
+                    self._load_line(
+                        lineno, raw_line.rstrip("\r\n"), prev_hash)
+                    prev_hash = self._last_hash
+            except UnicodeDecodeError:
+                # Corrupt bytes are a refused journal, not a raw
+                # codec error escaping without line context.
+                raise ValueError(
+                    f"stage log line {lineno + 1}: invalid UTF-8"
+                ) from None
 
     def _load_line(self, lineno, line, prev_hash):
-        if len(line) > _MAX_LINE_CHARS:
+        self._checked_state()
+        if len(line) > _SEALED_MAX_LINE_CHARS:
             raise ValueError(f"stage log line {lineno}: line too long")
         if not line.strip():
             raise ValueError(f"stage log line {lineno}: blank line")
@@ -399,9 +488,12 @@ class StageLog:
                 line, object_pairs_hook=_no_duplicate_keys,
                 parse_constant=_refuse_constant,
                 parse_float=strict_json_float)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
+            # Deeply nested JSON raises RecursionError, not
+            # ValueError (probed 2026-12-17: 20k brackets crashed
+            # the loader instead of refusing the corrupt line).
             raise ValueError(
-                f"stage log line {lineno}: invalid JSON") from exc
+                f"stage log line {lineno}: invalid JSON") from None
         if type(record) is not dict or set(record) != {
                 "prev_hash", "hash", "entry"}:
             raise ValueError(f"stage log line {lineno}: bad record")
