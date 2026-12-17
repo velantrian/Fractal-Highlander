@@ -64,5 +64,5 @@ def test_diagnose_isolated_group_and_no_secret_prints():
     src = _src("diagnose.py")
     assert "diagnostic-" in src and "group_id=diag_group" in src
     assert "group_id: $gid" in src  # scoped delete
-    assert "traceback" not in src.replace("# no traceback", "")
+    assert "import traceback" not in src and "traceback." not in src  # comments may name it
     assert "{uri}" not in src
