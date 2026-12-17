@@ -36,7 +36,7 @@ def test_filter_distinguishes_empty_error_ok():
     err = filter_graphiti_results(_Res([_Boom()]))
     assert err["status"] == "DEGRADED_ERROR" and err["errored_entities"] == 1
     bad = filter_graphiti_results(_Res([{"uuid": None, "name": "n"}]))
-    assert bad["status"] == "EMPTY" and bad["errored_entities"] == 0
+    assert bad["status"] == "PARTIAL" and bad["errored_entities"] == 0
     assert safe_entity(_Boom()) is None  # backward compatible
 
 
@@ -120,7 +120,11 @@ async def test_parallel_documents_get_unique_ids_and_outcomes(monkeypatch):
         calls["n"] += 1
         if calls["n"] == 2:
             raise RuntimeError("second doc failed")
-        return {"status": "ok", "completeness": "complete"}
+        # Full counter set, mirroring knowledge.ingest's real summary.
+        return {"status": "ok", "completeness": "complete", "chunks": 1,
+                "added": 1, "skipped_existing": 0, "skipped_claim_held": 0,
+                "unconfirmed_existing": 0, "unconfirmed_writes": 0,
+                "failed_chunks": 0, "degraded_chunks": 0}
 
     monkeypatch.setattr("knowledge.ingest.ingest_text_document", ingest)
     monkeypatch.setattr(simple_chat_agent, "get_user_conversation_buffer", lambda uid, **kwargs: Mock())

@@ -141,7 +141,9 @@ def test_text_or_bounded_scan_and_speed():
     assert _text_or("x" * 5_000_000, "fb") == "x" * 200
     assert _text_or("\u200b" * 5_000_000 + "real", "fb") == "fb"
     assert time.monotonic() - start < 1.0
-    assert _text_or("  a  b  ", "fb") == "a  b"
+    # Whitespace runs fold to one space: a double-space label is a
+    # twin of the single-space one (2026-12-15 invisible/blank pass).
+    assert _text_or("  a  b  ", "fb") == "a b"
     assert _text_or("   ", "fb") == "fb"
     assert _text_or(_EvilStr(" hi "), "fb") == "hi"
 

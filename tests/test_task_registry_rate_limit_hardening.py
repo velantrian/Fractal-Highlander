@@ -74,9 +74,13 @@ def test_hostile_error_str_does_not_mask_rate_limit():
             raise RuntimeError("boom")
 
     assert _provider_hint_seconds(Hostile()) is None
-    # Oversized / non-scalar Retry-After values are ignored, not parsed.
-    assert _provider_hint_seconds(_err(headers={"retry-after": "9" * 5000})) is None
-    assert _provider_hint_seconds(_err(headers={"retry-after": ["7"]})) is None
+    # Oversized Retry-After is inf, not silence (2026-12-16 boundary
+    # cycle): unreadable stated limit must stop at the budget, not
+    # fall back to short backoff hammering. A list value (repeated
+    # header) is parsed as the max element since 2026-12-16.
+    assert _provider_hint_seconds(
+        _err(headers={"retry-after": "9" * 5000})) == float("inf")
+    assert _provider_hint_seconds(_err(headers={"retry-after": ["7"]})) == 7.0
     assert _provider_hint_seconds(_err(headers={"retry-after": "7"})) == 7.0
 
 

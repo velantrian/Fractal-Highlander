@@ -8,8 +8,10 @@ import unicodedata
 from pathlib import Path
 
 from core import get_graphiti_client
+from core.access_gate import _identity_key
+from core.driver_bounds import bounded_await
 from core.erasure_guard import visible_edge, visible_node
-from core.text_utils import is_mixed_script_identifier
+from core.text_utils import is_mixed_script_identifier, MC_VIRAMA_GLYPHS, safe_type_name
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +19,18 @@ PUBLIC_STATIC_DIR = (Path(__file__).resolve().parent.parent / "static").resolve(
 CANONICAL_PUBLIC_GRAPH_DATA = (PUBLIC_STATIC_DIR / "graph_data.json").resolve()
 
 MAX_EXPORT_LIMIT = 5000
+
+# Blank-rendering glyphs that are neither format nor space category:
+# braille blank, object replacement, CGJ, Khmer inherent, Hangul fillers.
+_BLANK_GLYPHS = "\u2800\u303f\ufffc\u034f\u17b4\u17b5\u115f\u1160\u3164\uffa0\U00013441\U00013442\U0001d159"
+# Mc viramas / musical stems render as nothing alone: «Admin»+U+A9C0
+# minted a twin label and «1»+virama a twin node id.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+# Invisible format-Mn (same set as core/types): Mongolian FVS, Egyptian
+# mirror/damaged modifiers, Khitan filler — filename twins ("a.txt"+FVS).
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
 # A hung driver must not hang the export forever: the sync record scan is
 # bounded, but the await itself was not (2026-12-15).
 DRIVER_QUERY_TIMEOUT_SECONDS = 30.0
@@ -59,11 +73,24 @@ def validate_export_path(filename: str) -> Path:
     if not filename.strip():
         raise ValueError("filename must not be empty")
     if any(
-        unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp", "Co", "Cn"}
+        or c in _BLANK_GLYPHS or c in _FORMAT_MN
+        or (unicodedata.category(c) == "Zs" and c != " ")
+        or 0xFE00 <= ord(c) <= 0xFE0F
+        or 0xE0100 <= ord(c) <= 0xE01EF
         for c in filename
     ):
         # Newline/bidi in the path forges console/log lines when the
-        # export prints where it wrote (2026-12-15).
+        # export prints where it wrote; private-use/noncharacter/blank
+        # glyphs and NBSP mint a second export file rendering as the
+        # honest one (2026-12-15).
+        raise ValueError("filename must not contain control characters")
+    if any(
+        component
+        and unicodedata.category(component[0]) in {"Mn", "Me"}
+        for component in filename.replace("\\", "/").split("/")
+    ):
+        # A combining mark with no base is an invisible path component.
         raise ValueError("filename must not contain control characters")
     if len(filename) > 4096:
         raise ValueError("filename is too long")
@@ -109,11 +136,33 @@ _INVISIBLE_RANGES = (
     (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0),
     (0xFFF0, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD),
     (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    # Egyptian blank/full-half + mirror/damaged format-Mn, Khitan filler
+    # and musical null notehead render as nothing (2026-12-16).
+    (0x13440, 0x13442), (0x13447, 0x13455), (0x16FE4, 0x16FE4),
+    (0x1D159, 0x1D159),
     (0xE0001, 0xE0001), (0xE0020, 0xE007F), (0xE0100, 0xE01EF),
+    # Private-use (Co) and noncharacters (Cn) render as nothing/box and
+    # minted twin labels, groups and ids ("Admin"+U+E000, 2026-12-15);
+    # braille blank/object replacement are blank glyphs; enclosing
+    # marks (Me) decorate a twin. Supplementary-plane Co/Cn are
+    # filtered in _text_or instead of bloating this table.
+    (0x0488, 0x0489), (0x1ABE, 0x1ABE), (0x20D0, 0x20F0),
+    (0x2800, 0x2800), (0xA670, 0xA672), (0xE000, 0xF8FF),
+    (0xFDD0, 0xFDEF), (0xFFFC, 0xFFFC), (0xFFFE, 0xFFFF),
 )
 _INVISIBLE_TABLE = {
     o: None for lo, hi in _INVISIBLE_RANGES for o in range(lo, hi + 1)
 }
+# Whitespace folds to one plain space instead of vanishing (tab/newline
+# used to join words) or twinning it (NBSP/ideographic space).
+_TEXT_TABLE = dict(_INVISIBLE_TABLE)
+_TEXT_TABLE.update({ord(c): None for c in _MC_VIRAMAS})
+_TEXT_TABLE.update({
+    o: " "
+    for o in (0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0085, 0x00A0,
+              0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F,
+              0x205F, 0x3000)
+})
 
 
 def _text_or(value, fallback: str, cap: int = 200) -> str:
@@ -126,8 +175,22 @@ def _text_or(value, fallback: str, cap: int = 200) -> str:
     text = _exact_str(value)
     if text is None:
         return fallback
-    cleaned = text[:_TEXT_SCAN_CAP].translate(_INVISIBLE_TABLE).strip()
-    return cleaned[:cap] if cleaned else fallback
+    # NFC first so an NFD label folds onto its NFC twin instead of
+    # rendering as a second identical node/group/edge (2026-12-15).
+    cleaned = unicodedata.normalize(
+        "NFC", text[:_TEXT_SCAN_CAP]).translate(_TEXT_TABLE)
+    if cleaned and max(cleaned) > "\uffff":
+        cleaned = "".join(
+            c for c in cleaned
+            if unicodedata.category(c) not in {"Co", "Cn"})
+    cleaned = " ".join(cleaned.split())
+    # Invisible/combining-only text has no visible base: it is not a
+    # label, the fallback is (2026-12-15).
+    # Display text, not identity: punctuation-only labels («—») stay
+    # honest display; only invisible/combining-only falls back.
+    if not any(unicodedata.category(c)[0] in "LNSP" for c in cleaned):
+        return fallback
+    return cleaned[:cap].rstrip() or fallback
 
 
 def _clean_id(value) -> str | None:
@@ -145,11 +208,20 @@ def _clean_id(value) -> str | None:
     if text is None or not text or len(text) > 256:
         return None
     if any(
-        unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} or c.isspace()
+        unicodedata.category(c)
+        in {"Cc", "Cf", "Cs", "Zl", "Zp", "Co", "Cn", "Mn", "Me"}
+        or c in _BLANK_GLYPHS or c in _MC_VIRAMAS
+        or c.isspace()
         for c in text
     ):
         # Padded/whitespace uuid is a look-alike of the clean id, not the
-        # same node (identity policy, 2026-12-15).
+        # same node (identity policy, 2026-12-15). Private-use,
+        # noncharacter, blank glyphs and Mc viramas mint the same twin.
+        return None
+    if not any(unicodedata.category(c)[0] in "LN"
+               or unicodedata.category(c) == "So" for c in text):
+        # Currency/punctuation-only id («$», «...») attests a phantom
+        # node no reader can name.
         return None
     if unicodedata.normalize("NFKC", text) != text:
         # NFD/fullwidth twin of a clean id must not mint a second node
@@ -219,7 +291,11 @@ def _bounded_records(records, scan_cap: int):
     skipped via the truncated flag on the returned list length.
     """
     if records is None:
-        return [], False
+        # A driver returning None is broken, not an empty graph: attesting
+        # it as a clean empty export (skipped=0, no error) made a failed
+        # query indistinguishable from "nothing stored" and let
+        # export_to_file overwrite the last good graph with emptiness.
+        return [], True
     if isinstance(records, (str, bytes, dict)):
         return [], True
     # A container/iterator raising mid-stream keeps the records already
@@ -244,9 +320,13 @@ async def _run_query(driver, query, **params):
             res = await session.run(query, **params)
             return await res.list()
 
-    return await asyncio.wait_for(
-        _call(), timeout=DRIVER_QUERY_TIMEOUT_SECONDS
-    )
+    # bounded_await, not wait_for (2026-12-16 probe): a driver
+    # swallowing CancelledError attested FORGED records after the
+    # budget (and 5x past it in a loop), a driver-raised TimeoutError
+    # leaked its raw message masquerading as budget expiry, and a
+    # self-cancel masqueraded as outer cancellation. Only a real
+    # expiry is TimeoutError; the abandoned reply is never attested.
+    return await bounded_await(_call(), DRIVER_QUERY_TIMEOUT_SECONDS)
 
 
 async def export_graph_for_vis(graphiti, limit: int = 500):
@@ -270,6 +350,19 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
         }
 
     nodes_map = {}
+    # Visual-twin identity, dedupe only (first spelling verbatim,
+    # matching stays exact): uuids "epO"+"ep0", "ep1"+"epl" or Latin
+    # "ace"+Cyrillic "асе" exported two parallel nodes rendering as
+    # one, each collecting its own edges, while every core surface
+    # already keys identity by the central skeleton (2026-12-17
+    # probe). A twin node is skipped and counted, never merged: its
+    # edges then fail the exact endpoint check below and are counted
+    # skipped too, instead of silently attaching to the first node.
+    seen_node_identities = set()
+    # Same stance for the rendered partition: "pers0nal" beside
+    # "personal" split one group into two colours; the first
+    # spelling wins for display, stored ids stay verbatim.
+    group_spellings = {}
     edges_list = []
     skipped = 0
     error = None
@@ -289,6 +382,12 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
         scanned_nodes, malformed = _bounded_records(records_nodes, limit * 2)
         if malformed:
             skipped += 1
+            if not scanned_nodes:
+                # Nothing at all could be read (None/str/dict container or
+                # an iterator dying on the first record): that is a failed
+                # export, not a clean empty graph. A mid-stream failure
+                # that kept records stays partial-but-honest via skipped.
+                error = "node export failed"
         for rec in scanned_nodes:
             if len(nodes_map) >= limit:
                 skipped += 1  # driver returned more than asked: cap holds
@@ -303,10 +402,18 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
                 # node (int 1 vs "1" collide after str()).
                 skipped += 1
                 continue
+            identity = _identity_key(uuid_text)
+            if identity in seen_node_identities:
+                skipped += 1  # visual twin of an exported node
+                continue
+            seen_node_identities.add(identity)
+            group_identity = _identity_key(node["group"])
+            node["group"] = group_spellings.setdefault(
+                group_identity, node["group"])
             nodes_map[uuid_text] = node
 
     except Exception as e:  # noqa: BLE001
-        logger.error("Error exporting nodes: %s", type(e).__name__)
+        logger.error("Error exporting nodes: %s", safe_type_name(e))
         error = "node export failed"
 
     selected_node_uuids = list(nodes_map)
@@ -349,6 +456,10 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
         scanned_edges, malformed = _bounded_records(records_edges, limit * 4)
         if malformed:
             skipped += 1
+            if not scanned_edges:
+                # Same honesty rule as nodes: a None/broken edge container
+                # is a failed edge export, not "this graph has no edges".
+                error = "edge export failed"
         seen_edges = set()
         for rec in scanned_edges:
             try:
@@ -384,9 +495,13 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
                 # Exact duplicate rows are one edge, not five: repeats
                 # inflated total_edges and stacked identical D3 links
                 # (2026-12-15). Parallel edges with a different fact
-                # stay distinct.
+                # stay distinct. The relation label is identifier-like,
+                # so its respellings ("RELATES_T0", "relates_to")
+                # dedupe by the same central skeleton; the fact title
+                # stays exact, case in a sentence can carry meaning
+                # (2026-12-17 probe).
                 edge_key = (edge["source"], edge["target"],
-                            edge["label"], edge["title"])
+                            _identity_key(edge["label"]), edge["title"])
                 if edge_key in seen_edges:
                     skipped += 1
                     continue
@@ -396,7 +511,7 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
                 skipped += 1
 
     except Exception as e:  # noqa: BLE001
-        logger.error("Error exporting edges: %s", type(e).__name__)
+        logger.error("Error exporting edges: %s", safe_type_name(e))
         error = "edge export failed"
 
     nodes_data = list(nodes_map.values())

@@ -121,10 +121,12 @@ async def test_l2_renders_verified_episode_evidence_not_community_summary():
     records = [
         {
             "uuid": "community-1",
+            "group_id": "knowledge",
             "level": 0,
             "members": [
                 {
                     "uuid": "entity-1",
+                    "group_id": "knowledge",
                     "tainted": False,
                     "provenance": [
                         {

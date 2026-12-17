@@ -115,7 +115,9 @@ def test_node_record_reads_stored_values_only():
 def test_text_or_invisible_stripped_and_fast():
     assert _text_or("Admin\ufe0f\ufe0f", "fb") == "Admin"
     assert _text_or("Admin\u202e", "fb") == "Admin"
-    assert _text_or("  a  b  ", "fb") == "a  b"
+    # Whitespace runs fold to one space (2026-12-15 invisible/blank
+    # pass): a double-space label twins the single-space one.
+    assert _text_or("  a  b  ", "fb") == "a b"
     assert _text_or("x" * 5_000_000, "fb") == "x" * 200
     start = time.perf_counter()
     for _ in range(20):
