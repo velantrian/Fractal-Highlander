@@ -99,8 +99,11 @@ def test_audit_main_bounds_every_await():
     # bounded_await, not wait_for (2026-12-16 cancel-swallow probe)
     assert src.count("bounded_await(") >= 2
     assert "asyncio.wait_for(" not in src
-    assert "ensure_ready(), _TIMEOUT_S" in src
-    assert "execute_query(stmt), _TIMEOUT_S" in src
+    # Sync-start split (2026-12-17): ensure_ready/execute_query are
+    # started inside try, then bounded_await(pending, _TIMEOUT_S).
+    assert "pending = get_graphiti_client().ensure_ready()" in src
+    assert "pending = driver.execute_query(stmt)" in src
+    assert src.count("bounded_await(pending, _TIMEOUT_S)") >= 2
 
 
 class _FakeResult:
