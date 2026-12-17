@@ -1,4 +1,14 @@
-# 📓 Журнал проекта · Graphiti Fractal
+# 📓 Журнал проекта · Fractal Highlander
+
+## 2026-12-17 03:20 Europe/Berlin — ⚒️ Кузнец: снимок загружен в репозиторий
+
+По слову Велана всё новое из песочницы загружено в https://github.com/velantrian/Fractal-Highlander шестью коммитами снимка: 1 130 файлов, 7 984 610 байт. Код, тесты и документация; README.md двуязычный, README.en.md и README.ru.md зеркальны и сверены с кодом.
+
+Цифры проверки: собрано 43 734 теста; lab LadybugDB + SQLite 311 passed; точечная проверка suite guard + Crystal/Titan/Mentaury контракты + Observer stage log 27 passed. Последний полный contract перед снимком: 42 450 passed / 1 failed; полный зелёный прогон не заявляется.
+
+Честные границы: семантического NLI verifier в runtime нет; Observer stage log и контракты Crystal/Titan/Mentaury — песочница, не runtime. Большие корпуса экспериментов, PDF, дампы ответов моделей, checkpoint-архивы, кэши, .venv и бинарные артефакты в снимок не вошли; небольшие текстовые отчёты экспериментов включены. Зафиксированный логотип не изменён.
+
+---
 
 **1 декабря 2026 · Сверка состояния на main от 27 ноября · Graphiti + Neo4j**
 
