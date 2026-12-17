@@ -57,6 +57,7 @@ make test-collect PYTHON=.venv/bin/python
 
 ## Documentation map
 
+- [Installation and environment](docs/INSTALLATION.md) · [Установка и окружение](docs/INSTALLATION.ru.md)
 - [System overview](SYSTEM_OVERVIEW.md)
 - [AI/agent entrypoint](docs/ai/README.md)
 - [Project journal](docs/PROJECT_JOURNAL.md)

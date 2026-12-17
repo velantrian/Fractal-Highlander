@@ -41,6 +41,7 @@ make test-collect PYTHON=.venv/bin/python
 
 ## Карта документации
 
+- [Установка и окружение](docs/INSTALLATION.ru.md) · [Installation and environment](docs/INSTALLATION.md)
 - [Обзор системы](SYSTEM_OVERVIEW.md)
 - [Вход для ИИ и агентов](docs/ai/README.md)
 - [Журнал проекта](docs/PROJECT_JOURNAL.md)
