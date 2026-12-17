@@ -150,7 +150,9 @@ async def test_l2_endless_records_bounded():
     context, sources = await get_l2_semantic_context_with_sources(
         NS(driver=_Driver()), "Велан"
     )
-    assert context is None and sources == []
+    # Bounded scan, and honest about it: a full fetch window with no
+    # trusted community is partial, not silent absence (2026-12-16).
+    assert context is not None and "may exist" in context and sources == []
 
 
 @pytest.mark.asyncio

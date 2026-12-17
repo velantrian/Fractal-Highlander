@@ -124,7 +124,8 @@ async def test_dirty_aggregate_rows_sanitised(monkeypatch):
              "RETURN DISTINCT e.group_id": [{"g": ["x"]}, {"g": "g"}]})
     report = await dry.dry_run(object())
     rows = report["legacy_flagged_objects"]
-    assert rows[0] == {"label": "EvilFORGED", "grp": "g", "n": 0}
+    # A bidi-bearing group is a look-alike, never cleaned into the real "g".
+    assert rows[0] == {"label": "EvilFORGED", "grp": None, "n": 0}
     assert len(rows[1]["label"]) <= 128 and rows[1]["n"] == 0
     assert report["reasons"]["LEGACY_FLAG_NOT_MIGRATED"]["objects_hidden_today"] == 0
     assert report["groups_malformed"] == 1

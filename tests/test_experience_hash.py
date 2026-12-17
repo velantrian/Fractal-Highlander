@@ -167,6 +167,7 @@ def test_same_run_id_reuses_deterministic_child_ids_and_merge_queries(monkeypatc
         lambda: SimpleNamespace(memory=SimpleNamespace(experience_group_id="experience")),
     )
     req = ExperienceIngestRequest(
+        status="partial",  # recorded an error; not a clean success
         run_id="run-idempotent-001",
         task_type="fix_bug",
         tool_calls=[ToolCallEvent(tool="shell", command="echo ok", args={"safe": "yes"})],

@@ -183,7 +183,7 @@ def test_gds_planner_blocks_state_changing_procedures():
     ):
         with pytest.raises(ValueError):
             plan_gds_analysis(algorithm=bad)
-    for good in ("gds.louvain", "gds.pageRank", "shortestPath", "gds.nodeSimilarity"):
+    for good in ("gds.louvain", "gds.pageRank", "gds.shortestPath", "gds.nodeSimilarity"):
         assert plan_gds_analysis(algorithm=good)["algorithm"] == good
 
 

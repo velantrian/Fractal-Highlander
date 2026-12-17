@@ -54,7 +54,10 @@ def test_turn_count_rejects_corrupt_cells():
         with pytest.raises(RuntimeError):
             run(cp.get_conversation_turn_count(_G([{"turn_count": bad}]), "u", "c"))
     assert run(cp.get_conversation_turn_count(_G([{"turn_count": 7}]), "u", "c")) == 7
-    assert run(cp.get_conversation_turn_count(_G([]), "u", "c")) == 0
+    # count() always returns one row: zero rows is unreadable, not a
+    # proven-empty conversation (false zero, aligned 2026-12-15).
+    with pytest.raises(RuntimeError):
+        run(cp.get_conversation_turn_count(_G([]), "u", "c"))
 
 
 def test_window_rejects_hanging_and_nonsense_parameters():
@@ -166,9 +169,10 @@ def test_search_drops_malformed_and_duplicate_records():
          "summary": 42, "content": "real content", "score": 0.9},
     ]
     items = run(kr.search_knowledge(_G(rows), "hello"))
-    assert [(i["kind"], i["uuid"]) for i in items] == [("Episodic", "u1"), ("Entity", "e1")]
-    assert items[0]["score"] is None and items[0]["group_id"] is None
-    assert items[1]["text"] == "real content" and items[1]["score"] == 0.9
+    # u1 appears under two group identities (dirty 123 and "g"): an
+    # identity conflict silences both copies, row order decides nothing.
+    assert [(i["kind"], i["uuid"]) for i in items] == [("Entity", "e1")]
+    assert items[0]["text"] == "real content" and items[0]["score"] == 0.9
     assert all(i["authoritative"] is False for i in items)
 
 

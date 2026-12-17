@@ -77,11 +77,11 @@ def test_evidence_topology_is_explicit_and_non_authoritative():
 
 
 def test_gds_policy_allows_stream_stats_and_blocks_mutation():
-    stream = plan_gds_analysis(algorithm="louvain", mode="stream")
+    stream = plan_gds_analysis(algorithm="gds.louvain", mode="stream")
     assert stream["writes_performed"] is False
     assert stream["results_authoritative"] is False
-    stats = plan_gds_analysis(algorithm="leiden", mode="stats")
+    stats = plan_gds_analysis(algorithm="gds.leiden", mode="stats")
     assert stats["mode"] == "stats"
     for mode in ("mutate", "write"):
         with pytest.raises(ValueError):
-            plan_gds_analysis(algorithm="louvain", mode=mode)
+            plan_gds_analysis(algorithm="gds.louvain", mode=mode)

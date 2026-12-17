@@ -60,7 +60,9 @@ def test_dirty_source_ids_dropped_not_attested_or_crashing():
     receipt = build_context_receipt(
         query="q", context=_ctx(),
         source_ids=["ep-1", "bad\nFORGED", "x" * 600, "two words", " ep-2 "])
-    assert receipt.source_ids == ["ep-1", "ep-2"]
+    # Padded " ep-2 " is refused, not cleaned into an identity that
+    # was never rendered in that form (identity policy, 2026-12-15).
+    assert receipt.source_ids == ["ep-1"]
 
 
 def test_chunked_digest_matches_whole_text_incl_surrogates():
@@ -84,7 +86,9 @@ def test_mutated_receipt_neither_crashes_nor_attests_garbage():
     object.__setattr__(receipt, "source_ids", "abc")
     object.__setattr__(receipt, "context_sha256", "not-a-digest\nFORGED")
     fields = recall_guard_fields(receipt)
-    assert fields["recall_derived"] is True
+    # Strengthened 2026-12-16: derived requires a real non-empty
+    # context digest; a forged digest attests no recall exposure.
+    assert fields["recall_derived"] is False
     assert fields["recall_source_ids"] == []  # never per-character
     assert fields["recall_context_sha256"] is None
 

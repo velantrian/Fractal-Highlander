@@ -29,7 +29,9 @@ def _graphiti(edges, records):
 def _edge(src="a", tgt="b", rel="KNOWS"):
     return NS(
         source_node_uuid=src, target_node_uuid=tgt, relationship_type=rel,
-        group_id="personal",
+        group_id="personal", deleted=False, erasure_quarantined=False,
+        erasure_quarantine=None, invalid_at=None, expired_at=None,
+        valid_at=None,
     )
 
 
@@ -43,6 +45,8 @@ def _rec(uuid, name="Node", labels=None, deleted=False, summary=None):
         "episode_body": None,
         "source_description": None,
         "deleted": deleted,
+        "erasure_quarantined": False,
+        "erasure_quarantine": None,
         "group_id": "personal",
     }
 
@@ -160,7 +164,12 @@ def _l3_world(monkeypatch, *, l2="ctx", sources=("s1",), records=({"uuid": "e1"}
         return {"status": "ok", "completeness": "complete"}
 
     monkeypatch.setattr(l3, "ingest_text_document", fake_ingest)
-    gr = NS(driver=NS(execute_query=AsyncMock(return_value=NS(records=list(records)))))
+    async def execute_query(query, **kwargs):
+        if "MENTIONS" in query:  # _mark_l3_derived_origin real shape
+            return NS(records=[{"uuid": kwargs.get("uuid"), "tainted_entities": 0}])
+        return NS(records=list(records))
+
+    gr = NS(driver=NS(execute_query=execute_query))
     return gr, cap
 
 
@@ -202,7 +211,7 @@ async def test_l3_context_return_is_bounded():
     gr = NS(
         driver=NS(
             execute_query=AsyncMock(
-                return_value=NS(records=[{"content": "C" * 200_000, "created_at": None}])
+                return_value=NS(records=[{"content": "C" * 200_000, "created_at": None, "origin_class": "agent_derived", "authoritative_fact": False, "provenance_id": "prov-1"}])
             )
         )
     )

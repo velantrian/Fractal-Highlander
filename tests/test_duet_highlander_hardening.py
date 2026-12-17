@@ -145,14 +145,26 @@ def fake_provider(monkeypatch, tmp_path: Path):
     def install(dims):
         monkeypatch.setattr(emb, "_cache", emb.EmbeddingCache(
             max_size=100, cache_file=tmp_path / "cache.json"))
+        # get_async_client re-reads env and only reuses _aclient when its
+        # identity digest matches the current OPENAI_* identity
+        # (stale-identity hardening): bless the fake under a test key.
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-duet")
+        for var in ("OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"):
+            monkeypatch.delenv(var, raising=False)
         monkeypatch.setattr(emb, "_aclient", NS(embeddings=_FakeEmbeddings(dims)))
+        monkeypatch.setattr(emb, "_aclient_identity",
+                            emb._client_identity("sk-test-duet", "", "", ""))
     return install
 
 
 @pytest.mark.asyncio
 async def test_create_batch_rejects_mixed_dimensions(fake_provider):
     fake_provider({"a": 3, "b": 4})
-    with pytest.raises(RuntimeError, match="dimension mismatch"):
+    # Fail-closed either way: the embeddings layer now filters mixed
+    # dimensions to None first (incomplete batch), the embedder's own
+    # dimension-mismatch guard remains for direct vectors.
+    with pytest.raises(RuntimeError,
+                       match="incomplete embedding batch|dimension mismatch"):
         await gc.CustomEmbedder().create_batch(["a", "b"])
 
 

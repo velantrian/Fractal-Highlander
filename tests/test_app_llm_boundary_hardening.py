@@ -93,7 +93,7 @@ def _client(content="ok", error=None):
             if error is not None:
                 raise error
             return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")]
             )
 
     return SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))

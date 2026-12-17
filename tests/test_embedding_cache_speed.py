@@ -7,7 +7,6 @@ import pytest
 
 import core.embeddings as emb
 from core.embeddings import CacheEntry, EmbeddingCache
-from core.text_utils import fingerprint
 
 
 class FakeClient:
@@ -73,7 +72,7 @@ async def test_update_at_capacity_evicts_nobody_and_copies(tmp_path):
 @pytest.mark.asyncio
 async def test_cached_vector_usable_without_client(fresh_cache, monkeypatch):
     monkeypatch.setattr(emb, "get_async_client", lambda: None)
-    await fresh_cache.set(f"{fingerprint('привет')}|m", [0.5])
+    await fresh_cache.set(emb._cache_key("привет", "m"), [0.5])
     assert await emb.get_embedding("привет", model="m") == [0.5]
     assert await emb.get_embedding("нет в кэше", model="m") is None
 

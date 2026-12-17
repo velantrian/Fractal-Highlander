@@ -116,6 +116,8 @@ def test_window_drops_duplicates_and_out_of_range_rows():
     turns = run(cp.fetch_persisted_turn_window(
         _G(rows), user_id="u", conversation_id="c", end_turn_index=2,
         window_size=2, wait_timeout=0))
-    # Incomplete window is honest: one in-range turn, never a full-sized
-    # duplicate/out-of-range imitation of the exact window.
-    assert turns == [{"uuid": "b", "content": "y", "turn_index": 2}]
+    # Incomplete window is honest, never a full-sized duplicate/
+    # out-of-range imitation. The conflicting duplicate at index 2
+    # poisons that index instead of first-row-wins (2026-12-15): tie
+    # order is arbitrary, so neither "b" nor "b2" may be certified.
+    assert turns == []

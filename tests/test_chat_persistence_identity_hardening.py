@@ -124,7 +124,9 @@ def test_window_scan_is_bounded_per_poll():
         _G(endless()), user_id="u", conversation_id="c", end_turn_index=2,
         window_size=2, wait_timeout=0))
     assert turns == []
-    assert len(scanned) == cp.MAX_WINDOW_ROWS_SCANNED
+    # Cap + one overflow-probe row: unscanned rows could hide a
+    # conflicting duplicate, so overflow certifies nothing (2026-12-15).
+    assert len(scanned) == cp.MAX_WINDOW_ROWS_SCANNED + 1
 
 
 def test_finalize_hostile_dict_cannot_forge_episode_kind():

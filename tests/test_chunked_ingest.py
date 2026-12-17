@@ -23,8 +23,12 @@ def mock_graphiti():
 
 @pytest.fixture
 def mock_jobs():
-    with patch("api.jobs.update_upload_job") as mock:
-        yield mock
+    # The terminal verdict is finish_upload_job's alone now; update
+    # only carries intermediate ingest progress.
+    with patch("api.jobs.update_upload_job") as mock, patch(
+        "api.jobs.finish_upload_job"
+    ) as finish:
+        yield mock, finish
 
 
 @pytest.fixture
@@ -74,12 +78,17 @@ async def test_ingest_chunks_text(mock_graphiti, mock_jobs, successful_ingest_cl
     assert mark_created.await_count == result["added"]
     assert finalize.await_count == result["added"]
 
-    assert mock_jobs.call_count >= 3
-    calls = mock_jobs.call_args_list
+    update, finish = mock_jobs
+    assert update.call_count >= 3
+    calls = update.call_args_list
     assert calls[0].kwargs["processed_chunks"] == 0
     assert calls[0].kwargs["stage"] == "ingest"
-    assert calls[-1].kwargs["stage"] == "done"
+    assert calls[-1].kwargs["stage"] == "ingest"
     assert calls[-1].kwargs["processed_chunks"] == result["chunks"]
+    finish.assert_called_once()
+    assert finish.call_args.args[0] == "job123"
+    assert finish.call_args.args[1]["completeness"] == "complete"
+    assert finish.call_args.args[1]["chunks"] == result["chunks"]
 
 
 @pytest.mark.asyncio

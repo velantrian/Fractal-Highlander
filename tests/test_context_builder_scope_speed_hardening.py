@@ -27,8 +27,11 @@ def _graphiti(edges, records):
 
 
 def _edge(src="a", tgt="b", rel="KNOWS", **kw):
-    kw.setdefault("group_id", "personal")
-    return NS(source_node_uuid=src, target_node_uuid=tgt, relationship_type=rel, **kw)
+    base = dict(group_id="personal", deleted=False, erasure_quarantined=False,
+                erasure_quarantine=None, invalid_at=None, expired_at=None,
+                valid_at=None)
+    base.update(kw)
+    return NS(source_node_uuid=src, target_node_uuid=tgt, relationship_type=rel, **base)
 
 
 def _rec(uuid, name="Node", **kw):
@@ -41,6 +44,8 @@ def _rec(uuid, name="Node", **kw):
         "episode_body": None,
         "source_description": None,
         "deleted": False,
+        "erasure_quarantined": False,
+        "erasure_quarantine": None,
         "group_id": "personal",
     }
     row.update(kw)

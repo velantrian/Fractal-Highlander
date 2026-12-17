@@ -15,6 +15,7 @@ class _ResponseMessage:
 class _Choice:
     def __init__(self, content: str):
         self.message = _ResponseMessage(content)
+        self.finish_reason = "stop"
 
 
 class _Response:

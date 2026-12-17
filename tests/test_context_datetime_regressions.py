@@ -33,7 +33,15 @@ def test_non_count_does_not_become_a_positive_recall_receipt(malformed):
         status="OK", token_estimate=5, source_counts={"episodes": 0},
         context_sha256="0" * 64,
     )
-    receipt.source_counts["episodes"] = malformed
+    # Counts are immutable now (2026-12-16): plain assignment refuses,
+    # and even dict.__setitem__ tampering breaks the receipt seal, so
+    # the guard attests nothing from a mutated receipt.
+    with pytest.raises(TypeError):
+        receipt.source_counts["episodes"] = malformed
+    dict.__setitem__(receipt.source_counts, "episodes", malformed)
     assert not recall_guard_fields(receipt)["recall_derived"]
-    receipt.source_counts["entities"] = 1
-    assert recall_guard_fields(receipt)["recall_derived"]
+    honest = ContextReceipt(
+        status="OK", token_estimate=5, source_counts={"entities": 1},
+        context_sha256="0" * 64,
+    )
+    assert recall_guard_fields(honest)["recall_derived"]

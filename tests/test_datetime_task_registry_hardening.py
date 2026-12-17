@@ -65,9 +65,12 @@ def test_recency_naive_now_is_utc_not_type_error():
     assert days == 14.0
 
 
-def test_recency_future_and_garbage_clamp_to_zero():
-    assert calculate_recency_days("2099-01-01T00:00:00Z") == 0.0
-    assert calculate_recency_days("garbage") == 0.0
+def test_recency_future_and_garbage_are_inf_not_fresh():
+    # Contract change 2026-12-16: unknown/future age is math.inf,
+    # never 0.0 "just created" (fail-open freshness).
+    import math
+    assert calculate_recency_days("2099-01-01T00:00:00Z") == math.inf
+    assert calculate_recency_days("garbage") == math.inf
 
 
 # --- context_guard --------------------------------------------------------

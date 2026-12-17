@@ -7,12 +7,21 @@ receipt issue stored a padded bidi owner verbatim, verify crashed KeyError on
 malformed rows and read NULL expiry as not-expired (fail-open).
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 import itertools
 import json
 
 import pytest
 
 from core import read_receipts as rr
+
+
+def _stamps():
+    now = datetime.now(timezone.utc)
+    return {"issued_at": (now - timedelta(seconds=60)).isoformat(),
+            "expires_at": (now + timedelta(seconds=3540)).isoformat()}
+
+
 from core.derived_graph import (
     CausalHypothesis,
     ConfidenceProfile,
@@ -59,7 +68,7 @@ def test_derived_duplicate_scan_bounded():
         build_evidence_topology(
             claim_id="c", relations=itertools.repeat(("SUPPORTS", "s")))
     with pytest.raises(ValueError):
-        plan_gds_analysis(algorithm="pagerank", projection="proj\u202e")
+        plan_gds_analysis(algorithm="gds.pageRank", projection="proj\u202e")
 
 
 class _Res:
@@ -133,7 +142,7 @@ def test_receipt_verify_malformed_rows_honest_refusal(row, code):
 def test_receipt_verify_node_row_garbage_not_keyerror():
     sources = json.dumps([{"type": "Episodic", "uuid": "u1", "group_id": "g1",
                            "sha256": rr.sha("hello")}])
-    head = {"u": "velan", "s": sources, "rev": 1, "expired": False}
+    head = {"u": "velan", "s": sources, "rev": 1, "expired": False, **_stamps()}
     # Node row missing visible/text fields, and visible as truthy string.
     for node in ({"uuid": "u1", "type": "Episodic", "g": "g1"},
                  {"uuid": "u1", "type": "Episodic", "g": "g1", "s": "hello",
@@ -146,7 +155,7 @@ def test_receipt_verify_node_row_garbage_not_keyerror():
     # Stored source with look-alike uuid is malformed, never matched.
     bad = json.dumps([{"type": "Episodic", "uuid": "u1\u200b", "group_id": "g1",
                        "sha256": rr.sha("hello")}])
-    g = _G([[{"u": "velan", "s": bad, "rev": 1, "expired": False}]])
+    g = _G([[{"u": "velan", "s": bad, "rev": 1, "expired": False, **_stamps()}]])
     with pytest.raises(rr.ReadReceiptRejected) as exc:
         asyncio.run(rr.verify_read_receipt(
             g, user_id="velan", receipt_id="r1", source_ids=["u1"]))

@@ -50,6 +50,7 @@ def _run(req, driver=None):
 
 def test_max_payload_is_batched_not_one_query_per_child():
     req = ExperienceIngestRequest(
+        status="partial",  # payload records errors; not a clean success
         run_id="r-max",
         project="p",
         repo="r",
@@ -77,6 +78,7 @@ def test_max_payload_is_batched_not_one_query_per_child():
 def test_secrets_in_scalar_fields_are_redacted_before_persistence():
     secret = "API_KEY=supersecretvalue123"
     req = ExperienceIngestRequest(
+        status="partial",  # records error_type/errors; not a clean success
         run_id="r-secret",
         task_type=secret,
         goal=secret,

@@ -82,6 +82,9 @@ def test_overprecise_fraction_refused_not_truncated():
         2020, 1, 1, 0, 0, 0, 123456, tzinfo=timezone.utc)
 
 
-def test_recency_evil_str_is_zero_not_forged_age():
+def test_recency_evil_str_is_inf_not_forged_age():
+    # Contract change 2026-12-16: unparseable age is math.inf,
+    # not 0.0 "fresh".
+    import math
     now = datetime(2020, 1, 2, tzinfo=timezone.utc)
-    assert calculate_recency_days(EvilStr("junk"), now=now) == 0.0
+    assert calculate_recency_days(EvilStr("junk"), now=now) == math.inf

@@ -15,6 +15,12 @@ class DummyEdge:
         self.target_node_uuid = target_node_uuid
         self.relationship_type = relationship_type
         self.group_id = "personal"
+        self.deleted = False
+        self.erasure_quarantined = False
+        self.erasure_quarantine = None
+        self.invalid_at = None
+        self.expired_at = None
+        self.valid_at = None
 
 
 class DummyRecord:
@@ -68,6 +74,8 @@ class DummyDriver:
                             "episode_body": None,
                             "source_description": "test",
                             "deleted": False,
+                            "erasure_quarantined": False,
+                            "erasure_quarantine": None,
                             "group_id": "personal",
                         }
                     )

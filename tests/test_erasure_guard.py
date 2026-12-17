@@ -30,7 +30,7 @@ async def test_retrieval_fails_closed_if_database_admission_unavailable():
             episodes=[SimpleNamespace(uuid="stale",content="must not return",group_id="knowledge")],
         )),
     )
-    with pytest.raises(RuntimeError, match="db unavailable"):
+    with pytest.raises(RuntimeError, match="erasure driver query failed"):  # raw driver message no longer propagates (2026-12-16)
         await MemoryOps(graphiti,"owner").search_memory("query",scopes=["knowledge"])
 
 

@@ -33,7 +33,9 @@ class FakeGraphiti:
         if self.fail_search:
             self.fail_search -= 1
             raise TimeoutError("slow")
-        return []
+        # Written episodes are visible: an empty search is now (honestly)
+        # an EmptySearchResult error, not a timed success.
+        return [object()]
 
 
 def test_writes_and_search_stay_in_isolated_group():

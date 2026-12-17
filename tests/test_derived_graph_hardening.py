@@ -109,5 +109,5 @@ def test_gds_plan_blocks_state_changing_algorithms_and_punctuation():
     for bad in ("gds.graph.drop", "louvain.write", "graph-create", "louvain') YIELD x //"):
         with pytest.raises(ValueError):
             plan_gds_analysis(algorithm=bad)
-    assert plan_gds_analysis(algorithm="shortest-path")["algorithm"] == "shortest-path"
+    assert plan_gds_analysis(algorithm="gds.shortestPath")["algorithm"] == "gds.shortestPath"
     assert plan_gds_analysis(algorithm="gds.louvain")["mode"] == "stream"

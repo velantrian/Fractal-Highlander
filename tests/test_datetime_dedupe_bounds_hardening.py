@@ -39,7 +39,10 @@ def test_unknown_object_repr_not_logged(caplog):
     with caplog.at_level(logging.WARNING, logger="core.datetime_utils"):
         assert normalize_dt(Evil()) is None
         assert dt_to_iso(Evil()) is None
-        assert calculate_recency_days(Evil()) == 0.0
+        # Contract change 2026-12-16: unparseable age is math.inf,
+        # not 0.0 "fresh".
+        import math
+        assert calculate_recency_days(Evil()) == math.inf
     assert "FAKE2" not in caplog.text
     assert "B" * 100 not in caplog.text
 

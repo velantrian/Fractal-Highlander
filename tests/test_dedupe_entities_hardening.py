@@ -80,40 +80,61 @@ def test_merge_properties_batches_and_ignores_malformed_values():
     def handler(query, params):
         if "UNWIND" in query:
             return [
-                {"summary": ["list-summary"], "tags": ["ok", 42, None, "ok"]},
-                {"summary": "real summary", "tags": "not-a-list"},
+                {"uuid": "dup", "summary": ["list-summary"], "tags": ["ok", 42, None, "ok"]},
+                {"uuid": "master", "summary": "real summary", "tags": "not-a-list"},
             ]
+        if "SET" in query:
+            return [{"updated": 1}]
         return []
 
     driver = _FakeDriver(handler)
-    asyncio.run(merge_entity_properties(driver, ["dup", "dup"], "master"))
+    asyncio.run(merge_entity_properties(driver, ["dup", "dup"], "master", group_id="personal"))
     reads = [call for call in driver.calls if "UNWIND" in call[0]]
     assert len(reads) == 1
     assert reads[0][1]["uuids"] == ["dup", "master"]
     writes = [call for call in driver.calls if "SET" in call[0]]
     assert len(writes) == 1
-    assert writes[0][1] == {"uuid": "master", "summary": "real summary", "tags": ["ok"]}
+    assert writes[0][1] == {"uuid": "master", "group_id": "personal", "summary": "real summary", "tags": ["ok"]}
 
 
 def test_merge_relationships_excludes_pair_and_cleans_internal_edges():
-    driver = _FakeDriver()
-    asyncio.run(merge_entity_relationships(driver, "dup", "master"))
+    def handler(query, params):
+        if "from_count" in query:
+            return [{"from_count": 1, "to_count": 1}]
+        if "AS moved" in query:
+            return [{"moved": 0}]
+        return [{"deleted": 0}]
+
+    driver = _FakeDriver(handler)
+    asyncio.run(merge_entity_relationships(driver, "dup", "master", group_id="personal"))
     queries = [" ".join(query.split()) for query, _ in driver.calls]
-    assert len(queries) == 4
+    assert len(queries) == 5
+    queries = queries[1:]  # endpoint precheck first
     assert "target.uuid <> $to_uuid AND target.uuid <> $from_uuid" in queries[0]
     assert "source.uuid <> $to_uuid AND source.uuid <> $from_uuid" in queries[1]
     assert "-[r]-(to:Entity" in queries[2] and "DELETE r" in queries[2]
     assert "-[r]->(from)" in queries[3]
     with pytest.raises(ValueError):
-        asyncio.run(merge_entity_relationships(driver, "same", "same"))
+        asyncio.run(merge_entity_relationships(driver, "same", "same", group_id="personal"))
     with pytest.raises(ValueError):
-        asyncio.run(mark_entity_deleted(driver, "same", "same"))
+        asyncio.run(mark_entity_deleted(driver, "same", "same", group_id="personal"))
 
 
 def test_deduplicate_counts_transferred_dropped_and_unmoved_honestly():
     def handler(query, params):
         if "UNWIND" in query:
-            return [{"summary": "s", "tags": ["t"]}]
+            return [{"uuid": "b-dup", "summary": "s", "tags": ["t"]},
+                    {"uuid": "a-master", "summary": "s", "tags": ["t"]}]
+        if "from_count" in query:
+            return [{"from_count": 1, "to_count": 1}]
+        if "AS moved" in query:
+            return [{"moved": 1}]
+        if "AS deleted" in query:
+            return [{"deleted": 1}]
+        if "AS updated" in query:
+            return [{"updated": 1}]
+        if params.get("uuid") == "a-master":
+            return []  # master has no pre-existing edges
         if "target_uuid" in query:
             return [
                 {"rel_type": "REL", "target_uuid": "a-master"},
@@ -143,8 +164,12 @@ def test_deduplicate_counts_transferred_dropped_and_unmoved_honestly():
         "duplicates_found": 1,
         "entities_merged": 1,
         "relationships_transferred": 2,
+        "relationships_collapsed": 0,
         "relationships_dropped_internal": 3,
         "relationships_unmoved": 1,
+        "summaries_dropped": 0,
+        "tags_dropped": 0,
+        "tags_padded_dropped": 0,
     }
 
 

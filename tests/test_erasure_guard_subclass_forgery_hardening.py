@@ -77,8 +77,12 @@ async def test_schema_already_exists_needs_plain_driver_code():
         raise FakeExc()
 
     graphiti = SimpleNamespace(driver=SimpleNamespace(execute_query=forbidden))
-    with pytest.raises(FakeExc):
+    # Driver errors are now wrapped clean (2026-12-16 raw-driver slice):
+    # the plain code survives for the AlreadyExists check, the raw
+    # exception/message (bolt URI, credentials) never propagates.
+    with pytest.raises(RuntimeError, match="query failed") as caught:
         await ensure_erasure_constraints(graphiti)
+    assert caught.value.code == "Neo.ClientError.Security.Forbidden"
 
     class ExistsExc(Exception):
         code = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists"

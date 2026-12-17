@@ -106,7 +106,8 @@ class _FakeClient:
 
     def __init__(self, uri, user, password):
         self.uri = uri
-        self._identity_digest = gc._identity_digest(uri, user, password)
+        self._identity_digest = gc._identity_digest(
+            uri, user, password, *gc._llm_identity_fields())
         self.closed = False
         _FakeClient.created.append(self)
 
