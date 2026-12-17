@@ -161,9 +161,14 @@ async def test_backoff_overflow_never_masks_rate_limit():
     with patch("core.rate_limit_retry.asyncio.sleep", fake_sleep), \
             patch("core.rate_limit_retry.random.random", return_value=0.0):
         with pytest.raises(GraphitiRateLimitError):
+            # Bounds stay inside the 10**12 hard ceiling added
+            # 2026-12-17 (1e308 is now an honest ValueError, covered
+            # in test_rate_limit_retry_baseexception_mapping_hardening);
+            # within the ceiling, huge backoff must still surface the
+            # rate limit, never OverflowError.
             await with_rate_limit_retry(
                 lambda: op(), op_name="x", max_attempts=100000,
-                base_sleep=1e-320, max_sleep=1e308, max_total_sleep=1e308)
+                base_sleep=1e12, max_sleep=1e12, max_total_sleep=1e12)
     assert op.call_count < 100000  # budget stopped it, not OverflowError
 
 

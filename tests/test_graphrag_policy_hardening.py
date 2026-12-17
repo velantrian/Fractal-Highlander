@@ -160,7 +160,10 @@ def test_totals_rejection_fails_before_any_mutation():
             raise RuntimeError("nope")
 
     result = Result()
-    with pytest.raises(RuntimeError):
+    # Caller setter exceptions surface clean (no foreign message, which
+    # could carry a secret), still before any mutation (2026-12-17).
+    with pytest.raises(TypeError) as caught:
         apply_mode_weights(result, plan_retrieval("hi", "local"))
+    assert "nope" not in str(caught.value)
     assert result.episodes == [{"uuid": "e1", "score": 0.9}]
     assert result.communities == [{"uuid": "c1", "score": 0.6}]
