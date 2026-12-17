@@ -85,10 +85,12 @@ def test_counters_and_retry_are_exact_and_capped():
         jid, owner_id="owner", counters={_KeyStr("hacked"): 7})
     assert not jobs.update_upload_job(
         jid, owner_id="owner", retry_in_seconds=10 ** 30)
+    assert not jobs.update_upload_job(
+        jid, owner_id="owner", counters={"added": 3})
     assert jobs.update_upload_job(
-        jid, owner_id="owner", counters={"added": 3}, retry_in_seconds=60)
+        jid, owner_id="owner", retry_in_seconds=60)
     job = jobs.get_upload_job(jid, owner_id="owner")
-    assert job["counters"] == {"added": 3} and job["retry_in_seconds"] == 60
+    assert "counters" not in job and job["retry_in_seconds"] == 60
 
 
 def test_warnings_and_message_cannot_be_forged_or_unbounded():

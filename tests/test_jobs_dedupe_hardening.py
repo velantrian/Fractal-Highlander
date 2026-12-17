@@ -56,7 +56,8 @@ def test_finish_verdict_cannot_be_overridden_or_crash():
     assert job["warnings"] == []
     assert job["processed_chunks"] == 0  # bool chunks not a counter
     jid2 = jobs.create_upload_job()
-    assert jobs.finish_upload_job(jid2, {"completeness": "complete", "chunks": 3})
+    assert jobs.finish_upload_job(jid2, {"completeness": "complete", "chunks": 3,
+                                  "added": 3, "skipped_existing": 0})
     assert jobs.get_upload_job(jid2)["stage"] == "done"
     assert jobs.get_upload_job(jid2)["processed_chunks"] == 3
 

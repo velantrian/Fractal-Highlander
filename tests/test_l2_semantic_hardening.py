@@ -23,9 +23,23 @@ class Driver:
 def _rec(uuid="comm-1", level=0, sources=(("ep-1", "Owner evidence"),)):
     return {
         "uuid": uuid,
+        "group_id": "personal",
         "level": level,
         "members": [
-            {"provenance": [{"uuid": u, "content": c} for u, c in sources]}
+            {
+                "uuid": "entity-1",
+                "group_id": "personal",
+                "tainted": False,
+                "provenance": [
+                    {
+                        "uuid": u,
+                        "group_id": "personal",
+                        "origin_class": "owner",
+                        "content": c,
+                    }
+                    for u, c in sources
+                ],
+            }
         ],
     }
 

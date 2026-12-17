@@ -47,10 +47,15 @@ async def test_mcp_cannot_claim_owner_origin(monkeypatch):
     upload = AsyncMock(return_value={"completeness": "complete"})
     monkeypatch.setattr(MemoryOps, "remember_text", remember)
     monkeypatch.setattr(server, "ingest_text_document", upload)
-    await server._tool_call("memory.remember", {"text": "agent text", "origin_class": "owner"})
-    await server._tool_call("memory.upload", {"text": "agent text", "origin_class": "owner"})
-    assert remember.await_args.kwargs["origin_class"] == "agent_derived"
-    assert upload.await_args.kwargs["origin_class"] == "agent_derived"
+    # origin_class is not a declared argument: the call is now refused
+    # outright (unknown arguments are never silently dropped), which is
+    # stronger than ignoring the claim and writing as agent_derived.
+    with pytest.raises(ValueError):
+        await server._tool_call("memory.remember", {"text": "agent text", "origin_class": "owner"})
+    with pytest.raises(ValueError):
+        await server._tool_call("memory.upload", {"text": "agent text", "origin_class": "owner"})
+    remember.assert_not_awaited()
+    upload.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -78,7 +83,8 @@ async def test_experience_queries_exclude_deleted_runs():
 
 
 @pytest.mark.parametrize("result,stage,completeness", [
-    ({"status": "ok", "completeness": "complete"}, "done", "complete"),
+    ({"status": "ok", "completeness": "complete", "chunks": 1,
+      "added": 1, "skipped_existing": 0}, "done", "complete"),
     ({"status": "ok", "completeness": "partial"}, "done_with_warnings", "partial"),
     ({"status": "ok", "completeness": "unconfirmed"}, "done_with_warnings", "unconfirmed"),
     ({"status": "error", "completeness": "failed"}, "error", "failed"),

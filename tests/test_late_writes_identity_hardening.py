@@ -82,7 +82,7 @@ async def test_contain_dirty_row_does_not_strand_later_rows(monkeypatch):
     seq = [
         [{"k": "bad key", "g": "personal", "r": 1, "u": "u-bad"},
          {"k": "k2", "g": "personal", "r": 1, "u": "u2"}],          # claims
-        [],                                                          # claim update
+        [{"k": "k2"}],                                               # claim update landed
         [{"id": "a1", "g": "personal", "r": 1, "u": "u3"}],          # chats
         [{"id": "a1"}],                                              # settle
     ]

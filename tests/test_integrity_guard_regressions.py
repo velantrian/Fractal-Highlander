@@ -33,7 +33,7 @@ class _ClaimDriver:
 def test_ingest_claim_unexpected_database_failure_propagates():
     driver = _ClaimDriver(RuntimeError("database unavailable"))
     graphiti = SimpleNamespace(driver=driver)
-    with pytest.raises(RuntimeError, match="database unavailable"):
+    with pytest.raises(RuntimeError, match="graph query failed"):  # sanitized: raw driver text must not leak
         asyncio.run(acquire_ingest_claim(graphiti, group_id="project", fingerprint="abc"))
 
 

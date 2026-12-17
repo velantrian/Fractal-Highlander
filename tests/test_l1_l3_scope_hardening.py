@@ -16,7 +16,7 @@ async def test_l3_get_is_group_scoped_and_created_inert(monkeypatch):
     async def execute_query(query, **kwargs):
         seen.update(kwargs)
         seen["query"] = query
-        return NS(records=[{"content": "профиль", "created_at": "2026\nFORGED " + "x" * 500}])
+        return NS(records=[{"content": "профиль", "created_at": "2026\nFORGED " + "x" * 500, "origin_class": "agent_derived", "authoritative_fact": False, "provenance_id": "prov-1"}])
 
     monkeypatch.setattr(l3, "resolve_group_id", lambda kind: "knowledge-group")
     out = await l3.get_l3_fractal_context(NS(driver=NS(execute_query=execute_query)), "Atlas")

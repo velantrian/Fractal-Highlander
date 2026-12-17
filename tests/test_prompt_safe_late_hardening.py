@@ -47,7 +47,7 @@ def test_entity_non_string_fields_and_alias_rejected():
     assert safe_entity({"uuid": " ", "name": "\n"}) is None
     good = {"uuid": "u1", "name": "Велан", "summary": 42, "extra": "drop me"}
     out = safe_entity(good)
-    assert out == {"uuid": "u1", "name": "Велан", "summary": "", "node_type": "Entity"}
+    assert out == {"uuid": "u1", "name": "Велан", "summary": "", "node_type": "Entity", "summary_invalid": True}
     assert out is not good
     out["name"] = "mutated"
     assert good["name"] == "Велан"
@@ -58,7 +58,7 @@ def test_edge_dict_form_and_field_types():
             "relationship_type": "KNOWS", "fact": 7}
     assert safe_edge(edge) == {
         "source_node_uuid": "a", "target_node_uuid": "b",
-        "relationship_type": "KNOWS", "fact": "",
+        "relationship_type": "KNOWS", "fact": "", "fact_invalid": True,
     }
     assert safe_edge({"source_node_uuid": "a", "target_node_uuid": "b",
                       "relationship_type": "  "}) is None
@@ -83,7 +83,7 @@ def test_filter_duplicate_uuid_conflict_keeps_first_and_counts_drop():
     assert [e["name"] for e in out["entities"]] == ["A", "C"]
     assert out["dropped_entities"] == 2
     assert len(out["edges"]) == 1 and out["dropped_edges"] == 1
-    assert out["status"] == "OK"
+    assert out["status"] == "PARTIAL"  # drops beside OK hid the loss
 
 
 def test_filter_malformed_containers_degrade_not_crash():

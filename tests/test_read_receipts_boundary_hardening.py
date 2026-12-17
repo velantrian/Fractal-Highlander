@@ -9,11 +9,18 @@ and skipped an EqStr summary; stored sources were parsed unbounded with
 duplicate JSON keys silently rewriting the attested type.
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
 
 from core import read_receipts as rr
+
+
+def _stamps():
+    now = datetime.now(timezone.utc)
+    return {"issued_at": (now - timedelta(seconds=60)).isoformat(),
+            "expires_at": (now + timedelta(seconds=3540)).isoformat()}
 
 
 class _Res:
@@ -109,7 +116,7 @@ def test_issue_negative_revision_subclass_attests_nothing():
 
 
 def test_verify_changed_text_with_lying_encode_is_refused():
-    row = {"u": "owner", "s": json.dumps([_source()]), "rev": 0, "expired": False}
+    row = {"u": "owner", "s": json.dumps([_source()]), "rev": 0, "expired": False, **_stamps()}
     # Stored text changed; its encode() lies back to the issued text.
     class LyingEncode(str):
         def encode(self, *a, **k):
@@ -133,20 +140,20 @@ def test_delivered_text_hostile_values_never_raise_or_skip():
     assert rr.delivered_text(_EqStr("real summary"), "content", "name") == "real summary"
     assert rr.delivered_text(Boom(), "content", "name") == ""
     assert rr.delivered_text(["a"], "content", "name") == ""
-    assert rr.delivered_text(0, "content", "name") == "0"  # Cypher pick kept
+    assert rr.delivered_text(0, "content", "name") == ""  # non-string pick never attests
 
 
 def test_stored_sources_duplicate_keys_and_padding_are_malformed():
     dup = ('[{"type":"Episodic","type":"Entity","uuid":"u1","group_id":"g1",'
            '"sha256":"' + "a" * 64 + '"}]')
-    row = {"u": "owner", "s": dup, "rev": 0, "expired": False}
+    row = {"u": "owner", "s": dup, "rev": 0, "expired": False, **_stamps()}
     with pytest.raises(rr.ReadReceiptRejected) as exc:
         asyncio.run(rr.verify_read_receipt(
             _verify_driver(row), user_id="owner", receipt_id="r1", source_ids=["u1"]))
     assert exc.value.code == "receipt_malformed"
 
     padded = json.dumps([{**_source(), "pad": "x" * 300_000}])
-    row = {"u": "owner", "s": padded, "rev": 0, "expired": False}
+    row = {"u": "owner", "s": padded, "rev": 0, "expired": False, **_stamps()}
     with pytest.raises(rr.ReadReceiptRejected) as exc:
         asyncio.run(rr.verify_read_receipt(
             _verify_driver(row), user_id="owner", receipt_id="r1", source_ids=["u1"]))
@@ -195,7 +202,7 @@ def test_checks_rejects_lying_sources_and_verify_rejects_endless_ids():
             while True:
                 yield "u1"
 
-    row = {"u": "owner", "s": json.dumps([_source()]), "rev": 0, "expired": False}
+    row = {"u": "owner", "s": json.dumps([_source()]), "rev": 0, "expired": False, **_stamps()}
     with pytest.raises(rr.ReadReceiptRejected) as exc:
         asyncio.run(rr.verify_read_receipt(
             _verify_driver(row), user_id="owner", receipt_id="r1",

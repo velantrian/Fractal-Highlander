@@ -7,7 +7,11 @@ cheap summary model to the expensive chat model.
 """
 import pytest
 
-from core.instance import get_instance_user_id, require_instance_user_id
+from core.instance import (
+    get_instance_user_id,
+    require_instance_user_id,
+    reset_instance_user_id,
+)
 from core.model_policy import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_SUMMARY_MODEL,
@@ -36,6 +40,7 @@ def test_owner_id_rejects_separators_space_and_homoglyphs(monkeypatch):
 def test_owner_id_pure_scripts_still_work(monkeypatch):
     monkeypatch.setenv("FRACTAL_USER_ID", "owner-1")
     assert require_instance_user_id("owner-1") == "owner-1"
+    reset_instance_user_id()  # owner is pinned per process; explicit seam
     monkeypatch.setenv("FRACTAL_USER_ID", "\u0432\u0435\u043b\u0430\u043d")
     assert get_instance_user_id() == "\u0432\u0435\u043b\u0430\u043d"
 

@@ -39,7 +39,10 @@ async def _run_doc(monkeypatch, summary):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("summary, expected", [
+    # Full counter set, mirroring knowledge.ingest's real summary: a
+    # counter-less "complete" is refused as unknown by design.
     ({"status": "ok", "chunks": 3, "added": 3, "skipped_existing": 0, "skipped_claim_held": 0,
+      "unconfirmed_existing": 0, "unconfirmed_writes": 0,
       "failed_chunks": 0, "degraded_chunks": 0, "completeness": "complete", "warnings": []}, "persisted"),
     ({"status": "ok", "chunks": 3, "added": 2, "skipped_existing": 0, "skipped_claim_held": 0,
       "failed_chunks": 1, "degraded_chunks": 0, "completeness": "partial",

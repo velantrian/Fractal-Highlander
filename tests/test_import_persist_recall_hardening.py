@@ -62,7 +62,7 @@ def test_apply_counts_and_warnings_are_type_checked(tmp_path, monkeypatch):
 
     out = asyncio.run(apply_import_plan(Memory(), _plan(tmp_path), apply=True))
     assert out["added"] == 0 and out["skipped"] == 0 and out["warnings"] == []
-    assert out["writes_performed"] is True and out["promotion_authorized"] is False
+    assert out["mode"] == "PARTIAL" and out["writes_performed"] is False and out["promotion_authorized"] is False
 
 
 def test_import_rejects_deep_nesting_nan_and_forged_source_type(tmp_path):

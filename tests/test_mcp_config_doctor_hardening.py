@@ -21,6 +21,8 @@ DIRTY = ["a\u202eb", "a\u200bb", "a\ud800b", "a\u2028b", "a\x7fb"]
 
 
 def _call(name, arguments, req_id=1):
+    # Lifecycle: tools/call only after initialize (no leaked session state).
+    asyncio.run(mcp.handle({"id": 0, "method": "initialize", "params": {}}))
     return asyncio.run(mcp.handle({
         "id": req_id, "method": "tools/call",
         "params": {"name": name, "arguments": arguments}}))
@@ -86,7 +88,7 @@ def test_config_rejects_lookalike_identifiers_and_dirty_secrets():
         LLMSettings(OPENAI_API_KEY="k" * 5000, _env_file=None)
     # Passphrase spaces stay legitimate; empty secret stays reportable.
     assert DatabaseSettings(
-        NEO4J_PASSWORD="two words", _env_file=None).neo4j_password == "two words"
+        NEO4J_PASSWORD="two words", _env_file=None).neo4j_password.get_secret_value() == "two words"
 
 
 def test_config_validate_rechecks_mutated_fields(monkeypatch):

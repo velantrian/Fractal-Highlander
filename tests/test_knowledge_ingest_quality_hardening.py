@@ -161,7 +161,12 @@ def test_quality_summary_counts_malformed_instead_of_inventing():
     assert summary == {
         "total_nodes": 3,
         "total_edges": 0,
-        "node_breakdown": {"Entity": 2, "Unknown": 1},
+        "deleted_nodes": 0,
+        "quarantined_nodes": 0,
+        "tombstone_nodes": 0,
+        "deleted_edges": 0,
+        "quarantined_edges": 0,
+        "node_breakdown": {"Entity+Person": 2, "Unknown": 1},
         "malformed_records": 8,
     }
     with pytest.raises(ValueError):

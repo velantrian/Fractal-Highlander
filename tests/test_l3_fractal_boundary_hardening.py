@@ -148,7 +148,7 @@ async def test_l3_getter_malformed_records_and_hostile_created(monkeypatch):
             raise RuntimeError("SECRET")
 
     async def hostile_created(query, **kwargs):
-        return NS(records=[{"content": "профиль", "created_at": Boom()}])
+        return NS(records=[{"content": "профиль", "created_at": Boom(), "origin_class": "agent_derived", "authoritative_fact": False, "provenance_id": "prov-1"}])
 
     out = await l3.get_l3_fractal_context(
         NS(driver=NS(execute_query=hostile_created)), "Atlas")

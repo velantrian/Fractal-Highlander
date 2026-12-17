@@ -10,7 +10,7 @@ from core.adaptive_answer import Route, route_plan
 class _Resp:
     def __init__(self, content="ok", choices=True):
         self.choices = (
-            [type("C", (), {"message": type("M", (), {"content": content})()})()]
+            [type("C", (), {"message": type("M", (), {"content": content})(), "finish_reason": "stop"})()]
             if choices else []
         )
 
@@ -78,7 +78,7 @@ async def test_summarize_input_is_bounded_and_validated():
     seen = {}
 
     async def capture(**kw):
-        seen["prompt"] = kw["messages"][0]["content"]
+        seen["prompt"] = kw["messages"][-1]["content"]
         return _Resp("- insight")
 
     out = await llm.llm_summarize(["x" * 100_000] * 5, client=_client(capture))

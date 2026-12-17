@@ -1,6 +1,7 @@
 """Read-receipt hardening: batched verify, strict stored-receipt parsing, honest issue."""
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -47,8 +48,15 @@ def _node(uuid, label, text, group="g", visible=True):
             "name": None, "visible": visible}
 
 
+def _stamps():
+    now = datetime.now(timezone.utc)
+    return {"issued_at": (now - timedelta(seconds=60)).isoformat(),
+            "expires_at": (now + timedelta(seconds=3540)).isoformat()}
+
+
 def _receipt(sources, rev=3, user="velan", expired=False):
-    return {"u": user, "s": json.dumps(sources), "rev": rev, "expired": expired}
+    return {"u": user, "s": json.dumps(sources), "rev": rev, "expired": expired,
+            **_stamps()}
 
 
 def _source(uuid, label="Entity", text=None, group="g"):
@@ -92,7 +100,7 @@ def test_verify_refuses_ambiguous_and_changed_sources_in_order():
     json.dumps([{**_source("x"), "type": "Edge"}]),                  # unknown label
 ])
 def test_malformed_stored_receipt_is_a_refusal_not_a_crash(raw):
-    driver = _Driver({"u": "velan", "s": raw, "rev": 1, "expired": False})
+    driver = _Driver({"u": "velan", "s": raw, "rev": 1, "expired": False, **_stamps()})
     with pytest.raises(rr.ReadReceiptRejected) as exc:
         asyncio.run(rr.verify_read_receipt(
             _G(driver), user_id="velan", receipt_id="r", source_ids=["x"]))
@@ -137,7 +145,9 @@ def test_delivered_text_mirrors_cypher_case():
     assert rr.delivered_text("", "c", "n") == "c"
     assert rr.delivered_text(None, None, "n") == "n"
     assert rr.delivered_text(None, None, None) == ""
-    assert rr.delivered_text(0, "c", "n") == "0"  # Cypher picks 0, it does not fall through
+    # Cypher picks 0 and 0 = '0' is false there, so a non-string pick can
+    # never pass the atomic re-check: refuse as changed, do not render it.
+    assert rr.delivered_text(0, "c", "n") == ""
 
 
 def test_checks_and_merge_ids_carry_each_source_once():

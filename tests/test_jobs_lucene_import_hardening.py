@@ -23,7 +23,7 @@ def test_jobs_registry_is_capped_terminal_first(monkeypatch):
     a = jobs.create_upload_job()
     b = jobs.create_upload_job()
     c = jobs.create_upload_job()
-    jobs.update_upload_job(b, stage="done")
+    jobs.finish_upload_job(b, {"completeness": "failed", "chunks": 0})
     d = jobs.create_upload_job()  # evicts terminal b, keeps active a/c
     assert jobs.get_job_count() == 3
     assert jobs.get_upload_job(b) is None
