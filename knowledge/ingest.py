@@ -39,6 +39,35 @@ from core.text_utils import fingerprint, is_mixed_script_identifier, split_into_
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 9/9 sites) escaped
+    # verbatim with its message -- breaking the "never raises"
+    # settlement/containment contract, aborting a failed chunk before
+    # erasure containment and unconfirmed-write counting, and losing
+    # the result of an ingest whose chunks were already written and
+    # finalized. Same guard as core.memory_ops/api.jobs. The logger
+    # call itself is sync with no await point, so no genuine
+    # cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults a hostile __class__ property, which can
+    # raise BaseException+secret verbatim (2026-12-17 probe, 42/53
+    # holes through every raw site in this module) or spoof a type
+    # it does not store -- a fake str reached the driver as episode
+    # content and a fake source_description routed as "personal".
+    # Classify by real type only; honest subclasses still count
+    # where the caller then reads through the base class.
+    return issubclass(type(value), types)
+
+
 MEMORY_TYPES = {"personal", "project", "knowledge", "experience"}
 
 # Heuristic bounds: a vector is an embedding (<= a few thousand dims), a
@@ -106,11 +135,11 @@ async def _bounded_settlement(coro, *, what: str):
         task.add_done_callback(_consume_settlement)
         if current is not None and current.cancelling() > cancelling_before:
             raise
-        logger.error("Ingest %s cancelled itself; outcome unconfirmed", what)
+        _safe_log("error", "Ingest %s cancelled itself; outcome unconfirmed", what)
         return None
     except Exception:  # noqa: BLE001 - settlement must not mask the original outcome
         task.add_done_callback(_consume_settlement)
-        logger.error("Ingest %s did not settle in budget; outcome unconfirmed", what)
+        _safe_log("error", "Ingest %s did not settle in budget; outcome unconfirmed", what)
         return None
 
 
@@ -211,12 +240,19 @@ def _bounded_records(result, limit: int = 3) -> list:
     no timeout could interrupt, and len()/truthiness on a generator
     crashed or attested a write that matched nothing.
     """
-    records = getattr(result, "records", None)
+    try:
+        records = getattr(result, "records", None)
+    except BaseException:  # noqa: BLE001 - hostile records property
+        return []
     if records is None:
         return []
     try:
         return list(itertools.islice(iter(records), limit))
-    except TypeError:
+    except BaseException:  # noqa: BLE001 - hostile/broken iterator
+        # Sync read with no await point: a records iterable raising
+        # KeyboardInterrupt/SystemExit+secret attests nothing, and
+        # [] is the fail-closed direction for every caller here
+        # (not confirmed / no duplicate / not found).
         return []
 
 
@@ -231,7 +267,7 @@ async def _resolve_episode_uuid(
     clean_uuid = _clean_optional_label(episode_uuid, "episode_uuid")
     if clean_uuid:
         return clean_uuid
-    if content is not None and not isinstance(content, str):
+    if content is not None and type(content) is not str:
         raise ValueError("invalid content")
     if not content:
         raise ValueError("episode_uuid or content is required")
@@ -284,12 +320,12 @@ async def episode_exists(
     not an automatic rewrite or a success receipt.
     """
     fp = _clean_label(fp, "fingerprint")
-    if not isinstance(content, str) or not content:
+    if type(content) is not str or not content:
         raise ValueError("invalid content")
     group_id = _clean_optional_label(group_id, "group_id")
     user_id = _clean_optional_label(user_id, "user_id")
     source_description = _clean_optional_label(source_description, "source_description")
-    if origin_class is not None and (not isinstance(origin_class, str) or origin_class not in VALID_ORIGIN_CLASSES):
+    if origin_class is not None and (type(origin_class) is not str or origin_class not in VALID_ORIGIN_CLASSES):
         raise ValueError("invalid origin_class")
     result = await _execute(graphiti,
         """
@@ -335,7 +371,7 @@ async def episode_exists(
     if len(records) == 1:
         try:
             confirmed = records[0]["confirmed"]
-        except Exception:
+        except BaseException:  # noqa: BLE001 - hostile record getitem
             confirmed = None
     if confirmed is True:
         return True
@@ -352,8 +388,12 @@ async def find_similar_episode(
     vector = _validate_vector(vector)
     if not vector:
         return None
-    if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
-            or not math.isfinite(threshold) or not -1.0 <= threshold <= 1.0):
+    # Exact int/float only (bool excluded by type): a float subclass
+    # with a lying __float__ reached the driver, and math.isfinite
+    # on a huge int raised raw OverflowError -- bound first.
+    if (type(threshold) not in (int, float)
+            or not -1.0 <= threshold <= 1.0
+            or not math.isfinite(threshold)):
         raise ValueError("invalid threshold")
     group_id = _clean_optional_label(group_id, "group_id")
     try:
@@ -375,14 +415,14 @@ async def find_similar_episode(
             group_id=group_id,
         )
     except Exception as exc:  # index may be absent in minimal deployments
-        logger.debug("Vector duplicate lookup unavailable: %s", safe_type_name(exc))
+        _safe_log("debug", "Vector duplicate lookup unavailable: %s", safe_type_name(exc))
         return None
     records = _bounded_records(result, 1)
     if not records:
         return None
     try:
         return _clean_label(records[0]["uuid"], "episode_uuid")
-    except (ValueError, KeyError, TypeError):
+    except BaseException:  # noqa: BLE001 - hostile record getitem
         return None  # a malformed stored uuid confirms no duplicate
 
 
@@ -548,11 +588,11 @@ def _route_key(value: str) -> str:
 
 def _infer_memory_type(text: str, source_description: str = "") -> str:
     """Heuristic routing only; an explicit memory_type always wins."""
-    if not isinstance(text, str):
+    if type(text) is not str:
         raise TypeError("text must be a string")
     if source_description is None:
         source_description = ""
-    if not isinstance(source_description, str):
+    if type(source_description) is not str:
         raise TypeError("source_description must be a string")
     text_lower = text.lower()
     # Token/stem routing: «личность» (personality) is not «личное» (personal),
@@ -630,7 +670,7 @@ async def remember_text(
     user_id: str | None = None,
     memory_type: str | None = None,
 ) -> dict:
-    if not isinstance(text, str):
+    if type(text) is not str:
         raise TypeError("text must be a string")
     source_description = _clean_label(source_description, "source_description")
     user_id = _clean_optional_label(user_id, "user_id")
@@ -674,7 +714,7 @@ async def _settle_unfinished_claim(graphiti, *, group_id: str, fingerprint: str,
                                        token=token, error_type=error_type)
         return "reconciliation"
     except Exception:  # noqa: BLE001 - settlement must not mask the original failure
-        logger.error("Failed to settle unfinished ingest claim")
+        _safe_log("error", "Failed to settle unfinished ingest claim")
         return "reconciliation" if write_started else "pending"
 
 
@@ -709,7 +749,7 @@ async def _contain_if_erased_meanwhile(graphiti, group_id: str, since_revision: 
             # Only the durable claim may hold it until the scope is verified.
             await reopen_for_unsettled_writes(graphiti)
     except Exception:  # noqa: BLE001
-        logger.error("Could not contain objects written during an erasure: group paused is not guaranteed")
+        _safe_log("error", "Could not contain objects written during an erasure: group paused is not guaranteed")
 
 
 async def _contain_stale_derivation(graphiti, episode_uuid: str) -> None:
@@ -718,7 +758,7 @@ async def _contain_stale_derivation(graphiti, episode_uuid: str) -> None:
         from core.erasure_guard import quarantine_unconfirmed_episode
         await quarantine_unconfirmed_episode(graphiti, episode_uuid)
     except Exception:  # noqa: BLE001
-        logger.error("Could not contain a derived episode whose source vanished")
+        _safe_log("error", "Could not contain a derived episode whose source vanished")
 
 
 async def ingest_text_document(
@@ -756,7 +796,7 @@ async def ingest_text_document(
     # Validate every boundary value before any claim, job update or Graphiti
     # call: a list user_id must not derive origin 'owner' from truthiness,
     # and a dirty group/source must not be written into the graph verbatim.
-    if not isinstance(text, str):
+    if type(text) is not str:
         raise TypeError("text must be a string")
     if len(text) > _MAX_TEXT_CHARS:
         raise ValueError("text too large")
@@ -771,28 +811,39 @@ async def ingest_text_document(
         user_id = _atomic_clean_id(user_id, "user_id")
     if group_id is not None:
         group_id = _atomic_clean_id(group_id, "group_id")
-    if origin_class is not None and (not isinstance(origin_class, str)
+    if origin_class is not None and (type(origin_class) is not str
                                      or origin_class not in VALID_ORIGIN_CLASSES):
         raise ValueError("invalid origin_class")
     if expected_revision is not None and (type(expected_revision) is not int
                                           or expected_revision < 0):
         raise ValueError("invalid expected_revision")
+    receipt_id = None
+    receipt_sources = None
     if read_receipt is not None:
-        _clean_label(getattr(read_receipt, "receipt_id", None), "receipt_id")
-        receipt_sources = getattr(read_receipt, "source_ids", None)
-        if isinstance(receipt_sources, (str, bytes, dict)) or not isinstance(
-                receipt_sources, (list, tuple)) or len(receipt_sources) > _MAX_RECEIPT_SOURCES:
+        # Capture once: a hostile receipt property raised
+        # BaseException+secret verbatim, and re-reading receipt_id /
+        # source_ids at verify time let a property swap the sources
+        # after validation. Exact list/tuple only: a list subclass
+        # with a lying __len__/__iter__ leaked or forged lineage.
+        try:
+            raw_receipt_id = getattr(read_receipt, "receipt_id", None)
+            raw_sources = getattr(read_receipt, "source_ids", None)
+        except BaseException:  # noqa: BLE001
+            raise ValueError("invalid read_receipt") from None
+        receipt_id = _clean_label(raw_receipt_id, "receipt_id")
+        if type(raw_sources) not in (list, tuple) \
+                or len(raw_sources) > _MAX_RECEIPT_SOURCES:
             raise ValueError("invalid read_receipt source_ids")
-        for source_id in receipt_sources:
-            _clean_label(source_id, "read_receipt source_id")
+        receipt_sources = [_clean_label(source_id, "read_receipt source_id")
+                           for source_id in raw_sources]
 
     cleaned = text.strip()
     if not cleaned:
         raise ValueError("text is empty")
     if read_receipt is not None:
         # refused as a whole, before any chunk is claimed or sent: ReadReceiptRejected is not swallowed per chunk
-        await verify_read_receipt(graphiti, user_id=user_id, receipt_id=read_receipt.receipt_id,
-                                  source_ids=list(read_receipt.source_ids))
+        await verify_read_receipt(graphiti, user_id=user_id, receipt_id=receipt_id,
+                                  source_ids=list(receipt_sources))
     if not group_id:
         group_id = _atomic_clean_id(
             get_config().memory.knowledge_group_id, "group_id")
@@ -898,8 +949,8 @@ async def ingest_text_document(
                     await require_group_writable(graphiti, group_id)       # re-check right before the call
                     previous = await live_previous_episode_uuids(graphiti, group_id, reference_time)
                     if read_receipt is not None:      # still before the attempt marker: a refusal here proves no write
-                        await verify_read_receipt(graphiti, user_id=user_id, receipt_id=read_receipt.receipt_id,
-                                                  source_ids=list(read_receipt.source_ids))
+                        await verify_read_receipt(graphiti, user_id=user_id, receipt_id=receipt_id,
+                                                  source_ids=list(receipt_sources))
                     await mark_ingest_claim_write_attempt(
                         graphiti, group_id=group_id, fingerprint=chunk_fp, token=claim_token,
                         read_receipt=read_receipt, user_id=user_id)
@@ -929,10 +980,15 @@ async def ingest_text_document(
                 op_name=f"add_episode:upload:{index}",
                 on_rate_limit=on_rate_limit,
             )
-            episode = getattr(episode_result, "episode", episode_result)
-            episode_uuid = (
-                episode.get("uuid") if isinstance(episode, dict) else getattr(episode, "uuid", None)
-            )
+            try:
+                episode = getattr(episode_result, "episode", episode_result)
+                episode_uuid = (
+                    dict.get(episode, "uuid") if _real_isinstance(episode, dict)
+                    else getattr(episode, "uuid", None)
+                )
+            except BaseException:  # noqa: BLE001 - hostile episode object
+                raise RuntimeError(
+                    "Graphiti add_episode returned a malformed episode UUID") from None
             if not episode_uuid:
                 raise RuntimeError("Graphiti add_episode returned no episode UUID")
             try:
@@ -996,7 +1052,7 @@ async def ingest_text_document(
                         group_id=group_id,
                     )
             except Exception as exc:  # embedding is retrieval enhancement, not ingest authority
-                logger.warning(
+                _safe_log("warning", 
                     "Embedding post-processing failed for chunk %d: %s",
                     index,
                     safe_type_name(exc),
@@ -1031,8 +1087,8 @@ async def ingest_text_document(
                     write_started=write_started, error_type=safe_type_name(exc)),
                     what="claim settlement") or (
                     "reconciliation" if write_started else "pending")
-            logger.error("Ingest chunk %d/%d failed: %s", index, total_chunks, safe_type_name(exc))
-            if isinstance(exc, ReadReceiptStale) and episode_uuid:
+            _safe_log("error", "Ingest chunk %d/%d failed: %s", index, total_chunks, safe_type_name(exc))
+            if _real_isinstance(exc, ReadReceiptStale) and episode_uuid:
                 await _bounded_settlement(
                     _contain_stale_derivation(graphiti, episode_uuid),
                     what="stale-derivation containment")
@@ -1066,7 +1122,7 @@ async def ingest_text_document(
 
     warnings.extend(errors)
 
-    logger.info(
+    _safe_log("info", 
         "Document ingest complete source=%r group=%s origin=%s added=%d skipped=%d total=%d elapsed=%.3fs",
         source_description,
         group_id,

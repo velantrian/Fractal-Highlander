@@ -53,6 +53,15 @@ def _is_variation_selector(ch: str) -> bool:
     return "\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef"
 
 
+def _real_isinstance(value: object, types: type | tuple[type, ...]) -> bool:
+    """isinstance by real type: a hostile ``__class__`` property must not
+    raise (verbatim, secret included) or spoof str/int/Path here -- a
+    spoofed Path was accepted and minted a ledger file named by the
+    object's repr (probed 2026-12-17). Honest subclasses still pass
+    and are read via the base class."""
+    return issubclass(type(value), types)
+
+
 def _plain(value: str) -> str:
     # A str subclass can lie in strip()/len() and forge a clean label or
     # an in-bounds note over different stored characters; rebuild from
@@ -61,7 +70,7 @@ def _plain(value: str) -> str:
 
 
 def _clean_label(value: object, field: str) -> str:
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise ValueError(f"{field} must be a string, got {safe_type_name(value)}")
     cleaned = unicodedata.normalize("NFC", _plain(value)).strip()
     if not cleaned:
@@ -105,9 +114,9 @@ class SqliteLabMeta:
     """
 
     def __init__(self, path: str | Path) -> None:
-        if not isinstance(path, (str, Path)):
+        if not _real_isinstance(path, (str, Path)):
             raise ValueError("database path must be a non-empty string or Path")
-        plain_path = _plain(path) if isinstance(path, str) else str(path)
+        plain_path = _plain(path) if _real_isinstance(path, str) else str(path)
         if not plain_path.strip():
             raise ValueError("database path must be a non-empty string or Path")
         if any(unicodedata.category(ch) == "Cs" for ch in plain_path):
@@ -184,7 +193,7 @@ class SqliteLabMeta:
         verbatim, bloating or corrupting the metadata ledger."""
         clean_backend = _clean_label(backend, "backend")
         clean_status = _clean_label(status, "status")
-        if not isinstance(note, str):
+        if not _real_isinstance(note, str):
             raise ValueError(f"note must be a string, got {safe_type_name(note)}")
         note = _plain(note)
         if len(note) > MAX_NOTE_CHARS:
@@ -208,7 +217,7 @@ class SqliteLabMeta:
             ).fetchall()
             for row in existing:
                 other = row[0]
-                if (isinstance(other, str) and other != clean
+                if (_real_isinstance(other, str) and other != clean
                         and skeleton_key(other) == skeleton_key(clean)):
                     raise ValueError(
                         f"{column} {clean!r} is a visual twin of existing {other!r}")
@@ -226,8 +235,11 @@ class SqliteLabMeta:
         Bounded: the previous unbounded ``fetchall`` loaded the whole ledger
         into memory however large it grew.
         """
-        if isinstance(limit, bool) or not isinstance(limit, int):
+        if _real_isinstance(limit, bool) or not _real_isinstance(limit, int):
             raise ValueError(f"limit must be an integer, got {safe_type_name(limit)}")
+        # Plain int from storage: an int subclass can lie in __le__/__index__
+        # and widen the bounded window past MAX_LIST_LIMIT.
+        limit = int.__int__(limit)
         if not 1 <= limit <= MAX_LIST_LIMIT:
             raise ValueError(f"limit must be within 1..{MAX_LIST_LIMIT}")
         self.ensure_schema()

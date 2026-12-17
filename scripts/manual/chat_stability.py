@@ -21,6 +21,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from _api_client import (  # noqa: E402
+    safe_stderr_print,
     safe_type_name,
     auth_headers, bounded_int, inert, owner_id, reply_len,
     require_real_memory_ack, validated_base,
@@ -134,25 +135,40 @@ def main() -> int:
     if args.output is not None and args.output.is_symlink():
         # Refuse before any request: the run writes to real memory,
         # so discovering an unwritable report afterwards is too late.
-        print("❌ --output is a symlink; refusing to follow it",
-              file=sys.stderr)
+        safe_stderr_print("❌ --output is a symlink; refusing to follow it")
         return 2
     try:
         code, report = asyncio.run(
             run(args.sequential, args.parallel, args.concurrent))
     except Exception as exc:  # noqa: BLE001
-        print(f"❌ {safe_type_name(exc)}: {inert(str(exc))}", file=sys.stderr)
+        safe_stderr_print(f"❌ {safe_type_name(exc)}")
         return 1
     if args.output is not None:
         try:
             _write_report(args.output, report)
         except OSError as exc:
-            print(f"❌ report not written: {safe_type_name(exc)}",
-                  file=sys.stderr)
+            safe_stderr_print(f"❌ report not written: {safe_type_name(exc)}")
             return 1
         print(f"📄 report: {inert(str(args.output))}")
     return code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

@@ -14,7 +14,7 @@ from core.driver_bounds import bounded_await  # noqa: E402
 from core.erasure_guard import visible_edge  # noqa: E402
 from core.graphiti_client import get_graphiti_client  # noqa: E402
 from core.memory_ops import MemoryOps  # noqa: E402
-from core.text_utils import safe_type_name
+from core.text_utils import safe_type_name, safe_stderr_print
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
@@ -82,6 +82,19 @@ async def test_live_linking() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(test_live_linking())
-    except Exception as exc:  # noqa: BLE001 - no traceback: may embed credentials
-        print(f"Error: {safe_type_name(exc)}", file=sys.stderr)
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
         raise SystemExit(1) from None

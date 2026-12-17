@@ -18,7 +18,9 @@ _SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
 
 def safe_type_name(value: object) -> str:
     try:
-        name = value.__name__ if isinstance(value, type) else type(value).__name__
+        # Real-type classification: hostile __class__ must not raise
+        # BaseException past this sanitiser (except Exception missed it).
+        name = value.__name__ if issubclass(type(value), type) else type(value).__name__
     except Exception:
         return "object"
     if type(name) is not str or not _SAFE_TYPE_NAME.fullmatch(name):

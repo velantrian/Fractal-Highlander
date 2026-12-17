@@ -13,10 +13,24 @@ from typing import Any
 _SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its secret at every unwrapped site in this
+    # module (safe_type_name, redact_text, _key_text, _redact_value;
+    # 2026-12-17 probe 29/32 leaked). Sync pure classification, no
+    # await point: a forged BaseException is just "not that type",
+    # an honest refusal. Same mirror as core/read_receipts.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 def safe_type_name(value) -> str:
     try:
-        name = value.__name__ if isinstance(value, type) else type(value).__name__
-    except Exception:
+        name = value.__name__ if _isinstance_safe(value, type) else type(value).__name__
+    except BaseException:
         return "object"
     if type(name) is not str or not _SAFE_TYPE_NAME.fullmatch(name):
         return "object"
@@ -491,14 +505,20 @@ def redact_text(text: str | None) -> str | None:
 def _redact_text(text: str | None, *, depth: int) -> str | None:
     if text is None:
         return None
-    if not isinstance(text, str):
+    if not _isinstance_safe(text, str):
         raise TypeError(f"redact_text expects str or None, got {safe_type_name(text)}")
     if depth > _MAX_TEXT_DEPTH:
         # Benign-assignment rescans nest (x=x=x=...): fail closed instead
         # of recursing to RecursionError.
         return REDACTED
     # Plain rebuild: a str subclass's lying methods never decide content.
-    text = "".join(text)
+    try:
+        text = "".join(text)
+    except BaseException:
+        # __class__ spoof: isinstance passed, stored content is not str.
+        raise TypeError(
+            f"redact_text expects str or None, got {safe_type_name(text)}"
+        ) from None
     redacted = PEM_RE.sub(REDACTED, text)
     if (":" in redacted or "=" in redacted or "->" in redacted
             or _SEPARATOR_TWIN_RE.search(redacted)
@@ -707,13 +727,18 @@ def _key_text(item_key: Any) -> str | None:
     decision: a key whose __str__ flips between calls, or a str subclass
     whose __str__ lies about its stored content, must not split them.
     """
-    if isinstance(item_key, str):
-        return "".join(item_key)
+    if _isinstance_safe(item_key, str):
+        try:
+            return "".join(item_key)
+        except BaseException:
+            return None
     if item_key is None or type(item_key) in (int, float, bool):
         return str(item_key)
     try:
         return str(item_key)
-    except Exception:
+    except BaseException:
+        # Hostile __str__ raising BaseException must not leak its
+        # secret through the redactor: unprintable key, fail closed.
         return None
 
 
@@ -742,7 +767,7 @@ def _redact_value(
         key_text = _key_text(key)
         if key_text is None or _is_sensitive_key(key_text):
             return REDACTED
-    if isinstance(value, dict):
+    if _isinstance_safe(value, dict):
         if id(value) in path:
             return CYCLE
         if depth >= _MAX_DEPTH:
@@ -751,7 +776,11 @@ def _redact_value(
         out: dict[str, Any] = {}
         # Base-class items: a dict subclass's lying items() must not
         # invent or hide entries relative to its stored content.
-        for index, (item_key, item_value) in enumerate(dict.items(value)):
+        try:
+            dict_items = dict.items(value)
+        except BaseException:
+            return REDACTED  # __class__ spoof, not a stored dict
+        for index, (item_key, item_value) in enumerate(dict_items):
             if index >= _MAX_ITEMS:
                 out[TRUNCATED] = TRUNCATED
                 break
@@ -773,32 +802,40 @@ def _redact_value(
                 budget=budget,
             )
         return out
-    if isinstance(value, (list, tuple)):
+    if _isinstance_safe(value, (list, tuple)):
         if id(value) in path:
             return CYCLE
         if depth >= _MAX_DEPTH:
             return TOO_DEEP
         inner = path | {id(value)}
         # Base-class slice: a subclass __getitem__ must not invent items.
-        base = list if isinstance(value, list) else tuple
-        items = base.__getitem__(value, slice(None, _MAX_ITEMS))
+        base = list if _isinstance_safe(value, list) else tuple
+        try:
+            items = base.__getitem__(value, slice(None, _MAX_ITEMS))
+            total_items = base.__len__(value)
+        except BaseException:
+            return REDACTED  # __class__ spoof, not a stored sequence
         out_list = [
             _redact_value(item, key=None, depth=depth + 1, path=inner,
                           budget=budget)
             for item in items
         ]
-        if base.__len__(value) > _MAX_ITEMS:
+        if total_items > _MAX_ITEMS:
             out_list.append(TRUNCATED)
         return out_list
-    if isinstance(value, (set, frozenset)):
+    if _isinstance_safe(value, (set, frozenset)):
         if id(value) in path:
             return CYCLE
         if depth >= _MAX_DEPTH:
             return TOO_DEEP
         inner = path | {id(value)}
-        base = frozenset if isinstance(value, frozenset) else set
+        base = frozenset if _isinstance_safe(value, frozenset) else set
+        try:
+            set_items = base.__iter__(value)
+        except BaseException:
+            return REDACTED  # __class__ spoof, not a stored set
         collected = []
-        for item in base.__iter__(value):
+        for item in set_items:
             if len(collected) >= _MAX_ITEMS:
                 collected.append(TRUNCATED)
                 break
@@ -807,15 +844,31 @@ def _redact_value(
                               budget=budget)
             )
         return base(collected)
-    if isinstance(value, (bytes, bytearray)):
-        raw = bytes(memoryview(value)) if isinstance(value, bytearray) else bytes(value)
+    if _isinstance_safe(value, (bytes, bytearray)):
+        try:
+            # bytes(spoof) would call hostile __bytes__; base-class
+            # extraction only, fail closed on a __class__ spoof.
+            raw = (bytes(memoryview(value))
+                   if _isinstance_safe(value, bytearray)
+                   else bytes.__getitem__(value, slice(None)))
+        except BaseException:
+            return REDACTED.encode("utf-8")
         redacted = redact_text(raw.decode("utf-8", errors="replace"))
         return redacted.encode("utf-8")
-    if isinstance(value, str):
-        return redact_text(value)
-    if isinstance(value, float):
-        plain = float.__float__(value)
+    if _isinstance_safe(value, str):
+        try:
+            return redact_text(value)
+        except BaseException:
+            return REDACTED  # __class__ spoof, not stored str
+    if _isinstance_safe(value, float):
+        try:
+            plain = float.__float__(value)
+        except BaseException:
+            return REDACTED
         return plain if math.isfinite(plain) else None
-    if type(value) is not int and isinstance(value, int) and not isinstance(value, bool):
-        return int.__int__(value)
+    if type(value) is not int and _isinstance_safe(value, int) and not _isinstance_safe(value, bool):
+        try:
+            return int.__int__(value)
+        except BaseException:
+            return REDACTED
     return value

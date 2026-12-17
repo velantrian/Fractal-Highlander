@@ -25,7 +25,7 @@ _FORMAT_MN = frozenset(
     + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
 # Mc viramas / musical stems: "sk-abc"+U+A9C0 was a twin credential.
 from core.driver_bounds import bounded_await
-from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name, safe_stderr_print
 
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
@@ -57,6 +57,26 @@ def _clean_env(value):
 from dotenv import load_dotenv
 load_dotenv()
 
+
+def _real_isinstance(value, types) -> bool:
+    # Raw isinstance() consults a hostile __class__ property: one
+    # raising KeyboardInterrupt/SystemExit/custom BaseException
+    # escaped check_openai verbatim with its secret message
+    # (2026-12-17 probe). Real type only, like _diagnostics.
+    return issubclass(type(value), types)
+
+
+def _embedding_dim(embedding):
+    """Real dimension or None: a list subclass __len__ forged 1536
+    over an empty list and attested a working embedding."""
+    if _real_isinstance(embedding, list):
+        dim = list.__len__(embedding)
+    elif _real_isinstance(embedding, tuple):
+        dim = tuple.__len__(embedding)
+    else:
+        return None
+    return dim if 1 <= dim <= 100_000 else None
+
 async def check_openai():
     """Проверка OpenAI API"""
     print("\n=== Проверка OpenAI API ===")
@@ -77,13 +97,25 @@ async def check_openai():
             client.embeddings.create(
                 input=["test"], model="text-embedding-3-small"),
             _TIMEOUT_S)
-        embedding = resp.data[0].embedding
-        if (not isinstance(embedding, (list, tuple))
-                or not 1 <= len(embedding) <= 100_000):
+        data = resp.data
+        if _real_isinstance(data, list):
+            item = list.__getitem__(data, 0)
+        elif _real_isinstance(data, tuple):
+            item = tuple.__getitem__(data, 0)
+        else:
             raise RuntimeError("unexpected embedding shape")
-        print(f"✓ OpenAI embeddings работают! Размерность: {len(embedding)}")
+        dim = _embedding_dim(item.embedding)
+        if dim is None:
+            raise RuntimeError("unexpected embedding shape")
+        print(f"✓ OpenAI embeddings работают! Размерность: {dim}")
         return True
-    except Exception as e:
+    except asyncio.CancelledError:
+        raise  # genuine outer cancellation (bounded_await contract)
+    except BaseException as e:  # noqa: BLE001 - forged KI/SE must fail closed
+        # except Exception let a hostile resp.data/embedding property
+        # raising KeyboardInterrupt/SystemExit/custom BaseException
+        # escape check_openai verbatim instead of returning False
+        # (2026-12-17 probe, secret in message).
         print(f"❌ Ошибка OpenAI: {safe_type_name(e)}")
         return False
 
@@ -114,7 +146,12 @@ async def check_neo4j():
         finally:
             await bounded_await(driver.close(), _TIMEOUT_S)
         return True
-    except Exception as e:
+    except asyncio.CancelledError:
+        raise  # genuine outer cancellation (bounded_await contract)
+    except BaseException as e:  # noqa: BLE001 - forged KI/SE must fail closed
+        # Same mirror as check_openai: sync driver.close() in the
+        # finally and record['test'] are provider/driver code; a
+        # forged BaseException escaped instead of returning False.
         print(f"❌ Ошибка Neo4j: {safe_type_name(e)}")
         return False
 
@@ -160,8 +197,15 @@ async def check_graphiti():
             ), _TIMEOUT_S)
         print("✓ Тестовый эпизод удалён")
         return True
-        
-    except Exception as e:
+
+    except asyncio.CancelledError:
+        raise  # genuine outer cancellation (bounded_await contract)
+    except BaseException as e:  # noqa: BLE001 - forged KI/SE must fail closed
+        # get_graphiti_client()/ensure_ready()/add_episode()/
+        # execute_query() are sync calls before bounded_await and
+        # graphiti.driver/episode are sync attribute reads: a forged
+        # BaseException escaped instead of returning False, and the
+        # diagnostic episode cleanup was skipped silently.
         print(f"❌ Ошибка Graphiti: {safe_type_name(e)}")  # no traceback: may embed credentials
         return False
 
@@ -196,4 +240,23 @@ async def main():
             print("  - Проверьте NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD в .env")
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

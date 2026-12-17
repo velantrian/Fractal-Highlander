@@ -19,6 +19,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _api_client import (  # noqa: E402
+    safe_stderr_print,
     safe_type_name,
     auth_headers, bounded_int, inert, owner_id, reply_len,
     require_real_memory_ack, validated_base,
@@ -42,7 +43,7 @@ async def run(size: int, chats: int, deadline_s: int) -> int:
         print(f"🏥 health status={health.status_code} "
               f"marker={inert(marker)} owner={inert(owner)} size={size}")
         if health.status_code != 200:
-            print("❌ server not healthy; not uploading", file=sys.stderr)
+            safe_stderr_print("❌ server not healthy; not uploading")
             return 1
 
         resp = await client.post(
@@ -51,11 +52,11 @@ async def run(size: int, chats: int, deadline_s: int) -> int:
             data={"source_description": marker, "memory_type": "knowledge",
                   "user_id": owner})
         if resp.status_code != 200:
-            print(f"❌ upload status={resp.status_code}", file=sys.stderr)
+            safe_stderr_print(f"❌ upload status={resp.status_code}")
             return 1
         job_id = resp.json().get("job_id") if isinstance(resp.json(), dict) else None
         if not isinstance(job_id, str) or not _JOB_ID.match(job_id):
-            print("❌ upload returned no usable job_id", file=sys.stderr)
+            safe_stderr_print("❌ upload returned no usable job_id")
             return 1
         print(f"⬆️ upload job={inert(job_id)}")
 
@@ -84,8 +85,8 @@ async def run(size: int, chats: int, deadline_s: int) -> int:
                 break
             await asyncio.sleep(1)
         else:
-            print(f"❌ job did not finish within {deadline_s}s "
-                  f"(last stage={inert(stage)})", file=sys.stderr)
+            safe_stderr_print(f"❌ job did not finish within {deadline_s}s "
+                  f"(last stage={inert(stage)})")
             return 1
 
     ok = stage == "done" and all(chat_ok)
@@ -108,9 +109,28 @@ def main() -> int:
     try:
         return asyncio.run(run(args.size, args.chats, args.deadline))
     except Exception as exc:  # noqa: BLE001
-        print(f"❌ {safe_type_name(exc)}: {inert(str(exc))}", file=sys.stderr)
+        safe_stderr_print(f"❌ {safe_type_name(exc)}: {inert(str(exc))}")
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

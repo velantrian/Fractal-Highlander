@@ -14,9 +14,25 @@ from core.text_utils import (
     is_mixed_script_identifier,
     MC_VIRAMA_GLYPHS,
     safe_type_name,
+    safe_stderr_print,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 20/20) escaped verbatim
+    # with its message, turning a finished build, the original driver
+    # error, a fail-closed query answer and a persisted profile into
+    # the logger's own exception. Same guard as core.memory_ops/
+    # api.jobs/knowledge.ingest. The logger call itself is sync with
+    # no await point, so no genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
 
 # L2 synthesis is allowed to read only these owner-controlled durable namespaces.
 # Callers may narrow this set, but may never expand it.
@@ -42,6 +58,36 @@ _MAX_CONTENT_SCAN = 65536
 _QUERY_TIMEOUT_SECONDS = 30.0
 
 
+def _real_isinstance(value, types) -> bool:
+    """isinstance by real type only; hostile __class__ never consulted.
+
+    A provider/caller object whose __class__ property raises
+    BaseException+secret escaped verbatim through raw isinstance at
+    every L2 surface (2026-12-17 probe, 23/41), and a spoofed
+    __class__ == str crashed base-class reads with raw TypeError.
+    Honest subclasses still pass and are read via the base class.
+    """
+    return issubclass(type(value), types)
+
+
+def _safe_getattr(obj, name: str):
+    """Attribute read that never lets caller/provider code speak.
+
+    A graphiti object whose ``driver``/``build_communities`` property
+    raises KeyboardInterrupt/SystemExit/RuntimeError escaped both L2
+    entry points verbatim with its secret message (2026-12-17 probe,
+    6/9) -- before bounded_await could convert it, because these reads
+    are synchronous and sit outside it. Sync surface, no await point,
+    so a raising attribute is simply absent: the context route then
+    fails closed as "driver not found" and the build route refuses
+    cleanly. Honest attributes are returned unchanged.
+    """
+    try:
+        return getattr(obj, name, None)
+    except BaseException:  # noqa: BLE001 - sync read, no await point
+        return None
+
+
 def _plain_capped(value, cap: int) -> str | None:
     """Plain str from stored characters; subclass hooks never speak.
 
@@ -49,7 +95,7 @@ def _plain_capped(value, cap: int) -> str | None:
     allow-list, and a forged entity name must not query another identity.
     Length is read via the base class before any copy.
     """
-    if not isinstance(value, str) or str.__len__(value) > cap:
+    if not _real_isinstance(value, str) or str.__len__(value) > cap:
         return None
     return str.__getitem__(value, slice(None))
 
@@ -119,10 +165,10 @@ async def _bounded_build(awaitable, timeout_seconds: float):
     """
     if timeout_seconds <= 3600.0:
         return await bounded_await(awaitable, timeout_seconds)
-    if isinstance(awaitable, asyncio.Future) and type(awaitable) not in (
+    if _real_isinstance(awaitable, asyncio.Future) and type(awaitable) not in (
             asyncio.Future, asyncio.Task):
         try:
-            if isinstance(awaitable, asyncio.Task):
+            if _real_isinstance(awaitable, asyncio.Task):
                 asyncio.Task.cancel(awaitable)
             else:
                 asyncio.Future.cancel(awaitable)
@@ -166,24 +212,43 @@ async def trigger_community_build(graphiti, *, timeout_seconds: float = 1800.0):
         or not 0 < timeout_seconds <= 86400
     ):
         raise ValueError("timeout_seconds must be finite and in (0, 86400]")
-    build = getattr(graphiti, "build_communities", None)
-    if not callable(build):
+    build = _safe_getattr(graphiti, "build_communities")
+    try:
+        build_callable = callable(build)
+    except BaseException:  # noqa: BLE001 - sync check, no await point
+        build_callable = False
+    if not build_callable:
         raise TypeError("graphiti.build_communities is required")
     if _build_lock.locked():
         raise RuntimeError("L2 community build already running")
     async with _build_lock:
         try:
-            logger.info("Starting L2 community build...")
+            _safe_log("info", "Starting L2 community build...")
             # bounded, not wait_for (2026-12-16 probe): a build
             # swallowing CancelledError attested forged completion
             # after the budget and held the single-flight lock.
-            await _bounded_build(build(), float(timeout_seconds))
-            logger.info("L2 community build completed.")
+            # The call itself is synchronous and sits before
+            # _bounded_build: build_communities raising before it
+            # returns an awaitable escaped verbatim with its secret
+            # (2026-12-17 probe, 4/6: KeyboardInterrupt/SystemExit/
+            # custom BaseException/RuntimeError), bypassing the
+            # conversion bounded_await owns on the awaitable path.
+            # Convert a sync raise to a plain RuntimeError (mirror
+            # layers/l3_fractal._execute) -- no await point has run,
+            # so no genuine cancellation is swallowed, and the
+            # single-flight lock is released by the async with.
+            try:
+                awaitable = build()
+            except BaseException:  # noqa: BLE001 - sync, no await point
+                raise RuntimeError(
+                    "L2 community build could not be started") from None
+            await _bounded_build(awaitable, float(timeout_seconds))
+            _safe_log("info", "L2 community build completed.")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             # Type only: provider/driver errors can embed credentials or URIs.
-            logger.error("Failed to build communities: %s", safe_type_name(exc))
+            _safe_log("error", "Failed to build communities: %s", safe_type_name(exc))
             raise
 
 
@@ -292,7 +357,7 @@ def _render_source(content: str) -> str:
     Head-bounded via the base class: a multi-megabyte field (or a str
     subclass with lying hooks) cannot stall rendering before the cap.
     """
-    if not isinstance(content, str):
+    if not _real_isinstance(content, str):
         return ""
     head = str.__getitem__(content, slice(0, _MAX_CONTENT_SCAN))
     flattened = " ".join(_CONTROL_RE.sub(" ", head).split())
@@ -340,9 +405,9 @@ def _normalize_allowed_groups(allowed_group_ids: Sequence[str] | None) -> list[s
     if allowed_group_ids is None:
         return list(DEFAULT_L2_GROUP_IDS)
 
-    if isinstance(allowed_group_ids, (str, bytes, dict)):
+    if _real_isinstance(allowed_group_ids, (str, bytes, dict)):
         raise ValueError("allowed_group_ids must be a collection of group names")
-    if isinstance(allowed_group_ids, (list, tuple)) and type(
+    if _real_isinstance(allowed_group_ids, (list, tuple)) and type(
         allowed_group_ids
     ) not in (list, tuple):
         raise ValueError("allowed_group_ids must be a collection of group names")
@@ -389,9 +454,9 @@ async def get_l2_semantic_context_with_sources(
     community is excluded from L2 instead of laundering the mixed provenance.
     """
     entity_name = _clean_entity_name(entity_name)
-    driver = getattr(graphiti, "driver", None)
+    driver = _safe_getattr(graphiti, "driver")
     if driver is None:
-        driver = getattr(graphiti, "_driver", None)
+        driver = _safe_getattr(graphiti, "_driver")
     if driver is None:
         return "Graphiti driver not found for L2 context.", []
 
@@ -469,12 +534,12 @@ async def get_l2_semantic_context_with_sources(
     except asyncio.CancelledError:
         raise  # outer cancellation is not "context unavailable"
     except Exception as exc:
-        logger.warning("L2 community query failed: %s", safe_type_name(exc))
+        _safe_log("warning", "L2 community query failed: %s", safe_type_name(exc))
         return "L2 Context: trusted community structure unavailable; rebuild/repair provenance and retry.", []
 
-    if records is None or isinstance(records, (str, bytes, dict)):
+    if records is None or _real_isinstance(records, (str, bytes, dict)):
         return None, []
-    if isinstance(records, (list, tuple)) and type(records) not in (list, tuple):
+    if _real_isinstance(records, (list, tuple)) and type(records) not in (list, tuple):
         return None, []
     try:
         records = iter(records)
@@ -491,10 +556,10 @@ async def get_l2_semantic_context_with_sources(
         # class. A real driver Record is not a dict and keeps its get(),
         # with every value exact-validated below.
         try:
-            if isinstance(obj, dict):
+            if _real_isinstance(obj, dict):
                 return dict.get(obj, key)
             return obj.get(key) if hasattr(obj, "get") else obj[key]
-        except Exception:
+        except BaseException:  # noqa: BLE001 - sync read, no await point
             return None
 
     # Bounded scans throughout: driver records/members/provenance are
@@ -545,7 +610,7 @@ async def get_l2_semantic_context_with_sources(
         rendered_keys: set[str] = set()
         trusted = True
         for member in members:
-            if not isinstance(member, dict):
+            if not _real_isinstance(member, dict):
                 trusted = False
                 break
             if _get(member, "tainted") is not False:
@@ -562,7 +627,7 @@ async def get_l2_semantic_context_with_sources(
                 trusted = False
                 break
             for item in provenance:
-                if not isinstance(item, dict):
+                if not _real_isinstance(item, dict):
                     trusted = False
                     break
                 if _plain_exact(_get(item, "origin_class")) != "owner":
@@ -665,4 +730,21 @@ if __name__ == "__main__":
     # identity's context. The operator names the entity explicitly.
     if len(sys.argv) != 2 or not sys.argv[1].strip():
         raise SystemExit("usage: python -m layers.l2_semantic <entity_name>")
-    asyncio.run(test_l2(sys.argv[1]))
+    try:
+        asyncio.run(test_l2(sys.argv[1]))
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

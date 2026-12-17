@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
 
 from neo4j import GraphDatabase  # noqa: E402
 
+from core.text_utils import safe_type_name, safe_stderr_print  # noqa: E402
 from tests.support.neo4j_isolation import (  # noqa: E402
     ENV_DATABASE,
     ENV_PASSWORD,
@@ -146,7 +147,7 @@ def test_environment(container: Container, run_id: str) -> dict[str, str]:
 
 def command_run(args: argparse.Namespace) -> int:
     if not args.command:
-        print("usage: test_neo4j.py run -- <command>", file=sys.stderr)
+        safe_stderr_print("usage: test_neo4j.py run -- <command>")
         return 2
     container = start_container("db")
     try:
@@ -197,14 +198,15 @@ def command_acceptance(args: argparse.Namespace) -> int:
 def command_provision(args: argparse.Namespace) -> int:
     missing = [name for name in (ENV_URI, ENV_USER, ENV_PASSWORD) if not os.environ.get(name)]
     if missing:
-        print(f"missing {', '.join(missing)}; NEO4J_* is never used", file=sys.stderr)
+        safe_stderr_print(f"missing {', '.join(missing)}; NEO4J_* is never used")
         return 2
     run_id = args.run_id or new_run_id()
     driver = GraphDatabase.driver(os.environ[ENV_URI], auth=(os.environ[ENV_USER], os.environ[ENV_PASSWORD]))
     try:
         provision_marker_sync(driver, run_id=run_id, database=os.environ.get(ENV_DATABASE) or "neo4j")
     except IsolationRejected as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        # IsolationRejected messages may embed the test URI; type only.
+        safe_stderr_print(f"refused: {safe_type_name(exc)}")
         return 3
     finally:
         driver.close()
@@ -232,4 +234,19 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None (argparse, command codes) is intentional; a
+        # string/object code would be printed verbatim by the
+        # interpreter -- a forged SystemExit(secret) must not leak.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - traceback may embed URI/password
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

@@ -1,4 +1,5 @@
 import asyncio
+import sys
 import unicodedata
 from collections import defaultdict
 
@@ -14,6 +15,8 @@ from core.text_utils import (
     MC_VIRAMA_GLYPHS,
     has_identifier_dot_lookalike,
     is_mixed_script_identifier,
+    safe_type_name,
+    safe_stderr_print,
 )
 
 
@@ -106,7 +109,12 @@ def _record_field(record, key):
     still exact-type validated by the caller). A lying/raising ``get``
     is a malformed row, never a crash or a forged value.
     """
-    if isinstance(record, dict):
+    # Classify by real type, not isinstance: a hostile __class__
+    # property leaked KeyboardInterrupt/SystemExit/custom BaseException
+    # with its secret verbatim, and a __class__=dict spoof crashed
+    # dict.get with a raw TypeError (probe 2026-12-17, HOLES=25/29).
+    # Honest dict subclasses still read through the base class.
+    if issubclass(type(record), dict):
         return dict.get(record, key)
     getter = getattr(record, "get", None)
     if not callable(getter):
@@ -118,7 +126,9 @@ def _record_field(record, key):
 
 
 def _clean_label(value) -> str | None:
-    if not isinstance(value, str):
+    # Real type, not isinstance: hostile __class__ leaked BaseException
+    # + secret, __class__=str spoof crashed str.__len__ raw (2026-12-17).
+    if not issubclass(type(value), str):
         return None
     # Rebuild through the base class: a str subclass with a lying
     # strip()/__len__ used to attest a label it does not contain.
@@ -202,7 +212,9 @@ def _state_field(record):
     driver Records through keys(), other record objects through a
     sentinel-default get; unprovable presence fails closed (present).
     """
-    if isinstance(record, dict):
+    # Real type, not isinstance (hostile __class__ / dict spoof, as in
+    # _record_field above); honest dict subclasses read via base class.
+    if issubclass(type(record), dict):
         return dict.__contains__(record, "state"), dict.get(record, "state")
     keys = getattr(record, "keys", None)
     if callable(keys):
@@ -405,4 +417,21 @@ async def check_graph_quality(return_data: bool = False):
 
 
 if __name__ == "__main__":
-    asyncio.run(check_graph_quality())
+    try:
+        asyncio.run(check_graph_quality())
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

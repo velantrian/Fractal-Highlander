@@ -23,16 +23,25 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _diagnostics import inert, owner_id, safe_type_name  # noqa: E402,F401  (re-exported)
+from _diagnostics import inert, owner_id, safe_stderr_print, safe_type_name  # noqa: E402,F401  (re-exported)
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_BASE = "http://127.0.0.1:8000"
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults __class__: a hostile property escaped with
+    # the caller's secret (or KeyboardInterrupt/SystemExit), and a
+    # __class__=str/dict spoof crashed the unbound base reads below
+    # with a raw TypeError. type() never consults __class__; honest
+    # subclasses still pass and are read through the base class.
+    return issubclass(type(value), types)
+
+
 def _plain(value, field: str) -> str:
     # Read stored characters through the base class: a str subclass
     # overriding strip() attested an evil stored value as loopback/clean.
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise RuntimeError(f"{field} must be a string")
     return str.__getitem__(value, slice(None))
 
@@ -105,11 +114,9 @@ def require_real_memory_ack(allowed: bool, what: str) -> None:
     # Exact True only: the truthy string "false" (an env/argparse
     # accident) passed this gate and wrote into real memory.
     if allowed is not True:
-        print(
-            f"Refusing to run: {inert(what)} writes into the owner's "
+        safe_stderr_print(f"Refusing to run: {inert(what)} writes into the owner's "
             "real memory. Re-run with --allow-real-memory if that is "
-            "intended.",
-            file=sys.stderr)
+            "intended.")
         raise SystemExit(2)
 
 
@@ -119,7 +126,7 @@ def bounded_int(value: str, *, lo: int, hi: int, name: str) -> int:
         raise ValueError(f"{name} must be an integer {lo}..{hi}")
     # ASCII digits only, capped: int() also accepts "5_0", non-ASCII
     # digits and 100k-digit strings -- none is an operator count.
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise ValueError(f"{name} must be an integer {lo}..{hi}")
     text = str.__getitem__(value, slice(None)).strip()
     if not text or len(text) > 18 or not text.isascii() \
@@ -133,10 +140,10 @@ def bounded_int(value: str, *, lo: int, hi: int, name: str) -> int:
 
 def reply_len(payload: object) -> int:
     """Length of a chat reply without printing the reply itself."""
-    if isinstance(payload, dict):
+    if _real_isinstance(payload, dict):
         # Base-class get/len: a dict subclass get() lie crashed here,
         # a str subclass __len__ lie attested 999999 reply chars.
         reply = dict.get(payload, "reply")
-        if isinstance(reply, str):
+        if _real_isinstance(reply, str):
             return str.__len__(reply)
     return 0

@@ -25,6 +25,27 @@ _UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f"
                      r"\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ud800-\udfff]")
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults __class__: a hostile property raised
+    # RuntimeError/KeyboardInterrupt/SystemExit (secret in message)
+    # out of inert/bounded, and a spoofed __class__=str/dict/list
+    # crashed the unbound base reads with raw TypeError. Classify by
+    # real type only; honest subclasses still pass and are read
+    # through the base class, spoofs attest nothing.
+    return issubclass(type(value), types)
+
+
+def _class_claim_is_real(value) -> bool:
+    # Generic-stream arm guard (mirror core/provenance): an object
+    # claiming a foreign __class__ while inventing rows via __iter__
+    # must not attest forged diagnostic records. Honest iterables
+    # (claim == real type) are unchanged.
+    try:
+        return value.__class__ is type(value)
+    except BaseException:  # noqa: BLE001 - raising claim attests nothing
+        return False
+
+
 def _cap(value, field: str, ceiling: int) -> int:
     # Exact plain int: an int subclass overriding __le__/__ge__ attested
     # 10**9 as within the ceiling, defeating every bounded scan below
@@ -45,7 +66,8 @@ _FORMAT_MN = frozenset(
 # Mc viramas / musical stems render as nothing after a base letter,
 # unlike visible Mc vowel signs: "personal"+U+A9C0 minted a twin
 # report line and a twin env credential beside the honest spelling.
-from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+from core.text_utils import (  # noqa: F401  (safe_stderr_print re-exported)
+    MC_VIRAMA_GLYPHS, safe_stderr_print, safe_type_name)
 
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
@@ -76,19 +98,19 @@ def inert(value, *, max_len: int = 200) -> str:
     max_len = _cap(max_len, "max_len", 10_000)
     if value is None:
         return "?"
-    if isinstance(value, bool):
+    if _real_isinstance(value, bool):
         return "True" if value else "False"
-    if isinstance(value, int):
+    if _real_isinstance(value, int):
         # Base-class rendering: an int subclass __str__ forged log lines;
         # a huge int must not be digit-expanded whole either.
         if int.bit_length(value) > 4096:
             return "?"
         return int.__str__(value)
-    if isinstance(value, float):
+    if _real_isinstance(value, float):
         if not math.isfinite(float.__float__(value)):
             return "?"
         return float.__str__(value)
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         value = safe_type_name(value)
     else:
         value = _plain_str(value)
@@ -121,7 +143,7 @@ def bounded(value, *, max_items: int = 20, depth: int = 0):
         raise ValueError("depth must be a non-negative int")
     if depth > 4:
         return "…"
-    if isinstance(value, dict):
+    if _real_isinstance(value, dict):
         # islice, not list(...): materialising a huge record to print 20
         # items defeats the cap. Duplicate inert keys are disambiguated
         # instead of silently overwriting an earlier field.
@@ -139,24 +161,24 @@ def bounded(value, *, max_items: int = 20, depth: int = 0):
         if dict.__len__(value) > max_items:
             out["…"] = f"+{dict.__len__(value) - max_items} more"
         return out
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if _real_isinstance(value, (list, tuple, set, frozenset)):
         # Base-class iteration/len for the same subclass-lie reason.
         base = next(b for b in (list, tuple, set, frozenset)
-                    if isinstance(value, b))
+                    if _real_isinstance(value, b))
         out = [bounded(v, max_items=max_items, depth=depth + 1)
                for v in itertools.islice(base.__iter__(value), max_items)]
         if base.__len__(value) > max_items:
             out.append(f"+{base.__len__(value) - max_items} more")
         return out
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         return inert(value)
     if value is None or type(value) is bool:
         return value
-    if isinstance(value, int):
+    if _real_isinstance(value, int):
         if int.bit_length(value) > 4096:
             return "?"
         return int.__int__(value)
-    if isinstance(value, float):
+    if _real_isinstance(value, float):
         plain = float.__float__(value)
         return plain if math.isfinite(plain) else "?"
     return inert(value)
@@ -166,7 +188,7 @@ def print_records(records, *, max_rows: int = 100) -> None:
     max_rows = _cap(max_rows, "max_rows", 10_000)
     if records is None:
         rows = []
-    elif isinstance(records, (str, bytes, dict)):
+    elif _real_isinstance(records, (str, bytes, dict)) or not _class_claim_is_real(records):
         raise TypeError("records must be an iterable of records")
     else:
         # Bounded scan: list(records) on an endless driver iterator hangs.
@@ -257,10 +279,10 @@ def bounded_rows(records, cap: int):
     script, and truncation is said out loud, never silent.
     """
     cap = _cap(cap, "cap", 10_000)
-    if records is None or isinstance(records, (str, bytes, dict)):
+    if records is None or _real_isinstance(records, (str, bytes, dict)) or not _class_claim_is_real(records):
         return [], False
-    if isinstance(records, (list, tuple)):
-        base = list if isinstance(records, list) else tuple
+    if _real_isinstance(records, (list, tuple)):
+        base = list if _real_isinstance(records, list) else tuple
         rows = list(base.__getitem__(records, slice(cap + 1)))
     else:
         try:
@@ -353,3 +375,61 @@ def owner_id() -> str:
     from core.instance import get_instance_user_id
 
     return get_instance_user_id()
+
+
+def record_value(record, key):
+    """One field of a driver record, or None; never raises.
+
+    Dict/list/tuple subclasses are read through the base class, so a
+    forged __getitem__ cannot attest a label/count the stored row does
+    not hold. Other record types (the real neo4j Record) keep their
+    subscript API, but a raising subscript attests nothing instead of
+    escaping with its message. Classification is by real type:
+    isinstance would consult a hostile __class__.
+    """
+    if _real_isinstance(record, dict):
+        return dict.get(record, key)
+    if _real_isinstance(record, (list, tuple)):
+        base = list if _real_isinstance(record, list) else tuple
+        if type(key) is int and -base.__len__(record) <= key < base.__len__(record):
+            return base.__getitem__(record, key)
+        return None
+    try:
+        return record[key]
+    except BaseException:  # noqa: BLE001 - raising row attests nothing
+        return None
+
+
+def first_label(labels):
+    """First label of a real list/tuple via base-class reads, else '?'."""
+    if _real_isinstance(labels, (list, tuple)):
+        base = list if _real_isinstance(labels, list) else tuple
+        if base.__len__(labels):
+            return base.__getitem__(labels, 0)
+    return "?"
+
+
+def real_sequence(value):
+    """The value if it is a real list/tuple, else [] (no __class__ read)."""
+    return value if _real_isinstance(value, (list, tuple)) else []
+
+
+def safe_attr(obj, name: str):
+    """Sync attribute read that attests None instead of escaping.
+
+    No await point, so no genuine cancellation is swallowed: a raising
+    property on a driver/client object is simply absent.
+    """
+    try:
+        return getattr(obj, name)
+    except BaseException:  # noqa: BLE001 - raising attribute = absent
+        return None
+
+
+def safe_close(driver) -> None:
+    """Close a diagnostic driver; a hostile close must not replace the
+    report (or the original error) with its own exception."""
+    try:
+        driver.close()
+    except BaseException:  # noqa: BLE001 - cleanup attests nothing
+        pass

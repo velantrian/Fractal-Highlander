@@ -22,6 +22,16 @@ from core.text_utils import (
 
 _LUCENE_SPECIALS = set('+-=&|><!(){}[]^"~*?:\\/')
 
+
+def _real_isinstance(value, types) -> bool:
+    """isinstance without consulting a hostile __class__ property:
+    a raising __class__ leaked its secret verbatim through every
+    gate below, and a spoofed __class__ == str/dict crashed the
+    unbound base-class reads with a raw descriptor TypeError
+    (probed 2026-12-17). Classification by real type only; honest
+    subclasses still pass and are read via the base class."""
+    return issubclass(type(value), types)
+
 # Bounds: the Cypher LIMIT is at most 50, so examining more rows than this
 # only serves a malformed/endless driver result. Query/text scans are
 # head-bounded so a multi-megabyte value cannot stall the fast route
@@ -140,7 +150,7 @@ def _plain_head(value, cap: int) -> str | None:
     """Plain-str head of a (possibly lying) str subclass, bounded: a
     subclass __len__/__eq__/strip must not attest a different string
     than the one stored. Base-class slicing reads the real buffer."""
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return None
     return str.__getitem__(value, slice(0, cap + 1))
 
@@ -252,7 +262,7 @@ def _fold(value, cap: int = 512) -> str | None:
     cap applies, and a core still over the cap yields _FOLD_OVERLONG
     (equal to no protected label), never a fail-open None.
     """
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return None
     if str.__len__(value) > 4096:
         # Oversized label field (name/source/group of a hostile row):
@@ -357,7 +367,7 @@ def _snapshot_record(record) -> dict | None:
     __module__ = "neo4j.evil" is not the driver's class) and converted
     by its own data(). Anything else is a malformed row.
     """
-    if isinstance(record, dict):
+    if _real_isinstance(record, dict):
         source = record
     else:
         module = sys.modules.get("neo4j._data")
@@ -432,7 +442,7 @@ async def _search_knowledge_status(graphiti, query: str, *, limit: int, group_id
     # float limits and a list group_id reached Cypher verbatim.
     if query is None:
         return [], [], True
-    if not isinstance(query, str):
+    if not _real_isinstance(query, str):
         raise TypeError("query must be a string")
     if type(limit) is not int:
         raise TypeError("limit must be an integer")
@@ -518,18 +528,18 @@ async def _search_knowledge_status(graphiti, query: str, *, limit: int, group_id
         records = getattr(result, "records", None)
     except Exception:
         records = None
-    if isinstance(records, (str, bytes, dict)) or records is None:
+    if _real_isinstance(records, (str, bytes, dict)) or records is None:
         records = []
         complete = False  # malformed driver result is not "no rows"
     try:
         # Base-class iterators: a list/tuple/set subclass __iter__
         # invented a row that was never in its storage. Plain
         # generators keep the trusted-iterator behaviour.
-        if isinstance(records, list):
+        if _real_isinstance(records, list):
             iterator = list.__iter__(records)
-        elif isinstance(records, tuple):
+        elif _real_isinstance(records, tuple):
             iterator = tuple.__iter__(records)
-        elif isinstance(records, (set, frozenset)):
+        elif _real_isinstance(records, (set, frozenset)):
             iterator = set.__iter__(records)
         else:
             iterator = iter(records)
@@ -737,10 +747,10 @@ def _row_to_item(record, *, requested_group_id, experience_group_id, seen_identi
     }
     receipt_entry = None
     verify_pick = next(
-        (v for v in fields if v is not None and not (isinstance(v, str) and _plain_head(v, 0) == "")),
+        (v for v in fields if v is not None and not (_real_isinstance(v, str) and _plain_head(v, 0) == "")),
         None,
     )
-    plain_pick = _plain_head(verify_pick, MAX_RECEIPT_TEXT) if isinstance(verify_pick, str) else None
+    plain_pick = _plain_head(verify_pick, MAX_RECEIPT_TEXT) if _real_isinstance(verify_pick, str) else None
     plain_text = (
         str.__getitem__(text, slice(None))
         if text_len <= MAX_RECEIPT_TEXT else None

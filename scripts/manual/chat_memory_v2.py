@@ -17,6 +17,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from _api_client import (  # noqa: E402
+    safe_stderr_print,
     safe_type_name,
     auth_headers, bounded_int, inert, owner_id, reply_len,
     require_real_memory_ack, validated_base,
@@ -103,9 +104,26 @@ def main() -> int:
     try:
         return asyncio.run(run(args.turns))
     except RuntimeError as exc:
-        print(f"❌ {inert(str(exc))}", file=sys.stderr)
+        safe_stderr_print(f"❌ {safe_type_name(exc)}")
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _diagnostics import inert, print_records  # noqa: E402
+from _diagnostics import inert, print_records, safe_attr  # noqa: E402
 from core.driver_bounds import bounded_await  # noqa: E402
 from core.migrations import _split_cypher  # noqa: E402
 
@@ -85,7 +85,7 @@ def _outside_literals(stmt: str) -> str:
     return "".join(out)
 
 
-from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name, safe_stderr_print
 
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
@@ -202,21 +202,47 @@ async def main() -> None:
 
     statements = _load_statements(
         Path(__file__).resolve().parent / "audit_group_ids.cypher")
-    graphiti = await bounded_await(
-        get_graphiti_client().ensure_ready(), _TIMEOUT_S)
-    driver = graphiti.driver
+    try:
+        pending = get_graphiti_client().ensure_ready()
+    except BaseException:  # noqa: BLE001 - sync raise before bounded_await
+        raise RuntimeError("graph client could not be started") from None
+    graphiti = await bounded_await(pending, _TIMEOUT_S)
+    driver = safe_attr(graphiti, "driver")
+    if driver is None:
+        raise RuntimeError("graph driver is not available")
     for i, stmt in enumerate(statements, start=1):
         head = inert(stmt.splitlines()[0] if stmt.splitlines() else "", max_len=90)
         print(f"\n=== [{i}/{len(statements)}] {head} ===")
         # bounded_await, not wait_for (2026-12-16 probe): forged/late
         # audit rows must not be attested; abandoned call discarded.
-        res = await bounded_await(driver.execute_query(stmt), _TIMEOUT_S)
-        print_records(getattr(res, "records", None) or [])
+        try:
+            pending = driver.execute_query(stmt)
+        except BaseException:  # noqa: BLE001 - sync raise before bounded_await
+            raise RuntimeError("graph query could not be started") from None
+        res = await bounded_await(pending, _TIMEOUT_S)
+        # safe_attr + print_records(None): no getattr property raise and
+        # no `or []` __bool__ on a forged records list.
+        print_records(safe_attr(res, "records"))
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except Exception as exc:  # noqa: BLE001 - no traceback: may embed credentials
-        print(f"Error: {safe_type_name(exc)}", file=sys.stderr)
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass a forged
+        # driver/record raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
         raise SystemExit(1) from None

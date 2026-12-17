@@ -22,6 +22,7 @@ from neo4j import AsyncGraphDatabase, RoutingControl  # noqa: E402
 
 from core.driver_bounds import bounded_await  # noqa: E402
 from core.erasure_dry_run import dry_run  # noqa: E402
+from core.text_utils import safe_type_name, safe_stderr_print  # noqa: E402
 
 
 class _Result:
@@ -58,6 +59,17 @@ from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
 
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
+def _real_isinstance(value, types) -> bool:
+    # Real type only: isinstance() consults a hostile __class__
+    # property, which escaped RuntimeError/KeyboardInterrupt/
+    # SystemExit with a secret verbatim, and a __class__=str/dict/
+    # list spoof crashed the unbound base-class reads below with a
+    # raw TypeError (2026-12-17 probe, scripts mirror of the core
+    # erasure_dry_run fix). Honest subclasses still pass and are
+    # read through the base class; spoofs attest nothing.
+    return issubclass(type(value), types)
+
+
 def _safe_jsonable(value, depth: int = 0):
     """Exact-plain JSON copy; anything else becomes a type placeholder.
 
@@ -70,7 +82,7 @@ def _safe_jsonable(value, depth: int = 0):
     """
     if value is None or type(value) is bool:
         return value
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         return str.__getitem__(value, slice(0, 100_000))
     if type(value) is int:
         return value if abs(value) <= 10**18 else f"<{safe_type_name(value)}>"
@@ -78,22 +90,22 @@ def _safe_jsonable(value, depth: int = 0):
         return value if value == value and abs(value) != float("inf") else None
     if depth >= 8:
         return f"<{safe_type_name(value)}>"
-    if isinstance(value, dict):
+    if _real_isinstance(value, dict):
         out = {}
         for key, item in list(dict.items(value))[:1000]:
-            if isinstance(key, str):
+            if _real_isinstance(key, str):
                 out[str.__getitem__(key, slice(0, 512))] = \
                     _safe_jsonable(item, depth + 1)
         return out
-    if isinstance(value, (list, tuple)):
-        base = list if isinstance(value, list) else tuple
+    if _real_isinstance(value, (list, tuple)):
+        base = list if _real_isinstance(value, list) else tuple
         return [_safe_jsonable(item, depth + 1)
                 for item in base.__getitem__(value, slice(0, 1000))]
     return f"<{safe_type_name(value)}>"
 
 
 def _inert(value, cap: int = 200) -> str:
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         # Plain rebuild: a str subclass __getitem__ once returned a
         # forged payload instead of the stored characters.
         text = str.__getitem__(value, slice(0, cap * 4))
@@ -121,15 +133,15 @@ def _count(value) -> str:
 def _get(mapping, key):
     """Base-class dict read; a dict subclass .get/__getitem__ once
     forged every report field it was asked for."""
-    return dict.get(mapping, key) if isinstance(mapping, dict) else None
+    return dict.get(mapping, key) if _real_isinstance(mapping, dict) else None
 
 
 def render(report: dict) -> str:
-    if not isinstance(report, dict):
+    if not _real_isinstance(report, dict):
         raise TypeError("report must be a dict")
     r = _get(report, "reasons")
     objects = _get(report, "legacy_flagged_objects")
-    if isinstance(objects, list):
+    if _real_isinstance(objects, list):
         # Base-class snapshot: a list subclass __getitem__/__len__
         # must not invent or hide flagged objects.
         total_objects = list.__len__(objects)
@@ -138,7 +150,7 @@ def render(report: dict) -> str:
         total_objects, shown = 0, []
     summary = ", ".join(
         f"{_inert(_get(x, 'label'))}/{_inert(_get(x, 'grp'))}={_count(_get(x, 'n'))}"
-        for x in shown if isinstance(x, dict)
+        for x in shown if _real_isinstance(x, dict)
     ) or "none"
     if total_objects > len(shown):
         summary += f", … (+{total_objects - len(shown)} more)"
@@ -166,7 +178,7 @@ def render(report: dict) -> str:
 async def main(as_json: bool, details: bool) -> int:
     uri, user, password = os.environ.get("NEO4J_URI"), os.environ.get("NEO4J_USER"), os.environ.get("NEO4J_PASSWORD")
     if not (uri and user and password):
-        print("NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD are required (read-only access is enough)", file=sys.stderr)
+        safe_stderr_print("NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD are required (read-only access is enough)")
         return 2
     driver = AsyncGraphDatabase.driver(uri, auth=(user, password))
     try:
@@ -182,8 +194,27 @@ async def main(as_json: bool, details: bool) -> int:
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--details", action="store_true", help="also list the objects (uuid, group, label; no content)")
-    args = ap.parse_args()
-    raise SystemExit(asyncio.run(main(args.json or args.details, args.details)))
+    try:
+        ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+        ap.add_argument("--json", action="store_true")
+        ap.add_argument("--details", action="store_true", help="also list the objects (uuid, group, label; no content)")
+        args = ap.parse_args()
+        raise SystemExit(asyncio.run(main(args.json or args.details, args.details)))
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

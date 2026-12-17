@@ -7,16 +7,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _diagnostics import (bounded_rows, count_text, inert,  # noqa: E402
                           neo4j_driver_from_env, read_session,
-                          run_read_query, safe_count)
+                          real_sequence, record_value, run_read_query,
+                          safe_close, safe_count)
 from core.erasure_guard import visible_edge, visible_node  # noqa: E402
-from core.text_utils import safe_type_name
+from core.text_utils import safe_type_name, safe_stderr_print
 
 
 def _count(session, query: str):
     """Exact count or None: bool/float/str/negative/huge driver values
     must not attest a graph size, and a missing row is unknown, not 0."""
     record = run_read_query(session, query).single()
-    return safe_count(record[0]) if record is not None else None
+    return safe_count(record_value(record, 0)) if record is not None else None
 
 
 def run_health_check() -> None:
@@ -67,15 +68,15 @@ def run_health_check() -> None:
             if truncated:
                 print("… more rows (not printed, showing first 5)")
             for record in rows:
-                raw_groups = record["connected_groups"]
+                raw_groups = record_value(record, "connected_groups")
                 # Only a real list counts (a string would join its
                 # characters as group names), capped at the query's 20.
-                group_rows, _ = bounded_rows(
-                    raw_groups if isinstance(raw_groups, (list, tuple))
-                    else [], 20)
+                # Real-type classification: isinstance would consult a
+                # hostile __class__; bounded_rows base-reads subclasses.
+                group_rows, _ = bounded_rows(real_sequence(raw_groups), 20)
                 groups = ", ".join(inert(g) for g in group_rows)
-                print(f"- {inert(record['name'])} ({inert(record['group_id'])}): "
-                      f"{count_text(record['degree'])} links -> {groups or '?'}")
+                print(f"- {inert(record_value(record, 'name'))} ({inert(record_value(record, 'group_id'))}): "
+                      f"{count_text(record_value(record, 'degree'))} links -> {groups or '?'}")
 
             print("\n--- 4. Layer Stats ---")
             result = run_read_query(session, 
@@ -87,17 +88,30 @@ def run_health_check() -> None:
             if truncated:
                 print("… more rows (not printed, showing first 100)")
             for record in rows:
-                print(f"  {inert(record['group_id'])}: "
-                      f"{count_text(record['count'])}")
+                print(f"  {inert(record_value(record, 'group_id'))}: "
+                      f"{count_text(record_value(record, 'count'))}")
     finally:
-        driver.close()
+        safe_close(driver)
 
 
 if __name__ == "__main__":
     try:
         run_health_check()
-    except SystemExit:
-        raise
-    except Exception as exc:  # noqa: BLE001 - no traceback: may embed credentials
-        print(f"Error: {safe_type_name(exc)}", file=sys.stderr)
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
         raise SystemExit(1) from None

@@ -21,8 +21,27 @@ from core.erasure_guard import erase_node
 from experience.retrieval import get_antipatterns, get_success_patterns
 from knowledge.ingest import ingest_text_document, resolve_group_id
 from core.read_receipts import ReadReceiptRejected, VerifiedReceipt, verify_read_receipt
-from core.text_utils import safe_type_name, strict_json_float
+from core.text_utils import safe_stderr_print, safe_type_name, strict_json_float
 from knowledge.retrieval import search_knowledge_with_receipt
+
+
+def _real_isinstance(value: Any, types: Any) -> bool:
+    """Real-type classification: never consults a hostile ``__class__``.
+
+    Raw isinstance() reads the ``__class__`` attribute, so an in-process
+    object whose ``__class__`` property raises KeyboardInterrupt/SystemExit
+    (or carries a secret) escaped verbatim through every validation gate
+    below, and a ``__class__=str/dict/bool`` spoof was attested as the
+    genuine type and then crashed base-class reads (probed 2026-12-17:
+    HOLES=49/55). Honest subclasses still pass; reads go through the
+    base class so subclass method overrides attest nothing either.
+    """
+    return issubclass(type(value), types)
+
+
+def _exact_str(value: str) -> str:
+    """The exact-str copy of a real str (subclass overrides dropped)."""
+    return value if type(value) is str else str.__getitem__(value, slice(None))
 
 
 @dataclass(frozen=True)
@@ -274,6 +293,15 @@ class _BadRequest(ValueError):
     """A client error whose message is safe to return verbatim."""
 
 
+class _PermissionDenied(PermissionError):
+    """An intended refusal whose static message is safe to return verbatim.
+
+    A bare PermissionError from deeper code (filesystem, driver, tool) can
+    carry paths or credentials in its message, so only this exact typed
+    refusal is echoed to the client; anything else is type-only.
+    """
+
+
 def _json_safe(value: Any, _depth: int = 0, _seen: frozenset = frozenset()) -> Any:
     """A JSON-serialisable copy of a tool result, whatever the store returned.
 
@@ -286,73 +314,186 @@ def _json_safe(value: Any, _depth: int = 0, _seen: frozenset = frozenset()) -> A
     (visible, valid), datetimes/UUIDs/Decimals their text form, cycles and
     absurd nesting explicit markers instead of a crash.
     """
-    if value is None or isinstance(value, bool):
+    if value is None or _real_isinstance(value, bool):
         return value
-    if isinstance(value, int):
+    if _real_isinstance(value, int):
         # Beyond the int-to-string digit limit dumps() raises; keep the
         # exact value as text instead of losing the whole response.
-        return value if abs(value) < 10**18 else str(value)
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, str):
+        # Past ~4300 digits str() itself raises (probed 2026-12-17:
+        # 10**5000 as value and as dict key), so name the size instead.
+        exact = int.__int__(value)
+        if abs(exact) < 10**18:
+            return exact
+        if exact.bit_length() <= 14_200:  # ~4275 digits, under the limit
+            return str(exact)
+        return f"<int: {exact.bit_length()} bits>"
+    if _real_isinstance(value, float):
+        exact_f = float.__float__(value)
+        return exact_f if math.isfinite(exact_f) else str(exact_f)
+    if _real_isinstance(value, str):
         return str.__getitem__(value, slice(None)) if type(value) is not str else value
-    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
-        return value.isoformat()
-    if isinstance(value, (_uuid.UUID, decimal.Decimal)):
-        return str(value)
-    if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", errors="replace")
+    # A hostile tzinfo/buffer/__str__ raising a BaseException subclass
+    # (KeyboardInterrupt/SystemExit/custom, secret in the message)
+    # escaped verbatim (probed 2026-12-17, HOLES=10/11): serialisation
+    # runs after the operation already happened, so it must degrade to
+    # an explicit marker, never kill the server or mask the success
+    # into a retryable internal error. Sync code, no await point, so
+    # no genuine cancellation is swallowed.
+    for _cls in (datetime.datetime, datetime.date, datetime.time):
+        if _real_isinstance(value, _cls):
+            try:
+                return _cls.isoformat(value)
+            except BaseException:  # noqa: BLE001 - hostile tzinfo
+                return f"<unserialisable {safe_type_name(value)}>"
+    for _cls in (_uuid.UUID, decimal.Decimal):
+        if _real_isinstance(value, _cls):
+            try:
+                return _cls.__str__(value)
+            except BaseException:  # noqa: BLE001
+                return f"<unserialisable {safe_type_name(value)}>"
+    if _real_isinstance(value, (bytes, bytearray)):
+        try:
+            return memoryview(value).tobytes().decode(
+                "utf-8", errors="replace")
+        except BaseException:  # noqa: BLE001 - hostile __buffer__
+            return f"<unserialisable {safe_type_name(value)}>"
     if _depth > 50:
         return "<nested too deeply>"
     if id(value) in _seen:
         return "<cycle>"
     seen = _seen | {id(value)}
-    if isinstance(value, dict):
+    if _real_isinstance(value, dict):
         return {
-            (key if isinstance(key, str) else str(key)):
-                _json_safe(item, _depth + 1, seen)
-            for key, item in value.items()
+            _json_safe_key(key): _json_safe(item, _depth + 1, seen)
+            for key, item in dict.items(value)
         }
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [_json_safe(item, _depth + 1, seen) for item in value]
+    for _cls in (list, tuple, set, frozenset):
+        if _real_isinstance(value, _cls):
+            return [_json_safe(item, _depth + 1, seen)
+                    for item in _cls.__iter__(value)]
     try:
         return str(value)
-    except Exception:  # noqa: BLE001 - hostile __str__ must not mask success
+    except BaseException:  # noqa: BLE001 - hostile __str__ must not mask success
         return f"<unserialisable {safe_type_name(value)}>"
 
 
+def _json_safe_key(key: Any) -> str:
+    """A JSON object key that cannot raise: str(key) on a hostile key
+    escaped verbatim with its secret, and a >4300-digit int key raised
+    ValueError, both after the operation had already succeeded
+    (probed 2026-12-17). Honest str/int/float/bool/None keys keep
+    their previous spelling; anything else degrades to a marker."""
+    if _real_isinstance(key, str):
+        return _exact_str(key)
+    if type(key) is bool:
+        return "True" if key else "False"
+    if key is None:
+        return "None"
+    if _real_isinstance(key, int):
+        exact = int.__int__(key)
+        if exact.bit_length() <= 14_200:
+            return str(exact)
+        return f"<int: {exact.bit_length()} bits>"
+    if _real_isinstance(key, float):
+        return str(float.__float__(key))
+    try:
+        return str(key)
+    except BaseException:  # noqa: BLE001 - hostile __str__, sync, no await
+        return f"<unserialisable {safe_type_name(key)}>"
+
+
 def _dumps_safe(value: Any, **kwargs) -> str:
-    """Strict-JSON dumps of a sanitised value; never raises on result shape."""
+    """Strict-JSON dumps of a sanitised value; never raises on result shape.
+
+    No ``default=str``: _json_safe already returns only exact JSON
+    shapes, so the encoder must never call user code. A default would
+    let a hostile ``__str__`` escape after the operation succeeded.
+    """
     return json.dumps(
-        _json_safe(value), ensure_ascii=False, allow_nan=False,
-        default=str, **kwargs,
+        _json_safe(value), ensure_ascii=False, allow_nan=False, **kwargs,
     )
+
+
+def _write_safe_msg(msg: Any) -> Any:
+    """The response envelope as exact JSON shapes, id preserved exactly.
+
+    _json_safe stringifies ints >= 10**18 (exact text for tool-result
+    payloads), but a JSON-RPC id must round-trip as the same number or
+    the client cannot correlate the response. Preserve a real int id
+    within the int-to-string digit limit; everything else goes through
+    _json_safe, whose base-class container reads mean a list/tuple
+    subclass iterator cannot forge the attested contents (probed
+    2026-12-17: raw json.dumps emitted the forged items, and
+    default=str let hostile __str__/tzinfo/container overrides escape
+    verbatim with their secret, HOLES=7/12).
+    """
+    if not _real_isinstance(msg, dict):
+        return _json_safe(msg)
+    safe: dict[str, Any] = {}
+    for key, value in dict.items(msg):
+        safe_key = _json_safe_key(key)
+        if safe_key == "id" and _real_isinstance(value, int) \
+                and type(value) is not bool:
+            exact = int.__int__(value)
+            safe[safe_key] = exact if exact.bit_length() <= 14_200 \
+                else f"<int: {exact.bit_length()} bits>"
+        else:
+            safe[safe_key] = _json_safe(value)
+    return safe
 
 
 def _write(msg: dict[str, Any]) -> None:
     mode = _framing_mode or "lsp"
     # A lone surrogate from stored data must not kill the server on encode,
-    # and NaN/Infinity must never leave as invalid JSON.
-    try:
-        body = json.dumps(
-            msg, ensure_ascii=False, allow_nan=False, default=str,
-        ).encode("utf-8", errors="replace")
-    except (TypeError, ValueError):
-        body = _dumps_safe(msg).encode("utf-8", errors="replace")
+    # and NaN/Infinity must never leave as invalid JSON. Sanitise first:
+    # serialisation runs after the operation already happened, so it
+    # must describe that operation, never kill the server or mask the
+    # success into a retryable error that duplicates a write.
+    body = json.dumps(
+        _write_safe_msg(msg), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8", errors="replace")
     if mode == "ndjson":
-        sys.stdout.buffer.write(body + b"\n")
+        payload = body + b"\n"
     else:
-        sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
-        sys.stdout.buffer.write(body)
-    sys.stdout.buffer.flush()
+        payload = (f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                   + body)
+    # write() may accept only part of the frame (non-blocking/full
+    # pipe): ignoring its return attested a truncated frame as sent
+    # and the next frame desynchronised the stream (probed
+    # 2026-12-17: 3 of 102 bytes, no error, both framings). Loop
+    # until the whole payload is out; a zero/None/invalid return is
+    # an OSError so run() stops instead of continuing desynced.
+    buffer = sys.stdout.buffer
+    view = memoryview(payload)
+    while view:
+        written = buffer.write(view)
+        if type(written) is not int or written <= 0 \
+                or written > len(view):
+            raise OSError("mcp stdout short write")
+        view = view[written:]
+    buffer.flush()
 
 
 def _readline_bounded(limit: int) -> bytes | None:
-    """One line, or None on EOF / an overlong line (stream cannot resync)."""
-    line = sys.stdin.buffer.readline(limit + 2)
-    if not line:
+    """One line, or None on EOF / an overlong line (stream cannot resync).
+
+    The cap is on content, not content-plus-terminator: a limit+1 line
+    whose newline still fitted the read window used to pass (probed
+    2026-12-17). A non-bytes return (str/hostile subclass) is a broken
+    stream, not a frame to attest or crash on.
+    """
+    try:
+        line = sys.stdin.buffer.readline(limit + 2)
+    except OSError:
         return None
-    if len(line) > limit and not line.endswith(b"\n"):
+    if _real_isinstance(line, (bytearray, memoryview)):
+        line = memoryview(line).tobytes()
+    if type(line) is not bytes or not line:
+        return None
+    content = line[:-1] if line.endswith(b"\n") else line
+    if content.endswith(b"\r"):
+        content = content[:-1]
+    if len(content) > limit:
         return None
     return line
 
@@ -377,7 +518,18 @@ def _read_message() -> Any | None:
             headers: dict[str, str] = {}
 
             def consume(raw: bytes) -> bool:
-                text = raw.decode("ascii", errors="ignore").strip()
+                # errors="ignore" silently dropped non-ASCII bytes, so
+                # "Content-Len\xffgth: 1\xff2" was attested as length 12
+                # (probed 2026-12-17). Headers are printable ASCII + tab;
+                # anything else makes the framing ambiguous: close.
+                body = raw.rstrip(b"\r\n")
+                # The first line was read under the frame cap, so the
+                # header cap must be re-checked here for every line.
+                if len(body) > MAX_HEADER_LINE_BYTES:
+                    return False
+                if any(b != 9 and not 32 <= b <= 126 for b in body):
+                    return False
+                text = body.decode("ascii").strip()
                 if ":" in text:
                     key, value = text.split(":", 1)
                     key, value = key.strip().lower(), value.strip()
@@ -400,17 +552,37 @@ def _read_message() -> Any | None:
                 return None  # header block never terminated
 
             raw_length = headers.get("content-length", "")
-            if not raw_length.isdigit():
+            if not raw_length.isdigit() or len(raw_length) > 18:
                 # Without a trustworthy length the body boundary is unknown;
                 # continuing would parse body bytes as the next message.
+                # The digit cap also keeps int() below Python's conversion
+                # limit: 5000 digits inside the header cap used to crash
+                # the reader with ValueError instead of closing (2026-12-17).
                 return None
             length = int(raw_length)
             if length <= 0 or length > MAX_FRAME_BYTES:
                 return None
 
-            raw = sys.stdin.buffer.read(length)
-            if len(raw) < length:
-                return None
+            # read() may return short chunks (raw/non-blocking stream):
+            # one call dropped a complete frame as if EOF (probed
+            # 2026-12-17, mirror of the partial-write hole). Loop to the
+            # declared length; EOF, a non-bytes chunk, or an overshoot
+            # past the frame boundary closes instead of desyncing.
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining:
+                try:
+                    chunk = sys.stdin.buffer.read(remaining)
+                except OSError:
+                    return None
+                if _real_isinstance(chunk, (bytearray, memoryview)):
+                    chunk = memoryview(chunk).tobytes()
+                if type(chunk) is not bytes or not chunk \
+                        or len(chunk) > remaining:
+                    return None
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
             _framing_mode = "lsp"
             try:
                 return _loads(raw)
@@ -450,21 +622,22 @@ def _bounded_int(value: Any, *, default: int, minimum: int, maximum: int) -> int
     10, 10.9 as 10 and crash with OverflowError on inf."""
     if value is None:
         return default
-    if isinstance(value, bool):
+    if _real_isinstance(value, bool):
         raise _BadRequest("limit must be an integer")
-    if isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
+    if _real_isinstance(value, float):
+        exact_f = float.__float__(value)
+        if not math.isfinite(exact_f) or not exact_f.is_integer():
             raise _BadRequest("limit must be an integer")
-        value = int(value)
-    if not isinstance(value, int):
+        value = int(exact_f)
+    if not _real_isinstance(value, int):
         raise _BadRequest("limit must be an integer")
-    return max(minimum, min(maximum, value))
+    return max(minimum, min(maximum, int.__int__(value)))
 
 
 def _clean_str(value: Any, field: str, *, max_chars: int, single_line: bool = False) -> str:
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise _BadRequest(f"{field} must be a string")
-    cleaned = value.strip()
+    cleaned = _exact_str(value).strip()
     if not cleaned:
         raise _BadRequest(f"{field} is required")
     if len(cleaned) > max_chars:
@@ -486,40 +659,44 @@ def _clean_str(value: Any, field: str, *, max_chars: int, single_line: bool = Fa
 
 
 def _optional_str(args: dict[str, Any], field: str, *, max_chars: int = MAX_LABEL_CHARS) -> str | None:
-    value = args.get(field)
+    value = dict.get(args, field)
     if value is None:
         return None
     return _clean_str(value, field, max_chars=max_chars, single_line=True)
 
 
 def _source_description(args: dict[str, Any], default: str) -> str:
-    value = args.get("source_description")
-    if value is None or value == "":
+    value = dict.get(args, "source_description")
+    if value is None or (_real_isinstance(value, str) and _exact_str(value) == ""):
         return default
     return _clean_str(value, "source_description",
                       max_chars=MAX_SOURCE_DESCRIPTION_CHARS, single_line=True)
 
 
 def _tool_names(args: dict[str, Any], field: str) -> list[str] | None:
-    value = args.get(field)
+    value = dict.get(args, field)
     if value is None:
         return None
     # A bare string is not a tool set; downstream it would read as one name
     # here and per-character elsewhere. The schema says array: enforce it.
-    if not isinstance(value, (list, tuple)) or len(value) > MAX_TOOL_NAMES:
+    if not _real_isinstance(value, (list, tuple)):
         raise _BadRequest(f"{field} must be an array of at most {MAX_TOOL_NAMES} strings")
-    return [_clean_str(item, field, max_chars=MAX_LABEL_CHARS, single_line=True) for item in value]
+    _cls = list if _real_isinstance(value, list) else tuple
+    if _cls.__len__(value) > MAX_TOOL_NAMES:
+        raise _BadRequest(f"{field} must be an array of at most {MAX_TOOL_NAMES} strings")
+    return [_clean_str(item, field, max_chars=MAX_LABEL_CHARS, single_line=True)
+            for item in _cls.__iter__(value)]
 
 
 def _memory_type(args: dict[str, Any], *, default: str | None) -> str | None:
-    value = args.get("memory_type", default)
+    value = dict.get(args, "memory_type", default)
     if value is None:
         if default is not None:
             return default
         return None
-    if not isinstance(value, str) or value not in _MEMORY_TYPES:
+    if not _real_isinstance(value, str) or _exact_str(value) not in _MEMORY_TYPES:
         raise _BadRequest("invalid memory_type")
-    return value
+    return _exact_str(value)
 
 
 def _reject_unknown_arguments(name: str, args: dict[str, Any]) -> None:
@@ -533,15 +710,22 @@ def _reject_unknown_arguments(name: str, args: dict[str, Any]) -> None:
     call than the client sent. Schemas declare additionalProperties:
     false, and this enforces it server-side for clients that do not.
     """
+    if not _real_isinstance(name, str):
+        raise _BadRequest("Unknown tool")
+    name = _exact_str(name)
     tool = next((t for t in TOOLS if t.name == name), None)
     if tool is None:
         raise _BadRequest("Unknown tool")  # never echo an unbounded client name
     allowed = set(tool.input_schema.get("properties", {}))
-    unknown = [key for key in args if key not in allowed]
+    # Only an exact-str key can be allowed; a non-str key is unknown by
+    # definition, decided without invoking its hostile __hash__/__eq__.
+    unknown = [key for key in dict.keys(args)
+               if not (_real_isinstance(key, str) and _exact_str(key) in allowed)]
     if unknown:
         shown = ", ".join(
-            key for key in unknown
-            if isinstance(key, str) and len(key) <= 64 and not _dirty_label(key)
+            _exact_str(key) for key in unknown
+            if _real_isinstance(key, str) and len(_exact_str(key)) <= 64
+            and not _dirty_label(_exact_str(key))
         )
         raise _BadRequest(
             f"unknown arguments for {name}" + (f": {shown}" if shown else "")
@@ -551,22 +735,27 @@ def _reject_unknown_arguments(name: str, args: dict[str, Any]) -> None:
 def _validate_derivation_shape(args: dict[str, Any]) -> None:
     """Exact enum, checked before the graph is touched: "Retelling" or
     "retelling " used to slip past the receipt requirement entirely."""
-    derivation = args.get("derivation")
-    if derivation is not None and derivation != "retelling":
+    derivation = dict.get(args, "derivation")
+    if derivation is not None and not (
+            _real_isinstance(derivation, str)
+            and _exact_str(derivation) == "retelling"):
         raise _BadRequest('derivation must be "retelling" or null')
-    derived = args.get("derived_from")
-    if derived is not None and not isinstance(derived, dict):
+    derived = dict.get(args, "derived_from")
+    if derived is not None and not _real_isinstance(derived, dict):
         raise ReadReceiptRejected("bad_request", "derived_from must be an object")
-    if isinstance(derived, dict):
+    if _real_isinstance(derived, dict):
         # Nested additionalProperties: false, same rule as top-level args.
-        unknown = [key for key in derived
-                   if key not in {"receipt_id", "source_ids"}]
+        unknown = [key for key in dict.keys(derived)
+                   if not (_real_isinstance(key, str)
+                           and _exact_str(key) in {"receipt_id", "source_ids"})]
         if unknown:
             raise ReadReceiptRejected(
                 "bad_request", "derived_from has unknown fields")
 
 
 def _tool_timeout(name: str) -> float:
+    if type(name) is not str:
+        name = ""
     override = os.getenv("FRACTAL_MCP_TOOL_TIMEOUT_SECONDS")
     if override:
         try:
@@ -586,15 +775,17 @@ async def _verified_derivation(graphiti, owner: str, args: dict[str, Any]) -> Ve
     behaviour (origin agent_derived, no link to what they read) unless the owner sets
     FRACTAL_MCP_REQUIRE_READ_RECEIPT=1, which refuses every agent write without a verifiable receipt."""
     _validate_derivation_shape(args)
-    derived = args.get("derived_from")
+    derived = dict.get(args, "derived_from")
     if derived is None:
-        if args.get("derivation") == "retelling":
+        _derivation = dict.get(args, "derivation")
+        if _real_isinstance(_derivation, str) \
+                and _exact_str(_derivation) == "retelling":
             raise ReadReceiptRejected("receipt_required", "a text declared as a retelling needs derived_from")
         if os.getenv("FRACTAL_MCP_REQUIRE_READ_RECEIPT") == "1":
             raise ReadReceiptRejected("receipt_required", "this server requires derived_from for agent writes")
         return None
-    return await verify_read_receipt(graphiti, user_id=owner, receipt_id=derived.get("receipt_id"),
-                                     source_ids=derived.get("source_ids"))
+    return await verify_read_receipt(graphiti, user_id=owner, receipt_id=dict.get(derived, "receipt_id"),
+                                     source_ids=dict.get(derived, "source_ids"))
 
 
 async def _tool_call(name: str, args: dict[str, Any]) -> Any:
@@ -602,14 +793,16 @@ async def _tool_call(name: str, args: dict[str, Any]) -> Any:
     # must fail fast, never reach the graph, and never be coerced into a
     # different call than the client sent (hard="false" used to mean True;
     # text=123 used to be stored as "123").
-    if not isinstance(args, dict):
+    if not _real_isinstance(args, dict):
         raise _BadRequest("arguments must be an object")
+    if _real_isinstance(name, str):
+        name = _exact_str(name)
     _reject_unknown_arguments(name, args)
     owner = get_instance_user_id()
 
     if name == "memory.search_knowledge":
-        query = _clean_str(args.get("query"), "query", max_chars=MAX_QUERY_CHARS)
-        limit = _bounded_int(args.get("limit"), default=10, minimum=1, maximum=50)
+        query = _clean_str(dict.get(args, "query"), "query", max_chars=MAX_QUERY_CHARS)
+        limit = _bounded_int(dict.get(args, "limit"), default=10, minimum=1, maximum=50)
         group_id = _optional_str(args, "group_id")
         graphiti = await _get_graphiti()
         found = await search_knowledge_with_receipt(
@@ -620,16 +813,18 @@ async def _tool_call(name: str, args: dict[str, Any]) -> Any:
         return found
 
     if name == "memory.search_experience":
-        mode = args.get("mode")
+        mode = dict.get(args, "mode")
         if mode is None:
             mode = "success"
         # ""/0/False used to coerce to success; a list crashed unhashable.
-        if not isinstance(mode, str) or mode not in {"success", "antipatterns"}:
+        if not _real_isinstance(mode, str) \
+                or _exact_str(mode) not in {"success", "antipatterns"}:
             raise _BadRequest("mode must be success or antipatterns")
+        mode = _exact_str(mode)
         kwargs = {
             "task_type": _optional_str(args, "task_type"),
             "context_hash": _optional_str(args, "context_hash"),
-            "limit": _bounded_int(args.get("limit"), default=5, minimum=1, maximum=50),
+            "limit": _bounded_int(dict.get(args, "limit"), default=5, minimum=1, maximum=50),
         }
         available_tools = _tool_names(args, "available_tools")
         forbidden_tools = _tool_names(args, "forbidden_tools")
@@ -652,7 +847,7 @@ async def _tool_call(name: str, args: dict[str, Any]) -> Any:
         return {"mode": mode, "items": items}
 
     if name in {"memory.remember", "memory.upload"}:
-        text = _clean_str(args.get("text"), "text", max_chars=MAX_TEXT_CHARS)
+        text = _clean_str(dict.get(args, "text"), "text", max_chars=MAX_TEXT_CHARS)
         _validate_derivation_shape(args)
         source_description = _source_description(
             args, "mcp_remember" if name == "memory.remember" else "mcp_upload")
@@ -674,14 +869,14 @@ async def _tool_call(name: str, args: dict[str, Any]) -> Any:
         )
 
     if name == "memory.delete":
-        uuid = _clean_str(args.get("uuid"), "uuid", max_chars=MAX_LABEL_CHARS, single_line=True)
+        uuid = _clean_str(dict.get(args, "uuid"), "uuid", max_chars=MAX_LABEL_CHARS, single_line=True)
         if any(ch.isspace() for ch in uuid):
             raise _BadRequest("uuid must not contain whitespace")
-        hard = args.get("hard", False)
-        if not isinstance(hard, bool):
+        hard = dict.get(args, "hard", False)
+        if not _real_isinstance(hard, bool):
             raise _BadRequest("hard must be a boolean")
         if hard and os.getenv("FRACTAL_ALLOW_HARD_DELETE") != "1":
-            raise PermissionError("hard delete is disabled; set FRACTAL_ALLOW_HARD_DELETE=1 explicitly")
+            raise _PermissionDenied("hard delete is disabled; set FRACTAL_ALLOW_HARD_DELETE=1 explicitly")
         graphiti = await _get_graphiti()
         result = await erase_node(graphiti, uuid=uuid, hard=hard)
         if result["deleted"]:
@@ -708,21 +903,27 @@ async def handle(msg: Any) -> dict[str, Any] | None:
 
     # A non-object message (list/str/int from a confused client) used to
     # crash handle() and take the whole server down with it.
-    if not isinstance(msg, dict):
+    if not _real_isinstance(msg, dict):
         return _error(None, -32600, "Invalid Request")
-    req_id = msg.get("id")
-    if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+    req_id = dict.get(msg, "id")
+    if req_id is not None and (_real_isinstance(req_id, bool) or not _real_isinstance(req_id, (str, int))):
         return _error(None, -32600, "Invalid Request: id must be a string, integer or null")
-    if isinstance(req_id, str) and (len(req_id) > 128 or _dirty_label(req_id)):
+    if _real_isinstance(req_id, str):
+        req_id = _exact_str(req_id)
+    if _real_isinstance(req_id, str) and (len(req_id) > 128 or _dirty_label(req_id)):
         # The id is echoed in every response: no unbounded/bidi echo.
         return _error(None, -32600, "Invalid Request: id is too long or dirty")
-    method = msg.get("method")
-    if not isinstance(method, str) or not method:
+    if _real_isinstance(req_id, int) and type(req_id) is not int:
+        req_id = int.__int__(req_id)
+    method = dict.get(msg, "method")
+    if _real_isinstance(method, str):
+        method = _exact_str(method)
+    if not _real_isinstance(method, str) or not method:
         return _error(req_id, -32600, "Invalid Request") if req_id is not None else None
-    params = msg.get("params")
+    params = dict.get(msg, "params")
     if params is None:
         params = {}
-    if not isinstance(params, dict):
+    if not _real_isinstance(params, dict):
         return _error(req_id, -32602, "Invalid params") if req_id is not None else None
     if req_id is None and method not in {
             "initialized", "notifications/initialized", "exit"}:
@@ -731,8 +932,10 @@ async def handle(msg: Any) -> dict[str, Any] | None:
         return None
 
     if method == "initialize":
-        protocol_version = params.get("protocolVersion")
-        if (not isinstance(protocol_version, str) or not protocol_version.strip()
+        protocol_version = dict.get(params, "protocolVersion")
+        if _real_isinstance(protocol_version, str):
+            protocol_version = _exact_str(protocol_version)
+        if (not _real_isinstance(protocol_version, str) or not protocol_version.strip()
                 or len(protocol_version) > 64
                 or _dirty_label(protocol_version)):
             protocol_version = "2024-11-05"
@@ -764,11 +967,13 @@ async def handle(msg: Any) -> dict[str, Any] | None:
             return _error(req_id, -32000, "server is shut down")
         if not _initialized:
             return _error(req_id, -32000, "server not initialized")
-        name = params.get("name")
-        arguments = params.get("arguments")
+        name = dict.get(params, "name")
+        arguments = dict.get(params, "arguments")
         if arguments is None:
             arguments = {}
-        if not isinstance(name, str) or not isinstance(arguments, dict) \
+        if _real_isinstance(name, str):
+            name = _exact_str(name)
+        if not _real_isinstance(name, str) or not _real_isinstance(arguments, dict) \
                 or len(name) > 128 or _dirty_label(name):
             return _error(req_id, -32602, "Invalid params: name and arguments are required")
         try:
@@ -783,12 +988,12 @@ async def handle(msg: Any) -> dict[str, Any] | None:
             # The operation has already happened (possibly a write):
             # serialisation must never turn its success into an internal
             # error the client would retry into a duplicate.
-            if isinstance(output, str):
-                text = output
+            if _real_isinstance(output, str):
+                text = _exact_str(output)
             else:
                 try:
                     text = _dumps_safe(output, indent=2)
-                except Exception:  # noqa: BLE001 - success stays success
+                except BaseException:  # noqa: BLE001 - success stays success; sync, no await point
                     text = _dumps_safe({
                         "status": "ok",
                         "result_unserialisable": True,
@@ -805,12 +1010,19 @@ async def handle(msg: Any) -> dict[str, Any] | None:
             # say so instead of claiming nothing happened.
             return _error(req_id, -32000,
                           f"tool {name} timed out; the operation may still complete server-side")
-        except (_BadRequest, ReadReceiptRejected, PermissionError) as exc:
+        except (_BadRequest, ReadReceiptRejected, _PermissionDenied) as exc:
+            # Exact type only: a forged subclass can carry a secret in its
+            # message; legitimate raises are the exact classes above.
+            if type(exc) not in (_BadRequest, ReadReceiptRejected,
+                                 _PermissionDenied):
+                safe_stderr_print(f"mcp tool failed: {safe_type_name(exc)}")
+                return _error(req_id, -32000,
+                              f"internal error ({safe_type_name(exc)})")
             return _error(req_id, -32000, str(exc))
         except Exception as exc:  # noqa: BLE001
             # Internal errors can embed connection URIs/credentials; the
             # client gets the type, the detail stays server-side.
-            print(f"mcp tool failed: {safe_type_name(exc)}", file=sys.stderr)
+            safe_stderr_print(f"mcp tool failed: {safe_type_name(exc)}")
             return _error(req_id, -32000, f"internal error ({safe_type_name(exc)})")
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}}
@@ -829,7 +1041,7 @@ def run() -> None:
             try:
                 response = await handle(msg)
             except Exception as exc:  # noqa: BLE001 - one bad message must not kill the server
-                print(f"mcp handle failed: {safe_type_name(exc)}", file=sys.stderr)
+                safe_stderr_print(f"mcp handle failed: {safe_type_name(exc)}")
                 response = _error(None, -32603, "Internal error")
             if response is not None:
                 try:
@@ -843,4 +1055,21 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    run()
+    try:
+        run()
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

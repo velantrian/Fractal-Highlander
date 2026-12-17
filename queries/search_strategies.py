@@ -1,5 +1,6 @@
 import asyncio
 import math
+import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -19,6 +20,8 @@ from core.text_utils import (
     fold_seen_lookalikes,
     has_identifier_dot_lookalike,
     is_mixed_script_identifier,
+    safe_type_name,
+    safe_stderr_print,
 )
 
 _SEARCH_TIMEOUT_SECONDS = 30.0
@@ -130,6 +133,19 @@ def _is_invisible(ch: str) -> bool:
             or "\U000e0100" <= ch <= "\U000e01ef")
 
 
+def _real_isinstance(value, types) -> bool:
+    """isinstance by real type only, never consulting ``__class__``.
+
+    A hostile ``__class__`` property raises (RuntimeError /
+    KeyboardInterrupt / SystemExit carrying a secret) out of plain
+    isinstance, and a spoofed ``__class__ = str/list/dict`` passes it
+    only to crash the unbound base-class read with a raw TypeError.
+    Honest subclasses still classify by their real type and are read
+    through the base class below (2026-12-17 probe: 40/65 holes).
+    """
+    return issubclass(type(value), types)
+
+
 def _plain_str(value, *, max_len=_MAX_RAW_CHARS):
     """Rebuild a str from stored characters, without subclass hooks.
 
@@ -138,7 +154,7 @@ def _plain_str(value, *, max_len=_MAX_RAW_CHARS):
     and slicing go through the base class, oversized values are refused
     before any copy.
     """
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return None
     if str.__len__(value) > max_len:
         return None
@@ -213,9 +229,10 @@ def _one_line(value, *, max_len: int = 200) -> str:
 def _safe_attr(edge, name):
     try:
         return getattr(edge, name, None)
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync read, no await point
         # A stored/foreign object's property must not crash the report
-        # (or smuggle a forged line through its exception message).
+        # (or smuggle a forged line through its exception message,
+        # incl. a forged KeyboardInterrupt/SystemExit carrying one).
         return None
 
 
@@ -234,7 +251,7 @@ def _currency_attr(edge, name):
     """
     try:
         return getattr(edge, name)
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync read, no await point
         return _UNREADABLE
 
 
@@ -302,11 +319,11 @@ class _EdgeSnapshot(list):
 
 def _edge_list(edges) -> _EdgeSnapshot:
     """Bounded plain snapshot: a list subclass must not invent edges."""
-    if isinstance(edges, list):
+    if _real_isinstance(edges, list):
         return _EdgeSnapshot(
             list.__getitem__(edges, slice(0, _MAX_EDGE_SNAPSHOT)),
             list.__len__(edges))
-    if isinstance(edges, tuple):
+    if _real_isinstance(edges, tuple):
         return _EdgeSnapshot(
             list(tuple.__getitem__(edges, slice(0, _MAX_EDGE_SNAPSHOT))),
             tuple.__len__(edges))
@@ -395,14 +412,14 @@ def _edge_flag(edge, name):
         if _has_attr_slot(edge, "attributes"):
             return _UNREADABLE
         return None if value is _UNREADABLE else value
-    if attributes is not None and not isinstance(attributes, dict):
+    if attributes is not None and not _real_isinstance(attributes, dict):
         # Present-but-unreadable stored properties ([("deleted",True)],
         # "deleted", 1, a custom mapping) were silently ignored and
         # the edge kept as current; a deleted mark we cannot read is
         # not proof of visibility. attributes=None is the legitimate
         # "no stored properties" spelling and stays readable.
         return _UNREADABLE
-    if isinstance(attributes, dict) and dict.__contains__(attributes, name):
+    if _real_isinstance(attributes, dict) and dict.__contains__(attributes, name):
         stored = dict.get(attributes, name)
         if value is _UNREADABLE:
             return stored
@@ -411,7 +428,7 @@ def _edge_flag(edge, name):
         try:
             agree = value is stored or (type(value) is type(stored)
                                         and value == stored)
-        except Exception:
+        except BaseException:  # noqa: BLE001 - hostile __eq__, fail closed
             agree = False
         return value if agree else _UNREADABLE
     return None if value is _UNREADABLE else value
@@ -511,7 +528,7 @@ def _has_attr_slot(edge, name) -> bool:
     try:
         if name in vars(edge):
             return True
-    except Exception:
+    except BaseException:  # noqa: BLE001 - hostile __dict__, sync read
         pass
     for klass in type(edge).__mro__:
         if name in vars(klass):
@@ -528,7 +545,7 @@ def _parse_moment(value):
     """
     if type(value) is datetime:
         moment = value
-    elif isinstance(value, str):
+    elif _real_isinstance(value, str):
         plain = _plain_str(value, max_len=64)
         if plain is None:
             return None
@@ -564,8 +581,18 @@ def _already_valid(valid_at, now) -> bool:
         return False
     try:
         return moment <= now
-    except Exception:
+    except BaseException:  # noqa: BLE001 - hostile tzinfo/compare
         return False
+
+
+def _plain_now(now):
+    if now is None:
+        return datetime.now(timezone.utc)
+    if type(now) is not datetime or (
+            now.tzinfo is not None
+            and type(now.tzinfo) not in (timezone, ZoneInfo)):
+        raise TypeError("now must be a plain datetime with a trusted tzinfo")
+    return now
 
 
 def _recent_edges(edges, group_ids, *, now=None, hours: int = 24) -> list:
@@ -583,8 +610,7 @@ def _recent_edges(edges, group_ids, *, now=None, hours: int = 24) -> list:
         raise TypeError("hours must be a number")
     if not math.isfinite(hours) or not 0 < hours <= 24 * 366 * 100:
         raise ValueError("hours must be finite and within (0, 878400]")
-    if now is None:
-        now = datetime.now(timezone.utc)
+    now = _plain_now(now)
     cutoff = now - timedelta(hours=hours)
     recent = []
     for edge in _current_edges(edges, group_ids):
@@ -599,7 +625,7 @@ def _recent_edges(edges, group_ids, *, now=None, hours: int = 24) -> list:
         try:
             if cutoff <= moment <= now:
                 recent.append(edge)
-        except Exception:
+        except BaseException:  # noqa: BLE001 - hostile tzinfo/compare
             continue
     return recent
 
@@ -608,8 +634,7 @@ def _recent_filter(now=None):
     """Search-side 24h window on valid_at, plus invalid_at IS NULL."""
     if SearchFilters is None:
         return None
-    if now is None:
-        now = datetime.now(timezone.utc)
+    now = _plain_now(now)
     return SearchFilters(
         valid_at=[[DateFilter(
             date=now - timedelta(hours=24),
@@ -688,5 +713,22 @@ async def test_search_strategies():
 
 
 if __name__ == "__main__":
-    asyncio.run(test_search_strategies())
+    try:
+        asyncio.run(test_search_strategies())
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
 

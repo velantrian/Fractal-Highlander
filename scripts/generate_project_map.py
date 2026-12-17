@@ -11,6 +11,7 @@ import ast
 import json
 import logging
 import os
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict
@@ -20,17 +21,73 @@ from typing import Any, Dict
 _SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults the instance's __class__ attribute, so a
+    # hostile property raising KeyboardInterrupt/SystemExit (secret in
+    # the message) escaped safe_type_name's old except-Exception and
+    # the AST visitors verbatim, and a __class__=type/FunctionDef/
+    # Module spoof attested a forged type name, method and top-level
+    # function (probed 2026-12-17: 9/15 holes). Classify by real type;
+    # honest subclasses still pass. Mirror of core.text_utils._is_real.
+    return issubclass(type(value), types)
+
+
 def safe_type_name(value) -> str:
     try:
-        name = value.__name__ if isinstance(value, type) else type(value).__name__
-    except Exception:
+        name = value.__name__ if _real_isinstance(value, type) \
+            else type(value).__name__
+    except BaseException:
         return "object"
     if type(name) is not str or not _SAFE_TYPE_NAME.fullmatch(name):
         return "object"
     return name
 
+
+def safe_stderr_print(text) -> None:
+    # Mirror of core.text_utils.safe_stderr_print: standalone script
+    # (no core import). Best-effort stderr line for error paths; a
+    # broken/hostile sys.stderr must not mask the real error or the
+    # intended exit code (2026-12-17 probe, scripts guards 216/216).
+    # Only the real stored characters of a str are attested (a str
+    # subclass overriding __str__/__format__ forged a fake record
+    # carrying a secret), and the line is capped so a huge error
+    # cannot flood stderr (probed 2026-12-17: mirrors 6/9 holes,
+    # forged record + 5M chars passed through).
+    try:
+        if _real_isinstance(text, str):
+            if type(text) is not str:
+                text = str.__getitem__(text, slice(None))
+        else:
+            # str() of a non-str can itself return a str subclass
+            # overriding __str__/__len__ (probed 2026-12-17: forged
+            # record + lying-len flood, 8/36) -- rebuild plain too.
+            text = str(text)
+            if type(text) is not str:
+                text = str.__getitem__(text, slice(None))
+        if len(text) > 65536:
+            text = (text[:65536]
+                    + f"...[truncated {len(text) - 65536} chars]")
+        print(text, file=sys.stderr)
+    except BaseException:
+        pass
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 15/15 viz+project-map raw
+    # sites) escaped verbatim with its message -- losing the whole
+    # project map at the first bad module and crashing main() after
+    # the map was already written. Mirror of the core guard
+    # (core.embeddings); standalone script, no core import. Sync
+    # call, no await point: no genuine cancellation is swallowed.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
 
 IGNORE_DIRS = {
     "__pycache__", ".git", ".venv", "venv", "env", "node_modules",
@@ -137,6 +194,29 @@ def _twin_key(text: str) -> str:
         .casefold().translate(_SKELETON).translate(_SAME_SCRIPT)
 
 
+def _safe_docstring(node) -> str:
+    # ast.get_docstring isinstance-checks body[0] itself, so a hostile
+    # __class__ on a forged first body element escaped verbatim past
+    # the _real_isinstance method filter (probed 2026-12-17). Only a
+    # real Expr(Constant(plain str)) head is handed to it; anything
+    # else attests no docstring.
+    try:
+        body = node.body
+        if not _real_isinstance(body, (list, tuple)) or not body:
+            return ""
+        first = (list if _real_isinstance(body, list) else tuple) \
+            .__getitem__(body, 0)
+        if not _real_isinstance(first, ast.Expr):
+            return ""
+        value = first.value
+        if not _real_isinstance(value, ast.Constant) \
+                or type(value.value) is not str:
+            return ""
+    except BaseException:
+        return ""
+    return ast.get_docstring(node) or ""
+
+
 class ProjectAnalyzer(ast.NodeVisitor):
     def __init__(self, file_path: Path, root_path: Path):
         self.file_path = file_path
@@ -156,7 +236,7 @@ class ProjectAnalyzer(ast.NodeVisitor):
 
     def visit_Module(self, node):
         self.summary["description"] = _clean_doc(
-            ast.get_docstring(node) or "", self.truncated)
+            _safe_docstring(node), self.truncated)
         self.generic_visit(node)
 
     def visit_ClassDef(self, node):
@@ -164,25 +244,25 @@ class ProjectAnalyzer(ast.NodeVisitor):
             self.truncated[0] += 1
         else:
             methods = [n.name for n in node.body
-                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                       if _real_isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
             if len(methods) > MAX_ITEMS:
                 self.truncated[0] += len(methods) - MAX_ITEMS
             self.summary["classes"].append({
                 "name": node.name,
                 "methods": methods[:MAX_ITEMS],
-                "description": _clean_doc(ast.get_docstring(node) or "",
+                "description": _clean_doc(_safe_docstring(node),
                                           self.truncated),
             })
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node):
-        if isinstance(getattr(node, "parent", None), ast.Module):
+        if _real_isinstance(getattr(node, "parent", None), ast.Module):
             if len(self.summary["functions"]) >= MAX_ITEMS:
                 self.truncated[0] += 1
             else:
                 self.summary["functions"].append({
                     "name": node.name,
-                    "description": _clean_doc(ast.get_docstring(node) or "",
+                    "description": _clean_doc(_safe_docstring(node),
                                           self.truncated),
                 })
         self.generic_visit(node)
@@ -295,7 +375,7 @@ def analyze_project(root_path: Path) -> Dict[str, Any]:
             project_map["structure"].append(analyzer.summary)
         except Exception as e:  # one bad module must not lose the whole map
             project_map["skipped_files"] += 1
-            logger.error("Error analyzing %s: %s", file_path, safe_type_name(e))
+            _safe_log("error", "Error analyzing %s: %s", file_path, safe_type_name(e))
     return project_map
 
 
@@ -322,9 +402,28 @@ def main() -> None:
     result = analyze_project(args.root)
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
-    logger.info("Analysis complete: %d modules, %d skipped -> %s",
+    _safe_log("info", "Analysis complete: %d modules, %d skipped -> %s",
                 len(result["structure"]), result["skipped_files"], output_file)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

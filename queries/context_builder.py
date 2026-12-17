@@ -14,6 +14,31 @@ from core.erasure_guard import visible_node
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, HOLES=30/30) escaped
+    # verbatim with its message -- replacing every fail-closed None
+    # of build_agent_context (bad/too-long entity, unavailable group
+    # ids, search failure, missing driver, bulk-fetch failure); a
+    # logger-raised CancelledError also impersonated genuine outer
+    # cancellation. Same guard as core.safe_graphiti/core.memory_ops.
+    # The logger call itself is sync with no await point, so no
+    # genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
+
+def _real_isinstance(value: Any, types) -> bool:
+    # isinstance() consults a hostile __class__ property, which can
+    # raise KeyboardInterrupt/SystemExit(secret) verbatim or spoof a
+    # base class it does not have (2026-12-17 probe, HOLES=24/39).
+    # type() never consults __class__; honest subclasses still pass.
+    return issubclass(type(value), types)
+
+
 DEFAULT_CONTEXT_GROUP_IDS = ("personal", "project", "knowledge", "experience")
 
 # Hard bounds: memory content is untrusted data. One node must not be able to
@@ -95,7 +120,7 @@ def _one_line(val: Any, cap: int) -> Optional[str]:
     Newlines/control characters become spaces so stored memory text cannot
     forge additional ``- fact`` lines in the rendered context.
     """
-    if not isinstance(val, str):
+    if not _real_isinstance(val, str):
         # Never coerce: a dict/list/number summary is corrupt data, and
         # str() of it would render invented structure as a memory fact.
         return None
@@ -312,7 +337,7 @@ def _has_attr_slot(obj: Any, name: str) -> bool:
     try:
         if name in vars(obj):
             return True
-    except Exception:
+    except BaseException:  # noqa: BLE001 - hostile __dict__, sync
         pass
     for klass in type(obj).__mro__:
         if name in vars(klass):
@@ -331,17 +356,17 @@ def _edge_field(edge: Any, name: str) -> Any:
     try:
         value = getattr(edge, name)
         present = True
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync read, fail closed
         if _has_attr_slot(edge, name):
             return _UNREADABLE
         value, present = None, False
     try:
         attributes = getattr(edge, "attributes")
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync read, fail closed
         if _has_attr_slot(edge, "attributes"):
             return _UNREADABLE
         return value if present else _UNREADABLE
-    if isinstance(attributes, dict) and dict.__contains__(attributes, name):
+    if _real_isinstance(attributes, dict) and dict.__contains__(attributes, name):
         stored = dict.get(attributes, name)
         if not present:
             return stored
@@ -350,7 +375,7 @@ def _edge_field(edge: Any, name: str) -> Any:
         try:
             agree = value is stored or (type(value) is type(stored)
                                         and value == stored)
-        except Exception:
+        except BaseException:  # noqa: BLE001 - hostile __eq__, sync
             agree = False
         return value if agree else _UNREADABLE
     return value if present else _UNREADABLE
@@ -400,12 +425,15 @@ def _record_get(record: Any, key: str) -> Any:
     driver Record keeps its own get(), and every value is exact-type
     validated by the caller before it can attest anything.
     """
-    if isinstance(record, dict):
+    if _real_isinstance(record, dict):
         return dict.get(record, key)
-    getter = getattr(record, "get", None)
-    if callable(getter):
-        return getter(key)
-    return record[key]
+    try:
+        getter = getattr(record, "get", None)
+        if callable(getter):
+            return getter(key)
+        return record[key]
+    except BaseException:  # noqa: BLE001 - sync read, fail closed
+        return None
 
 
 def _record_field_or_unreadable(record: Any, key: str) -> Any:
@@ -415,13 +443,13 @@ def _record_field_or_unreadable(record: Any, key: str) -> Any:
     the property is absent in the graph); a row without the key at
     all is malformed and must not render as a visible node.
     """
-    if isinstance(record, dict):
+    if _real_isinstance(record, dict):
         if not dict.__contains__(record, key):
             return _UNREADABLE
         return dict.get(record, key)
     try:
         return record[key]
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync read, fail closed
         return _UNREADABLE
 
 
@@ -434,9 +462,12 @@ def _bounded_iterable(val: Any) -> bool:
     """
     if type(val) in (list, tuple):
         return True
-    if isinstance(val, (list, tuple, set, frozenset, dict, str, bytes)):
+    if _real_isinstance(val, (list, tuple, set, frozenset, dict, str, bytes)):
         return False
-    return hasattr(val, "__next__") and hasattr(val, "__iter__")
+    try:
+        return hasattr(val, "__next__") and hasattr(val, "__iter__")
+    except BaseException:  # noqa: BLE001 - hostile __getattr__, sync
+        return False
 
 
 async def build_agent_context(graphiti, entity_name: str, context_size: str = "full") -> Optional[str]:
@@ -451,13 +482,13 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
     instead of crashing or searching for a coerced garbage query.
     """
 
-    if not isinstance(entity_name, str):
-        logger.error("build_agent_context: entity_name must be a non-empty string")
+    if not _real_isinstance(entity_name, str):
+        _safe_log("error", "build_agent_context: entity_name must be a non-empty string")
         return None
     # Stored length via the base class: a subclass lying in __len__/strip
     # must not smuggle an unbounded query past the input cap.
     if str.__len__(entity_name) > _MAX_ENTITY_INPUT_CHARS:
-        logger.error("build_agent_context: entity_name too long")
+        _safe_log("error", "build_agent_context: entity_name too long")
         return None
     entity = _one_line(entity_name, _MAX_ENTITY_CHARS)
     if not entity:
@@ -465,7 +496,7 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
 
     group_ids = _context_group_ids()
     if group_ids is None:
-        logger.error("build_agent_context: canonical group ids unavailable")
+        _safe_log("error", "build_agent_context: canonical group ids unavailable")
         return None
 
     size_map = {
@@ -501,7 +532,7 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
             return None
         edges = list(itertools.islice(iter(raw_edges), _MAX_EDGES_SCANNED))
     except Exception as e:
-        logger.error("Error searching graphiti for context: %s", safe_type_name(e))
+        _safe_log("error", "Error searching graphiti for context: %s", safe_type_name(e))
         return None
 
     if not edges:
@@ -541,7 +572,7 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
         if not _edge_is_current(edge, group_ids):
             continue
         rel_raw = getattr(edge, "relationship_type", "RELATES_TO")
-        rel = _one_line(rel_raw, _MAX_REL_CHARS) if isinstance(rel_raw, str) else None
+        rel = _one_line(rel_raw, _MAX_REL_CHARS) if _real_isinstance(rel_raw, str) else None
         if not rel or not _REL_RE.fullmatch(rel):
             rel = "RELATES_TO"
         edge_key = (src_uuid, tgt_uuid, rel)
@@ -563,7 +594,7 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
 
     driver = getattr(graphiti, "driver", None) or getattr(graphiti, "_driver", None)
     if not driver:
-        logger.error("Graphiti driver not found")
+        _safe_log("error", "Graphiti driver not found")
         return None
 
     node_map: Dict[str, Dict[str, Any]] = {}
@@ -677,7 +708,7 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
                 # One corrupt record must not sink the whole context.
                 continue
     except Exception as e:
-        logger.error("Error bulk fetching nodes: %s", safe_type_name(e))
+        _safe_log("error", "Error bulk fetching nodes: %s", safe_type_name(e))
         return None
 
     def is_hashy(val: str) -> bool:

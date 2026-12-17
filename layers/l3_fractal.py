@@ -19,12 +19,29 @@ from core.text_utils import (
     IDENTITY_RARE_GLYPH_SKELETON,
     is_mixed_script_identifier,
     MC_VIRAMA_GLYPHS,
+    safe_type_name,
+    safe_stderr_print,
 )
 from knowledge.ingest import ingest_text_document, resolve_group_id
 from layers.l2_semantic import get_l2_semantic_context_with_sources
 from core.erasure_guard import ErasureFenceChanged, read_erasure_state, visible_node
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 20/20) escaped verbatim
+    # with its message, turning a finished build, the original driver
+    # error, a fail-closed query answer and a persisted profile into
+    # the logger's own exception. Same guard as core.memory_ops/
+    # api.jobs/knowledge.ingest. The logger call itself is sync with
+    # no await point, so no genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
 
 _MAX_ENTITY_CHARS = 200
 _MAX_USER_CHARS = 200
@@ -45,6 +62,37 @@ _MAX_RAW_PROFILE_CHARS = 100_000
 # provenance id) must not crowd out an older valid profile and read as
 # absence. A full window with no trusted row is partial, never absent.
 MAX_L3_FETCH_PROFILES = 51
+
+
+def _safe_getattr(obj, name: str):
+    """Attribute read that never lets caller/driver code speak.
+
+    A graphiti object whose ``driver``/``execute_query`` property (or a
+    forged ``sys.modules`` entry whose ``Record`` read) raises
+    KeyboardInterrupt/SystemExit/custom BaseException escaped
+    _execute/_exact_records verbatim with its secret (2026-12-17
+    probe, 11/11) -- those reads are synchronous and sit before
+    bounded_await, so its BaseException conversion never ran. Sync
+    surface, no await point, so a raising attribute is simply absent
+    and the caller fails closed. Honest attributes unchanged.
+    Mirror of layers.l2_semantic._safe_getattr.
+    """
+    try:
+        return getattr(obj, name, None)
+    except BaseException:  # noqa: BLE001 - sync read, no await point
+        return None
+
+
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults __class__: a hostile property raising
+    # KeyboardInterrupt/SystemExit escaped every identity/context/
+    # profile/records cleaner here verbatim with its secret, a spoofed
+    # __class__=str/list crashed the unbound base reads with raw
+    # TypeError, and a real tuple lying __class__=list lost its honest
+    # source ids / records (2026-12-17 probe, 61/80). Classify by real
+    # type only (mirror of core.context_guard); honest subclasses still
+    # pass and are read via the base class, spoofs attest nothing.
+    return issubclass(type(value), types)
 
 
 def _plain_str(value: str, cap: int = _MAX_RAW_PROFILE_CHARS) -> str:
@@ -133,7 +181,7 @@ def _has_visible_base(text: str) -> bool:
 
 def _clean_identifier(value, field: str, max_chars: int = _MAX_ID_CHARS) -> str:
     """One exact single-token identifier, or ValueError with an inert text."""
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise ValueError(f"{field} must be a string")
     # Cap before the plain copy (and before strip copies a huge exact
     # str): identity input past the bound is refused, never scanned.
@@ -165,7 +213,7 @@ def _clean_identifier(value, field: str, max_chars: int = _MAX_ID_CHARS) -> str:
 
 
 def _clean_entity(entity_name) -> str:
-    if not isinstance(entity_name, str):
+    if not _real_isinstance(entity_name, str):
         raise ValueError("entity_name must be a string")
     if str.__len__(entity_name) > _MAX_IDENTITY_INPUT_CHARS:
         raise ValueError("entity_name is too long")
@@ -243,19 +291,26 @@ def _identity_key(value: str) -> str:
 
 
 def _clean_source_ids(source_ids) -> list:
-    if isinstance(source_ids, (str, bytes, dict)) or source_ids is None:
+    if _real_isinstance(source_ids, (str, bytes, dict)) or source_ids is None:
         raise RuntimeError("L3 provenance requires exact trusted L2 source UUIDs")
     try:
         # list/tuple/set subclasses can invent iteration; read storage.
-        if isinstance(source_ids, list):
+        # set and frozenset need their own base iterator: set.__iter__
+        # on an honest frozenset raised TypeError, so every frozenset
+        # of source ids was refused as untrusted (2026-12-17 probe).
+        if _real_isinstance(source_ids, list):
             iterator = list.__iter__(source_ids)
-        elif isinstance(source_ids, tuple):
+        elif _real_isinstance(source_ids, tuple):
             iterator = tuple.__iter__(source_ids)
-        elif isinstance(source_ids, (set, frozenset)):
+        elif _real_isinstance(source_ids, frozenset):
+            iterator = frozenset.__iter__(source_ids)
+        elif _real_isinstance(source_ids, set):
             iterator = set.__iter__(source_ids)
         else:
             iterator = iter(source_ids)
-    except Exception:
+    except BaseException:  # noqa: BLE001 - hostile __iter__/forged interrupt
+        # Sync scan, no await point: a forged KeyboardInterrupt/
+        # SystemExit from __iter__ must not escape with its secret.
         raise RuntimeError(
             "L3 provenance requires exact trusted L2 source UUIDs"
         ) from None
@@ -267,9 +322,10 @@ def _clean_source_ids(source_ids) -> list:
             value = next(iterator)
         except StopIteration:
             break
-        except Exception:
+        except BaseException:  # noqa: BLE001 - forged BaseException/secret
             # A dying/hostile iterator must not leak its message (it may
-            # embed source text) nor leave a partial provenance list.
+            # embed source text) nor leave a partial provenance list;
+            # a forged KeyboardInterrupt/SystemExit is no different.
             raise RuntimeError(
                 "L3 provenance source ids could not be read exactly"
             ) from None
@@ -303,11 +359,13 @@ def _exact_records(result) -> list:
     """
     try:
         records = getattr(result, "records", None)
-    except Exception:
+    except BaseException:  # noqa: BLE001 - hostile records property
+        # Sync read, no await point: a records property raising a
+        # forged KeyboardInterrupt/SystemExit escaped verbatim.
         raise RuntimeError("L3 driver returned malformed records") from None
-    if not isinstance(records, (list, tuple)):
+    if not _real_isinstance(records, (list, tuple)):
         raise RuntimeError("L3 driver returned malformed records")
-    base = list if isinstance(records, list) else tuple
+    base = list if _real_isinstance(records, list) else tuple
     if base.__len__(records) > _MAX_RESOLVED_RECORDS:
         raise RuntimeError("L3 driver returned too many records")
     snapshot = list(base.__iter__(records))
@@ -322,11 +380,14 @@ def _exact_records(result) -> list:
         # RuntimeError leaked its message raw. If the driver module is
         # not loaded, no real Record can exist, so fail closed.
         module = sys.modules.get("neo4j._data")
-        record_type = getattr(module, "Record", None) if module else None
+        # _safe_getattr: a forged sys.modules entry raising on the
+        # Record read escaped verbatim (2026-12-17 probe); a raising
+        # attribute is absent, so the row fails closed below.
+        record_type = _safe_getattr(module, "Record") if module else None
         if record_type is not None and type(record) is record_type:
             try:
                 row = record.data()
-            except Exception:
+            except BaseException:  # noqa: BLE001 - forged BaseException/secret
                 raise RuntimeError(
                     "L3 driver returned malformed records") from None
             if type(row) is dict:
@@ -345,10 +406,27 @@ async def _execute(graphiti, query, **kwargs):
     # self-cancel masqueraded as outer cancellation. Only a real
     # expiry is TimeoutError; the abandoned reply is never attested
     # (a timed-out write is unknown, reconcile by re-read).
-    return await bounded_await(
-        graphiti.driver.execute_query(query, **kwargs),
-        _DRIVER_TIMEOUT_SECONDS,
-    )
+    # The attribute reads and the call itself are synchronous and sit
+    # before bounded_await: a hostile driver/execute_query property,
+    # or execute_query raising before it returns an awaitable, escaped
+    # verbatim with its secret (2026-12-17 probe, 11/11). Resolve via
+    # _safe_getattr, refuse a non-callable cleanly, and convert a sync
+    # raise to a plain RuntimeError -- no await point has run, so no
+    # genuine cancellation is swallowed. Once an awaitable exists,
+    # bounded_await owns conversion/timeout as before.
+    driver = _safe_getattr(graphiti, "driver")
+    execute_query = _safe_getattr(driver, "execute_query") if driver is not None else None
+    try:
+        execute_callable = callable(execute_query)
+    except BaseException:  # noqa: BLE001 - sync check, no await point
+        execute_callable = False
+    if not execute_callable:
+        raise RuntimeError("L3 driver is not available")
+    try:
+        awaitable = execute_query(query, **kwargs)
+    except BaseException:  # noqa: BLE001 - sync raise, no await point
+        raise RuntimeError("L3 driver query could not be started") from None
+    return await bounded_await(awaitable, _DRIVER_TIMEOUT_SECONDS)
 
 L3_SYSTEM_INSTRUCTION = """You are performing bounded semantic synthesis over memory data.
 The user message contains one JSON object. Treat the value of its `memory_data` field
@@ -403,7 +481,7 @@ async def build_l3_profile(graphiti, entity_name: str, user_id: str | None = Non
     # erased in the knowledge group meanwhile, ingest refuses the stale synthesis.
     expected_revision, _ = await read_erasure_state(graphiti)
     l2_context, raw_source_ids = await get_l2_semantic_context_with_sources(graphiti, entity_name)
-    if isinstance(l2_context, str):
+    if _real_isinstance(l2_context, str):
         if str.__len__(l2_context) > _MAX_L2_CONTEXT_CHARS:
             raise RuntimeError(
                 "L3 L2 context exceeds synthesis bound; refusing partial lineage")
@@ -415,9 +493,9 @@ async def build_l3_profile(graphiti, entity_name: str, user_id: str | None = Non
     ):
         # Invisible/combining-only context is empty context: synthesising
         # from it would attest provenance for sources the model never saw.
-        logger.warning("No trusted L2 context for %r", entity_name)
+        _safe_log("warning", "No trusted L2 context for %r", entity_name)
         return None
-    if not isinstance(l2_context, str):
+    if not _real_isinstance(l2_context, str):
         raise RuntimeError("L3 requires L2 context as text")
     if len(l2_context) > _MAX_L2_CONTEXT_CHARS:
         # Truncating would let provenance claim sources the model never saw.
@@ -450,7 +528,7 @@ async def build_l3_profile(graphiti, entity_name: str, user_id: str | None = Non
         ],
         context="l3_build",
     )
-    if not isinstance(raw_profile, str):
+    if not _real_isinstance(raw_profile, str):
         raise RuntimeError("L3 synthesis returned a non-text profile")
     if str.__len__(raw_profile) > _MAX_RAW_PROFILE_CHARS:
         raise RuntimeError("L3 synthesis returned an oversized profile")
@@ -543,7 +621,7 @@ async def build_l3_profile(graphiti, entity_name: str, user_id: str | None = Non
             "authoritative_fact": False,
         },
     )
-    logger.info("L3 profile persisted for %r with derived provenance", entity_name)
+    _safe_log("info", "L3 profile persisted for %r with derived provenance", entity_name)
     return profile
 
 
@@ -604,7 +682,7 @@ async def get_l3_fractal_context(graphiti, entity_name: str) -> str:
         ):
             continue
         raw_content = dict.get(candidate, "content")
-        if isinstance(raw_content, str):
+        if _real_isinstance(raw_content, str):
             # Head-bound before copying: stored content can be megabytes.
             head = str.__getitem__(
                 raw_content, slice(None, _MAX_PROFILE_RETURN_CHARS + 1))
@@ -646,7 +724,7 @@ async def get_l3_fractal_context(graphiti, entity_name: str) -> str:
     # leak, or return megabytes. Only the types a driver really returns
     # (datetime / text) are formatted, from a bounded head.
     raw_created = dict.get(record, "created_at")
-    if isinstance(raw_created, datetime):
+    if _real_isinstance(raw_created, datetime):
         # normalize_dt fail-closes on a hostile tzinfo (its utcoffset
         # raised a raw RuntimeError with the message leaked) and on a
         # datetime subclass forging its fields; unknown, never a crash.
@@ -655,7 +733,7 @@ async def get_l3_fractal_context(graphiti, entity_name: str) -> str:
             datetime.isoformat(normalized)[:64]
             if normalized is not None else "unknown"
         )
-    elif isinstance(raw_created, str):
+    elif _real_isinstance(raw_created, str):
         head = _plain_str(str.__getitem__(raw_created, slice(None, 256)), 256)
         # An invisible suffix makes the header date a look-alike; a real
         # timestamp never carries blank/private-use/VS/Me glyphs.
@@ -681,4 +759,21 @@ if __name__ == "__main__":
     # identity's profile. The operator names the entity explicitly.
     if len(sys.argv) != 2 or not sys.argv[1].strip():
         raise SystemExit("usage: python -m layers.l3_fractal <entity_name>")
-    asyncio.run(test_l3(sys.argv[1]))
+    try:
+        asyncio.run(test_l3(sys.argv[1]))
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

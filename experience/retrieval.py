@@ -111,6 +111,21 @@ def _has_visible_base(text: str) -> bool:
     )
 
 
+def _is_real(value, cls) -> bool:
+    # isinstance consults the instance's __class__ attribute, so a
+    # hostile property raising KeyboardInterrupt/SystemExit/custom
+    # BaseException (secret in the message) escaped verbatim through
+    # every classification here -- tool constraints, recorded tools,
+    # patterns, driver rows and page containers (probed 2026-12-17:
+    # 113/192 holes) -- and a __class__=str/list/dict spoof passed
+    # classification then crashed base-class reads with a raw
+    # descriptor TypeError. Classify by real type (mirror of
+    # core.text_utils._is_real); honest subclasses still pass and
+    # are read through the base class. ABCs (Iterable/Mapping) keep
+    # working: issubclass consults the real class, never the instance.
+    return issubclass(type(value), cls)
+
+
 def _plain_bounded(value, cap: int) -> str | None:
     """Plain copy of a string's real content, or None when over `cap`.
 
@@ -120,7 +135,7 @@ def _plain_bounded(value, cap: int) -> str | None:
     Slicing through the base class copies the stored characters (at most
     cap+1 of them) and drops every overridden method.
     """
-    if not isinstance(value, str):
+    if not _is_real(value, str):
         return None
     plain = str.__getitem__(value, slice(0, cap + 1))
     return plain if len(plain) <= cap else None
@@ -135,7 +150,7 @@ def _base_iter(values):
     generators supplied by the caller) pass through unchanged.
     """
     for cls in (list, tuple, set, frozenset):
-        if isinstance(values, cls):
+        if _is_real(values, cls):
             return cls.__iter__(values)
     return iter(values)
 
@@ -181,13 +196,26 @@ def _normalized_names(values: Iterable[str] | None) -> set[str] | None:
     """
     if values is None:
         return None
-    if isinstance(values, str):
+    if _is_real(values, str):
         values = [values]
-    if isinstance(values, (dict, bytes)) or not isinstance(values, Iterable):
+    if _is_real(values, (dict, bytes)) or not _is_real(values, Iterable):
         raise TypeError("tool names must be a string or an iterable of strings")
     names: set[str] = set()
     scanned = 0
-    for value in _base_iter(values):
+    try:
+        iterator = _base_iter(values)
+    except BaseException:  # noqa: BLE001 - hostile constraint iterator
+        raise TypeError(
+            "tool names must be a string or an iterable of strings") from None
+    while True:
+        try:
+            value = next(iterator)
+        except StopIteration:
+            break
+        except BaseException:  # noqa: BLE001 - forged BaseException/secret
+            raise TypeError(
+                "tool names must be a string or an iterable of strings"
+            ) from None
         scanned += 1
         if scanned > _MAX_SCAN_ITEMS:
             # Empty/duplicate names never grow `names`; without a scan cap
@@ -195,7 +223,7 @@ def _normalized_names(values: Iterable[str] | None) -> set[str] | None:
             raise ValueError("too many tool names")
         if len(names) >= 1000:
             raise ValueError("too many tool names")
-        if not isinstance(value, str):
+        if not _is_real(value, str):
             raise TypeError("tool names must be clean short strings")
         cleaned = _clean_tool_name(value)
         if cleaned is None:
@@ -216,7 +244,7 @@ def _bounded_limit(limit: int) -> int:
 def _filter_text(value: str | None, field: str) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str):
+    if not _is_real(value, str):
         raise TypeError(f"{field} must be a string or None")
     # Validate and return the plain stored text: a subclass __iter__/
     # __len__ lie once hid a zero-width char from this scan while the
@@ -248,20 +276,30 @@ def _recorded_required_tools(pattern: dict) -> tuple[set[str], bool]:
         raw = dict.get(pattern, field)
         if raw is None:
             continue
-        if isinstance(raw, str):
+        if _is_real(raw, str):
             raw = [raw]
-        if isinstance(raw, (dict, bytes)) or not isinstance(raw, Iterable):
+        if _is_real(raw, (dict, bytes)) or not _is_real(raw, Iterable):
             # Corrupt recorded provenance: unknown, so constrained reuse
             # fails closed instead of crashing or inventing tool names.
             return set(), False
         scanned = 0
-        for value in _base_iter(raw):
+        try:
+            iterator = _base_iter(raw)
+        except BaseException:  # noqa: BLE001 - corrupt recorded provenance
+            return set(), False
+        while True:
+            try:
+                value = next(iterator)
+            except StopIteration:
+                break
+            except BaseException:  # noqa: BLE001 - forged BaseException
+                return set(), False  # unknown provenance, fail closed
             scanned += 1
             if scanned > _MAX_SCAN_ITEMS:
                 return set(), False  # unbounded provenance: unknown
             if value is None:
                 continue  # collect() over an OPTIONAL MATCH may yield nulls
-            if not isinstance(value, str):
+            if not _is_real(value, str):
                 return set(), False
             cleaned = _clean_tool_name(value)
             if cleaned is None:
@@ -302,7 +340,7 @@ def _assess(
     pattern passed the forbidden check unchecked (fail-open), and a
     generator of available tools silently dropped valid patterns.
     """
-    if not isinstance(pattern, dict):
+    if not _is_real(pattern, dict):
         raise TypeError("pattern must be a dict")
     required, tool_requirement_known = _recorded_required_tools(pattern)
     missing = (
@@ -385,7 +423,14 @@ def _strip_receipt(row: dict) -> None:
             for ch in unicodedata.normalize("NFKC", plain.strip()).casefold()
             if unicodedata.category(ch)[0] in "LN" and not _is_invisible(ch)
         )) == _skeleton_key("applicability"):
-            del row[key]
+            try:
+                del row[key]
+            except BaseException:  # noqa: BLE001 - hostile key hash
+                # A str-subclass key whose __hash__ raises a forged
+                # BaseException must not leak it, and the forged
+                # receipt must not ride through undeleted.
+                raise TypeError(
+                    "pattern keys must be clean plain strings") from None
 
 
 def _filter(
@@ -394,16 +439,26 @@ def _filter(
     forbidden: set[str],
     constrained: bool,
 ) -> list[dict]:
-    if isinstance(patterns, (str, bytes, dict)) or not isinstance(patterns, Iterable):
+    if _is_real(patterns, (str, bytes, dict)) or not _is_real(patterns, Iterable):
         raise TypeError("patterns must be an iterable of dicts")
     rows: list[dict] = []
     scanned = 0
-    for raw in _base_iter(patterns):
+    try:
+        iterator = _base_iter(patterns)
+    except BaseException:  # noqa: BLE001 - hostile patterns iterator
+        raise TypeError("patterns must be an iterable of dicts") from None
+    while True:
+        try:
+            raw = next(iterator)
+        except StopIteration:
+            break
+        except BaseException:  # noqa: BLE001 - forged BaseException/secret
+            raise TypeError("patterns must be an iterable of dicts") from None
         scanned += 1
         if scanned > _MAX_SCAN_ITEMS:
             raise ValueError("too many patterns")
 
-        if not isinstance(raw, dict):
+        if not _is_real(raw, dict):
             raise TypeError("patterns must be an iterable of dicts")
         # Plain copy of stored pairs; dict(raw) trusts subclass keys()/
         # __getitem__ stories about what the pattern contains.
@@ -441,18 +496,18 @@ _MAX_ROW_LIST = 1_000  # writer tool-call cap
 _MAX_ROW_ITEM_TEXT = 2_048
 
 
-def _bounded_row(record) -> dict | None:
+def _bounded_row_inner(record) -> dict | None:
     """Copy one driver row within writer-shaped bounds, or drop it.
 
     A corrupt/legacy row carrying a multi-megabyte goal or a 100k tool
     list must not blow up the caller's context; truncating silently
     would misstate the record, so an over-bound row is dropped whole.
     """
-    if isinstance(record, dict):
+    if _is_real(record, dict):
         # Base-class items: a dict subclass items() once invented an
         # innocent tools list over the stored forbidden one.
         items = dict.items(record)
-    elif isinstance(record, Mapping):
+    elif _is_real(record, Mapping):
         items = record.items()
     else:
         # Pairs sequence: keep it as pairs so duplicate keys are seen
@@ -498,6 +553,17 @@ def _bounded_row(record) -> dict | None:
     return row
 
 
+def _bounded_row(record) -> dict | None:
+    try:
+        return _bounded_row_inner(record)
+    except BaseException:  # noqa: BLE001 - corrupt driver row, drop whole
+        # A Mapping/pairs read raising KeyboardInterrupt/SystemExit/
+        # custom BaseException escaped verbatim with its secret on
+        # direct calls (_clean_records already skipped such rows).
+        # Sync read, no await point: forged means corrupt, drop it.
+        return None
+
+
 _DROP = object()
 
 
@@ -510,19 +576,19 @@ def _bounded_value(value):
     """
     if value is None or type(value) is bool:
         return value
-    if isinstance(value, str):
+    if _is_real(value, str):
         plain = _plain_bounded(value, _MAX_ROW_TEXT)
         if plain is None:
             return _DROP
         if plain.strip() and not _has_visible_base(plain):
             return ""  # invisible/phantom-only text attests no content
         return plain
-    if isinstance(value, (list, tuple)):
+    if _is_real(value, (list, tuple)):
         items = []
         for item in islice(_base_iter(value), _MAX_ROW_LIST + 1):
             if len(items) >= _MAX_ROW_LIST:
                 return _DROP
-            if isinstance(item, str):
+            if _is_real(item, str):
                 plain = _plain_bounded(item, _MAX_ROW_ITEM_TEXT)
                 if plain is None:
                     return _DROP
@@ -542,7 +608,7 @@ def _bounded_value(value):
         return value if value.bit_length() <= 63 else _DROP
     if type(value) is float:
         return value if math.isfinite(value) else _DROP
-    if isinstance(value, datetime):
+    if _is_real(value, datetime):
         # Exact rebuild from base-class fields: a datetime subclass
         # with a lying isoformat() once rode into the result and
         # forged its own timestamp downstream.
@@ -554,7 +620,7 @@ def _bounded_value(value):
             datetime.microsecond.__get__(value),
             tzinfo=datetime.tzinfo.__get__(value),
             fold=datetime.fold.__get__(value))
-    if isinstance(value, date):
+    if _is_real(value, date):
         return date(date.year.__get__(value), date.month.__get__(value),
                     date.day.__get__(value))
     return _DROP
@@ -567,7 +633,11 @@ def _clean_records(records, max_scan: int) -> list[dict]:
     for record in islice(records, max_scan):
         try:
             row = _bounded_row(record)
-        except Exception:  # noqa: BLE001 - malformed driver row, skip it
+        except BaseException:  # noqa: BLE001 - malformed driver row, skip it
+            # A row whose Mapping/pairs read raises KeyboardInterrupt/
+            # SystemExit/custom BaseException escaped verbatim with its
+            # secret: only Exception was caught. Sync scan, no await
+            # point, so a forged BaseException is just a corrupt row.
             continue
         if row is not None:
             rows.append(row)
@@ -575,10 +645,16 @@ def _clean_records(records, max_scan: int) -> list[dict]:
 
 
 def _rows(result) -> list[dict]:
-    records = getattr(result, "records", None)
-    if isinstance(records, (str, bytes, dict)) or records is None:
+    try:
+        # A provider records property / iterator can raise a forged
+        # BaseException verbatim with its secret; sync read, no await
+        # point, so it is just a malformed result: no rows attested.
+        records = getattr(result, "records", None)
+        if _is_real(records, (str, bytes, dict)) or records is None:
+            return []
+        return _clean_records(_base_iter(records), _MAX_SCAN_ITEMS)
+    except BaseException:  # noqa: BLE001 - malformed provider result
         return []
-    return _clean_records(_base_iter(records), _MAX_SCAN_ITEMS)
 
 
 def _raw_page_fingerprint(raw_page: list) -> tuple[str, ...]:
@@ -594,7 +670,7 @@ def _raw_page_fingerprint(raw_page: list) -> tuple[str, ...]:
     tokens = []
     for index, record in enumerate(raw_page):
         token = None
-        if isinstance(record, dict):
+        if _is_real(record, dict):
             for key in ("run_id", "uuid"):
                 token = _plain_bounded(dict.get(record, key), 512)
                 if token:
@@ -609,7 +685,7 @@ def _raw_page_fingerprint(raw_page: list) -> tuple[str, ...]:
 
 
 def _run_id_key(row) -> str | None:
-    run_id = dict.get(row, "run_id") if isinstance(row, dict) else None
+    run_id = dict.get(row, "run_id") if _is_real(row, dict) else None
     plain = _plain_bounded(run_id, 512)
     if plain is None or not plain.strip():
         return None
@@ -694,10 +770,16 @@ async def _read_success_pattern_page(
     # the raw count too: pagination must advance by records the driver
     # actually returned, not by rows surviving cleaning, or one corrupt
     # row in a full page silently hides every later valid pattern.
-    records = getattr(result, "records", None)
-    if isinstance(records, (str, bytes, dict)) or records is None:
+    try:
+        # Same forged-BaseException provider surface as _rows: a
+        # records property/iterator raising KeyboardInterrupt with a
+        # secret must not escape; malformed page, nothing attested.
+        records = getattr(result, "records", None)
+        if _is_real(records, (str, bytes, dict)) or records is None:
+            return [], 0, ()
+        raw_page = list(islice(_base_iter(records), bounded_size))
+    except BaseException:  # noqa: BLE001 - malformed provider page
         return [], 0, ()
-    raw_page = list(islice(_base_iter(records), bounded_size))
     return (
         _clean_records(raw_page, bounded_size),
         len(raw_page),

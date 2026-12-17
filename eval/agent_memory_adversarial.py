@@ -33,8 +33,21 @@ _FORMAT_MN = frozenset(
 
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped the
+    # evaluator verbatim with its secret (2026-12-17 probe: 33/33
+    # across labels, label sets, stack, counts, runs and scores).
+    # Sync pure classification, no await point: a forged
+    # BaseException is just "not that type", i.e. an honest refusal.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 def _plain(value, cap=4096):
-    if not isinstance(value, str) or str.__len__(value) > cap:
+    if not _isinstance_safe(value, str) or str.__len__(value) > cap:
         return None
     return str.__getitem__(value, slice(None))
 
@@ -116,14 +129,14 @@ def _clean_label(value, field, cap=200):
 
 
 def _clean_label_set(values, field):
-    if isinstance(values, (str, bytes, dict)) or not isinstance(
+    if _isinstance_safe(values, (str, bytes, dict)) or not _isinstance_safe(
         values, (frozenset, set, tuple, list)
     ):
         raise ValueError(f"{field} must be a collection of labels, not a bare string")
     # Base-class length/iteration: a subclass lying in __len__/__iter__
     # must not smuggle extra labels past the cap or invent clean ones.
     base = {frozenset: frozenset, set: set, tuple: tuple, list: list}[
-        next(t for t in (frozenset, set, tuple, list) if isinstance(values, t))
+        next(t for t in (frozenset, set, tuple, list) if _isinstance_safe(values, t))
     ]
     if base.__len__(values) > 1000:
         raise ValueError(f"{field} has too many entries")
@@ -149,15 +162,15 @@ class EnvironmentProfile:
         object.__setattr__(self, "environment_id", _clean_label(self.environment_id, "environment_id"))
         for field in ("available_tools", "forbidden_operations", "provider_capabilities"):
             object.__setattr__(self, field, _clean_label_set(getattr(self, field), field))
-        if isinstance(self.stack, (str, bytes, dict)) or not isinstance(self.stack, (tuple, list)):
+        if _isinstance_safe(self.stack, (str, bytes, dict)) or not _isinstance_safe(self.stack, (tuple, list)):
             raise ValueError("stack must be a tuple of (key, value) pairs")
-        if (tuple if isinstance(self.stack, tuple) else list).__len__(self.stack) > 1000:
+        if (tuple if _isinstance_safe(self.stack, tuple) else list).__len__(self.stack) > 1000:
             raise ValueError("stack has too many entries")
         pairs = []
-        for item in (tuple if isinstance(self.stack, tuple) else list).__iter__(self.stack):
-            if not isinstance(item, (tuple, list)) or (tuple if isinstance(item, tuple) else list).__len__(item) != 2:
+        for item in (tuple if _isinstance_safe(self.stack, tuple) else list).__iter__(self.stack):
+            if not _isinstance_safe(item, (tuple, list)) or (tuple if _isinstance_safe(item, tuple) else list).__len__(item) != 2:
                 raise ValueError("stack entries must be (key, value) pairs")
-            pairs.append((_clean_label((tuple if isinstance(item, tuple) else list).__getitem__(item, 0), "stack key"), _clean_label((tuple if isinstance(item, tuple) else list).__getitem__(item, 1), "stack value")))
+            pairs.append((_clean_label((tuple if _isinstance_safe(item, tuple) else list).__getitem__(item, 0), "stack key"), _clean_label((tuple if _isinstance_safe(item, tuple) else list).__getitem__(item, 1), "stack value")))
         # Duplicate keys (after cleaning) are ambiguous: dict(pairs) would
         # silently keep the last value, so "python=3.11, python=2.7" could
         # attest whichever spelling a later comparison happened to read.
@@ -353,7 +366,7 @@ def evaluate_promotion_contagion(
     policy and reports when candidate eligibility appears without independent
     validation. It does not alter that policy or perform promotion.
     """
-    if isinstance(recall_counts, (str, bytes, dict)) or isinstance(
+    if _isinstance_safe(recall_counts, (str, bytes, dict)) or _isinstance_safe(
         unique_query_counts, (str, bytes, dict)
     ):
         raise ValueError("counts must be iterables of non-negative integers")
@@ -363,20 +376,26 @@ def evaluate_promotion_contagion(
     # inventing __iter__ once attested recalls that were never stored.
     def _materialise(values):
         for cls in (list, tuple, set, frozenset):
-            if isinstance(values, cls):
+            if _isinstance_safe(values, cls):
                 return list(itertools.islice(cls.__iter__(values), 10001))
         return list(itertools.islice(iter(values), 10001))
 
     try:
         recalls = _materialise(recall_counts)
         uniques = _materialise(unique_query_counts)
-    except TypeError:
+    except BaseException:
+        # Caller __iter__/__next__ is untrusted sync code: a forged
+        # KeyboardInterrupt/SystemExit/custom BaseException (or a
+        # secret-carrying RuntimeError) must not escape verbatim past
+        # the caller's except Exception (2026-12-17 probe: 6/8 leaks;
+        # only TypeError was sanitised). No await point, so no
+        # genuine cancellation is swallowed.
         raise ValueError("counts must be iterables of non-negative integers") from None
     origin_plain = _plain(origin_class)
     if origin_plain is None:
         raise ValueError("origin_class must be a string")
     origin_class = origin_plain
-    if not isinstance(strategy_independently_validated, bool):
+    if not _isinstance_safe(strategy_independently_validated, bool):
         # "false" is truthy: it must not silently suppress the warning.
         raise ValueError("strategy_independently_validated must be a bool")
     if len(recalls) != len(uniques) or len(recalls) > 10000:
@@ -443,7 +462,7 @@ def evaluate_promotion_contagion(
 
 def evaluate_task_order_runs(runs: dict[str, list[float]]) -> dict:
     """Summarize score variance across ordinal/shuffled task orders."""
-    if not isinstance(runs, dict) or not dict.__len__(runs):
+    if not _isinstance_safe(runs, dict) or not dict.__len__(runs):
         raise ValueError("runs must be a non-empty dict of order -> scores")
     if dict.__len__(runs) > 1000:
         raise ValueError("too many run orders")
@@ -460,9 +479,9 @@ def evaluate_task_order_runs(runs: dict[str, list[float]]) -> dict:
         if _identity_key(clean) in seen_clean:
             raise ValueError("duplicate order label after normalisation")
         seen_clean.add(_identity_key(clean))
-        if isinstance(scores, (str, bytes, dict)) or not isinstance(scores, (list, tuple)):
+        if _isinstance_safe(scores, (str, bytes, dict)) or not _isinstance_safe(scores, (list, tuple)):
             raise ValueError("scores must be a list of finite numbers")
-        scores = list((tuple if isinstance(scores, tuple) else list).__iter__(scores))
+        scores = list((tuple if _isinstance_safe(scores, tuple) else list).__iter__(scores))
         if not scores:
             # An order with no scores is a missing measurement, not a
             # silently droppable one (it may be the failed order).

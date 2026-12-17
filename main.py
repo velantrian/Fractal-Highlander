@@ -52,10 +52,19 @@ _FORMAT_MN = frozenset(
 
 # Mc viramas / musical stems render as nothing on a Latin/Cyrillic base
 # yet are category Mc, so a virama suffix minted a twin entity.
-from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name, strict_json_float
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_stderr_print, safe_type_name, strict_json_float
 
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 _INT_RE = re.compile(r"-?[0-9]+\Z")
+
+class CliRefusal(SystemExit):
+    """Typed operator refusal: the only string-coded exit main() prints.
+
+    Commands raise this instead of SystemExit("Refusing: ..."), so a
+    forged SystemExit(secret) from a lower layer is distinguishable
+    from an intentional refusal and is sanitised to a type name.
+    Still a SystemExit, so direct cmd_* callers keep the old contract.
+    """
 _FLOAT_RE = re.compile(r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 
 
@@ -206,7 +215,7 @@ async def cmd_seed(args):
 
 async def cmd_clear(args):
     if args.confirm != "CLEAR_ALL_MEMORY":
-        raise SystemExit("Refusing destructive clear: pass --confirm CLEAR_ALL_MEMORY")
+        raise CliRefusal("Refusing destructive clear: pass --confirm CLEAR_ALL_MEMORY")
     graphiti = await ensure_graphiti()
     # Bounded (2026-12-16 probe): the raw delete was unbounded -- a
     # hanging driver hung the destructive command forever, one
@@ -277,7 +286,7 @@ async def cmd_l1(args):
         or _has_control_or_format(args.query)
         or not _has_visible_identity(args.query)
     ):
-        raise SystemExit(
+        raise CliRefusal(
             f"Refusing: --query must be <= {_MAX_QUERY_CHARS} visible chars "
             "without control/format/invisible characters"
         )
@@ -321,7 +330,7 @@ async def cmd_dedupe_entities(args):
 
 async def cmd_dedupe_episodes(args):
     if args.purge_deleted_days is not None and not args.apply:
-        raise SystemExit("Refusing: --purge-deleted-days only takes effect with --apply; not silently ignoring it")
+        raise CliRefusal("Refusing: --purge-deleted-days only takes effect with --apply; not silently ignoring it")
     await dedupe_episodes_main(
         dry_run=not args.apply,
         purge_days=args.purge_deleted_days if args.apply else None,
@@ -371,13 +380,13 @@ async def cmd_memory_consolidate_preview(args):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError:
-        raise SystemExit(f"Refusing: {path} is not a regular file") from None
+        raise CliRefusal(f"Refusing: {path} is not a regular file") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise SystemExit(f"Refusing: {path} is not a regular file")
+            raise CliRefusal(f"Refusing: {path} is not a regular file")
         if info.st_size > _MAX_CONSOLIDATE_BYTES:
-            raise SystemExit(f"Refusing: candidate file exceeds {_MAX_CONSOLIDATE_BYTES} bytes")
+            raise CliRefusal(f"Refusing: candidate file exceeds {_MAX_CONSOLIDATE_BYTES} bytes")
         chunks = []
         remaining = _MAX_CONSOLIDATE_BYTES + 1
         while remaining > 0:
@@ -390,7 +399,7 @@ async def cmd_memory_consolidate_preview(args):
     finally:
         os.close(fd)
     if len(raw) > _MAX_CONSOLIDATE_BYTES:
-        raise SystemExit(f"Refusing: candidate file exceeds {_MAX_CONSOLIDATE_BYTES} bytes")
+        raise CliRefusal(f"Refusing: candidate file exceeds {_MAX_CONSOLIDATE_BYTES} bytes")
 
     def _no_duplicate_keys(pairs):
         obj = {}
@@ -411,17 +420,17 @@ async def cmd_memory_consolidate_preview(args):
             parse_float=strict_json_float,
         )
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
-        raise SystemExit(f"Refusing: candidate file is not valid JSON ({safe_type_name(exc)})") from None
+        raise CliRefusal(f"Refusing: candidate file is not valid JSON ({safe_type_name(exc)})") from None
     if isinstance(payload, list):
         candidates = payload
     elif isinstance(payload, dict) and isinstance(payload.get("candidates", []), list):
         candidates = payload.get("candidates", [])
     else:
-        raise SystemExit('Refusing: candidate file must be a JSON list or {"candidates": [...]}')
+        raise CliRefusal('Refusing: candidate file must be a JSON list or {"candidates": [...]}')
     try:
         plan = plan_consolidation(candidates)
     except ValueError as exc:
-        raise SystemExit(f"Refusing: {_safe_error_message(exc)}") from None
+        raise CliRefusal(f"Refusing: {_safe_error_message(exc)}") from None
     print(json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False))
 
 
@@ -528,14 +537,36 @@ def main():
     try:
         asyncio.run(args.func(args))
     except KeyboardInterrupt:
-        print("Interrupted", file=sys.stderr)
+        safe_stderr_print("Interrupted")
         raise SystemExit(130) from None
+    except CliRefusal as exc:
+        # Intentional typed refusal: one sanitised line (the message
+        # may carry an operator path), exit 1 as the interpreter did
+        # for a string-coded SystemExit. Exact type only: a forged
+        # subclass from a lower layer can carry a plain secret that
+        # credential redaction would not claim (probe 2026-12-17).
+        if type(exc) is not CliRefusal:
+            safe_stderr_print(f"❌ {safe_type_name(exc)}")
+            raise SystemExit(1) from None
+        safe_stderr_print(f"❌ {_safe_error_message(exc).split(': ', 1)[-1]}")
+        raise SystemExit(1) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a forged string/object
+        # code would be printed by the interpreter verbatim.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"❌ {safe_type_name(exc)}")
+        raise SystemExit(1) from None
     except Exception as exc:
         # One sanitised line, stable exit code, no traceback noise/leaks.
         # KeyError/AttributeError & co escaped the old narrow tuple and
         # dumped a raw traceback (credential-bearing text included).
-        # KeyboardInterrupt/SystemExit are BaseException and still pass.
-        print(f"❌ {_safe_error_message(exc)}", file=sys.stderr)
+        safe_stderr_print(f"❌ {_safe_error_message(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - forged, type only
+        # A custom BaseException is never a legitimate CLI error:
+        # its message is not even redacted, just the safe type name.
+        safe_stderr_print(f"❌ {safe_type_name(exc)}")
         raise SystemExit(1) from None
 
 

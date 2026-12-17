@@ -17,7 +17,12 @@ from core.text_utils import (
     MC_VIRAMA_GLYPHS,
     safe_type_name,
 )
-from .models import ExperienceIngestRequest, _tag_identity_key
+from .models import (
+    ExperienceIngestRequest,
+    ExperienceProvenance,
+    ToolCallProvenance,
+    _tag_identity_key,
+)
 from .redaction import redact_text, redact_value
 
 
@@ -70,6 +75,25 @@ _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 _DRIVER_TIMEOUT_S = 180.0
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults a hostile __class__ property, which can
+    # raise BaseException+secret verbatim (probe 2026-12-17: 39/52
+    # leaked through every raw site in this module) or spoof a type
+    # it does not store. Classify by real type only; honest
+    # subclasses still pass and are read through the base class.
+    return issubclass(type(value), types)
+
+
+def _safe_str(value) -> str:
+    # str() on a hostile object runs its __str__/__repr__, which can
+    # raise BaseException+secret into hash/stack material.
+    if _real_isinstance(value, str):
+        return str.__getitem__(value, slice(None))
+    try:
+        return str(value)
+    except BaseException:
+        return ""
+
 def _has_visible_base(value: str) -> bool:
     # Letter/digit/other-symbol only: "..."/"$" attested a phantom
     # project/repo/tag no reader can name (same rule as the models).
@@ -85,7 +109,7 @@ def _has_visible_base(value: str) -> bool:
 
 def _plain_str(value, field: str, max_raw: int = _MAX_RAW_TEXT) -> str:
     """Rebuild a plain str without subclass hooks, bounded before copying."""
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise TypeError(f"{field} must be a string")
     if str.__len__(value) > max_raw:
         raise ValueError(f"{field} is too long")
@@ -132,12 +156,12 @@ def _snapshot_list(values, field: str, max_scan: int = _MAX_CHILD_SCAN) -> list:
     the writer or falsify truncated accounting."""
     if values is None:
         return []
-    if isinstance(values, list):
+    if _real_isinstance(values, list):
         count = list.__len__(values)
         if count > max_scan:
             raise ValueError(f"{field} has too many items")
         return [list.__getitem__(values, i) for i in range(count)]
-    if isinstance(values, tuple):
+    if _real_isinstance(values, tuple):
         count = tuple.__len__(values)
         if count > max_scan:
             raise ValueError(f"{field} has too many items")
@@ -150,7 +174,7 @@ def _norm(value: str) -> str:
     # not a parallel partition. Invisible/blank glyphs are dropped so a
     # twin hashes as the honest spelling instead of minting a new context.
     # __bool__-lying str subclass must not hash as the empty context.
-    text = unicodedata.normalize("NFC", value if isinstance(value, str) else "")
+    text = unicodedata.normalize("NFC", value if _real_isinstance(value, str) else "")
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
@@ -231,7 +255,7 @@ def _canonical_string_list(values) -> list[str]:
     cleaned = set()
     seen_keys: dict[str, str] = {}
     for value in _snapshot_list(values, "tags", max_scan=256):
-        if not isinstance(value, str):
+        if not _real_isinstance(value, str):
             raise TypeError("tags must be strings")
         item = _safe_text(value, 256)
         if item:
@@ -276,14 +300,17 @@ def _canonical_json(value) -> str:
     # refuse on readback, yet _json_digest attested them. Redaction maps
     # non-finite floats to None upstream; the emitter itself must still
     # fail closed instead of minting invalid JSON for any future caller.
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-        allow_nan=False,
-    )
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=_safe_str,
+            allow_nan=False,
+        )
+    except BaseException:
+        raise ValueError("value is not canonical JSON") from None
 
 
 def _utf8(text: str, field: str) -> bytes:
@@ -306,17 +333,17 @@ def _child_uuid(run_uuid: str, kind: str, index: int) -> str:
 
 def _hashable_stack_value(value):
     value = redact_value(value)
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         return _norm(value)
-    if isinstance(value, dict):
-        return {_norm(str(key)): _hashable_stack_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
+    if _real_isinstance(value, dict):
+        return {_norm(_safe_str(key)): _hashable_stack_value(item) for key, item in value.items()}
+    if _real_isinstance(value, (list, tuple)):
         return [_hashable_stack_value(item) for item in value]
-    if isinstance(value, float) and not math.isfinite(value):
+    if _real_isinstance(value, float) and not math.isfinite(value):
         return None
-    if isinstance(value, (bool, int, float)) or value is None:
+    if _real_isinstance(value, (bool, int, float)) or value is None:
         return value
-    return _norm(str(value))
+    return _norm(_safe_str(value))
 
 
 def _plain_stack(stack) -> dict:
@@ -327,7 +354,7 @@ def _plain_stack(stack) -> dict:
     before the 256-entry cap was an unbounded copy. First 4096 stored
     pairs only; downstream caps/sorts unchanged for honest stacks.
     """
-    if not isinstance(stack, dict):
+    if not _real_isinstance(stack, dict):
         return {}
     return dict(islice(dict.items(stack), 4096))
 
@@ -347,17 +374,17 @@ def compute_context_hash(req: ExperienceIngestRequest) -> str:
     # the first-inserted 256 while ingest stored the first-sorted 256:
     # the same context hashed differently by insertion order and the
     # attested hash did not describe the stored stack. Fail closed.
-    if isinstance(req.stack, dict) and dict.__len__(req.stack) > MAX_STACK_ENTRIES:
+    if _real_isinstance(req.stack, dict) and dict.__len__(req.stack) > MAX_STACK_ENTRIES:
         raise ValueError("stack must have at most 256 entries")
-    stack = redact_value(_plain_stack(req.stack)) if isinstance(req.stack, dict) else {}
-    if not isinstance(stack, dict):
+    stack = redact_value(_plain_stack(req.stack)) if _real_isinstance(req.stack, dict) else {}
+    if not _real_isinstance(stack, dict):
         stack = {}
     # v3: stack is a sorted list of [norm_key, value] pairs, not a dict.
     # The v2 dict silently overwrote norm-colliding keys ({"A": "1",
     # "a": "2"} hashed as {"a": "2"}) and depended on insertion order
     # for equal norm keys. Pairs keep every entry and sort canonically.
     pairs = [
-        [_norm(str(key)), _hashable_stack_value(value)]
+        [_norm(_safe_str(key)), _hashable_stack_value(value)]
         for key, value in list(stack.items())[:MAX_STACK_ENTRIES]
     ]
     pairs.sort(key=lambda pair: (pair[0], _canonical_json(pair[1])))
@@ -400,8 +427,15 @@ def canonical_tool_args(args: dict | None) -> tuple[str | None, str | None]:
     """
     if args is None:
         return None, None
+    if not _real_isinstance(args, dict):
+        raise TypeError("tool args must be a dict or None")
     safe_args = _redact_value(args)
-    encoded = json.dumps(safe_args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    try:
+        encoded = json.dumps(safe_args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except BaseException:
+        # A nested hostile object survives redaction as itself and
+        # the encoder's type checks consult its __class__.
+        raise TypeError("tool args must be JSON values") from None
     digest = sha256(_utf8(encoded, "tool args")).hexdigest()
     if len(encoded) > MAX_ARGS_JSON_CHARS:
         marker = json.dumps(
@@ -428,11 +462,18 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
     are enveloped; the omitted count is stated, not hidden.
     """
     run_provenance = req.provenance
+    if run_provenance is not None and not _real_isinstance(
+            run_provenance, ExperienceProvenance):
+        raise TypeError("provenance must be ExperienceProvenance or None")
     tool_entries: list[dict] = []
     all_tool_calls = _snapshot_list(req.tool_calls, "tool_calls")
 
     for index, call in enumerate(all_tool_calls[:MAX_TOOL_CALLS]):
         tool_provenance = call.provenance
+        if tool_provenance is not None and not _real_isinstance(
+                tool_provenance, ToolCallProvenance):
+            raise TypeError(
+                "tool provenance must be ToolCallProvenance or None")
         tool_entries.append(
             {
                 "index": index,
@@ -446,7 +487,7 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                         (TOOL_PROVENANCE_VERSION,),
                         "tool provenance version",
                     )
-                    if tool_provenance
+                    if tool_provenance is not None
                     else TOOL_PROVENANCE_VERSION
                 ),
                 "provenance_state": (
@@ -455,12 +496,12 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                         _PROVENANCE_STATES,
                         "tool provenance_state",
                     )
-                    if tool_provenance
+                    if tool_provenance is not None
                     else "unknown"
                 ),
                 "canonical_tool_id": (
                     _clean_optional(tool_provenance.canonical_tool_id, identifier=True)
-                    if tool_provenance
+                    if tool_provenance is not None
                     else None
                 ),
                 "tool_version": (
@@ -468,7 +509,7 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                 ),
                 "tool_schema_digest": (
                     _clean_optional(tool_provenance.tool_schema_digest, identifier=True)
-                    if tool_provenance
+                    if tool_provenance is not None
                     else None
                 ),
                 "capabilities": _canonical_string_list(
@@ -482,7 +523,7 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                 ),
                 "parent_span_id": (
                     _clean_optional(tool_provenance.parent_span_id, identifier=True)
-                    if tool_provenance
+                    if tool_provenance is not None
                     else None
                 ),
                 "args_sha256": _args_digest(call.args),
@@ -509,7 +550,7 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                 (EXPERIENCE_PROVENANCE_VERSION,),
                 "provenance version",
             )
-            if run_provenance
+            if run_provenance is not None
             else EXPERIENCE_PROVENANCE_VERSION
         ),
         "provenance_state": (
@@ -518,7 +559,7 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                 _PROVENANCE_STATES,
                 "provenance_state",
             )
-            if run_provenance
+            if run_provenance is not None
             else "unknown"
         ),
         "provider": _clean_optional(run_provenance.provider, identifier=True) if run_provenance else None,
@@ -530,7 +571,7 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
         ),
         "capability_profile_hash": (
             _clean_optional(run_provenance.capability_profile_hash, identifier=True)
-            if run_provenance
+            if run_provenance is not None
             else None
         ),
         "trace_id": _clean_optional(run_provenance.trace_id, identifier=True) if run_provenance else None,
@@ -613,7 +654,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     removed, and an erased (tombstoned/deleted/quarantined) run_id is refused
     instead of being silently resurrected or stored invisibly.
     """
-    if req.run_id is not None and not isinstance(req.run_id, str):
+    if req.run_id is not None and not _real_isinstance(req.run_id, str):
         raise TypeError("run_id must be a string or None")
     # Identity is never silently rewritten: truncation collided distinct
     # run_ids sharing a 200-char prefix (one replaced the other), and
@@ -681,19 +722,22 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     tool_chain = _tool_chain(tool_calls)
     tool_chain_hash = _json_digest(tool_chain) if tool_chain else None
 
-    stack = redact_value(_plain_stack(req.stack)) if isinstance(req.stack, dict) else {}
-    if not isinstance(stack, dict):
+    stack = redact_value(_plain_stack(req.stack)) if _real_isinstance(req.stack, dict) else {}
+    if not _real_isinstance(stack, dict):
         stack = {}
-    stack_items = sorted(stack.items(), key=lambda item: str(item[0]))[:MAX_STACK_ENTRIES]
+    stack_items = sorted(stack.items(), key=lambda item: _safe_str(item[0]))[:MAX_STACK_ENTRIES]
     # Truncated keys can collide ("x"*256+"A" vs +"B"): keep the first
     # entry instead of silently overwriting it, as redaction does.
     bounded_stack: dict[str, object] = {}
     for key, value in stack_items:
-        clean_key = _plain_str(str(key), "stack key")[:256]
+        clean_key = _plain_str(_safe_str(key), "stack key")[:256]
         if clean_key not in bounded_stack:
             bounded_stack[clean_key] = value
     # Fail closed on non-JSON stack values before any durable write.
-    stack_json = json.dumps(bounded_stack, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    try:
+        stack_json = json.dumps(bounded_stack, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    except BaseException:
+        raise ValueError("stack must contain JSON values") from None
     _utf8(stack_json, "stack")
     if len(stack_json) > MAX_ARGS_JSON_CHARS:
         stack_json = json.dumps(
@@ -715,7 +759,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         )
 
     stack_kv = [
-        f"{_kv_part(key)}={_kv_part(_safe_text(str(value), 512) or '')}"
+        f"{_kv_part(key)}={_kv_part(_safe_text(_safe_str(value), 512) or '')}"
         for key, value in bounded_stack.items()
     ]
 
@@ -785,19 +829,21 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     # deleted/quarantined/tombstoned row and resurrected the run.
     # Base-class __len__ too: a lying __len__ returning 0 (or raising)
     # hid the erased row above the base-class __getitem__ guard.
-    if isinstance(records, (list, tuple)) and (
-        list.__len__(records) if isinstance(records, list)
+    if _real_isinstance(records, (list, tuple)) and (
+        list.__len__(records) if _real_isinstance(records, list)
         else tuple.__len__(records)
     ) > 0:
-        row = (list.__getitem__ if isinstance(records, list)
+        row = (list.__getitem__ if _real_isinstance(records, list)
                else tuple.__getitem__)(records, 0)
         def _flag(name):
-            if isinstance(row, dict):
+            if _real_isinstance(row, dict):
                 return dict.get(row, name)
             try:
                 return row[name]
-            except Exception:
-                return None
+            except BaseException:
+                raise ValueError(
+                    "erasure guard row is unreadable; refusing ingest"
+                ) from None
         if _flag("deleted") or _flag("quarantined") or _flag("tombstoned"):
             raise ValueError(
                 "run_id was erased or quarantined; refusing to resurrect it"
@@ -980,7 +1026,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         "index": index,
         "framework": _clean_optional(test_run.framework, identifier=True),
         "command": _safe_text(test_run.command, 4000),
-        "passed": test_run.passed if isinstance(test_run.passed, bool) else None,
+        "passed": test_run.passed if _real_isinstance(test_run.passed, bool) else None,
         "duration_ms": _checked_int(test_run.duration_ms, "duration_ms", minimum=0, maximum=315_576_000_000),
         "summary": _safe_text(test_run.summary, 2000),
     } for index, test_run in enumerate(test_runs)]

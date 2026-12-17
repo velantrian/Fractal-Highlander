@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import math
 import re
+import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
@@ -10,7 +11,7 @@ from core.config import get_config
 from core.datetime_utils import normalize_dt
 from core.instance import get_instance_user_id
 from core.memory_ops import MemoryOps
-from core.text_utils import fold_seen_lookalikes, is_mixed_script_identifier, MC_VIRAMA_GLYPHS
+from core.text_utils import fold_seen_lookalikes, is_mixed_script_identifier, MC_VIRAMA_GLYPHS, safe_type_name, safe_stderr_print
 
 # A century of hours is already "all recent context"; anything larger is a
 # caller bug (or nan/inf/bool garbage) and must fail as ValueError, not as
@@ -273,6 +274,15 @@ def _text_digest(text: str) -> str:
     return hashlib.sha256(" ".join(words).encode("utf-8")).hexdigest()
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults a hostile __class__ property, which can
+    # raise BaseException (with a secret) verbatim, and a spoofed
+    # __class__ attests a type the object does not have, crashing
+    # the unbound base-class read. type() never consults __class__;
+    # honest subclasses still pass and read via the base class
+    # (probed 2026-12-17, HOLES=20/30).
+    return issubclass(type(value), types)
+
 def _validate_hours_back(hours_back) -> float:
     # Exact types only: an int/float subclass can lie in __float__ (stored
     # 1e9 reported as 24), and a huge plain int must fail as ValueError,
@@ -295,7 +305,7 @@ def _plain_capped(value, cap: int) -> str | None:
     cannot forge the query or the rendered episode text, and the cap is
     applied before any scanning of a huge string.
     """
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return None
     return str.__getitem__(value, slice(0, cap))
 
@@ -417,7 +427,10 @@ def _allowed_group_ids() -> set:
             memory.knowledge_group_id,
             memory.experience_group_id,
         )
-    except Exception:
+    except BaseException:
+        # Sync read, no await point: a hostile config property raising
+        # KeyboardInterrupt/SystemExit+secret is an unreadable config,
+        # not a genuine cancellation (probed 2026-12-17, HOLES=7/11).
         return set()
     return {g for g in groups if type(g) is str and g.strip()}
 
@@ -479,23 +492,36 @@ async def get_l1_context(graphiti, user_context: str, hours_back: int = 24) -> s
                 or any("failed_scopes" in vars(cls)
                        for cls in type(result).__mro__)
             )
-        except Exception:
+        except BaseException:
             present = True
         if present:
             incomplete.append("search status unreadable")
-    except Exception:
+    except BaseException:
         failed = None
         incomplete.append("search status unreadable")
-    if isinstance(failed, (list, tuple)):
+    if _real_isinstance(failed, (list, tuple)):
+        # Base-class length/iterator only: truthiness of a list/tuple
+        # subclass consults hostile __bool__ (KeyboardInterrupt+secret
+        # escaped verbatim; a lying False hid a failed scope and the
+        # partial search rendered complete — probed 2026-12-17,
+        # HOLES=7/11). Scan is capped: names show at most 8, so a
+        # multi-million row list must not be walked whole.
+        is_list = _real_isinstance(failed, list)
+        failed_len = list.__len__(failed) if is_list else tuple.__len__(failed)
         names = []
-        for item in list.__iter__(failed) if isinstance(failed, list) else tuple.__iter__(failed):
+        iterator = list.__iter__(failed) if is_list else tuple.__iter__(failed)
+        for _ in range(min(failed_len, 64)):
+            item = next(iterator)
             if type(item) is str and item.strip() and len(names) < 8:
                 names.append(" ".join(_inert(item[:64]).split()))
         if names:
             incomplete.append("scopes not searched: " + ", ".join(names))
-        elif failed:
+        elif failed_len:
             incomplete.append("some scopes not searched")
-    elif failed:
+    elif failed is not None:
+        # Any other present value (truthy or not, hostile __bool__
+        # included) is an unreadable status, never completeness;
+        # truthiness itself is never consulted.
         incomplete.append("some scopes not searched")
     # SearchResult.truncated (a cap cut rows/text) was ignored, so a
     # truncated search rendered as complete recent context and a
@@ -514,11 +540,11 @@ async def get_l1_context(graphiti, user_context: str, hours_back: int = 24) -> s
                 or any("truncated" in vars(cls)
                        for cls in type(result).__mro__)
             )
-        except Exception:
+        except BaseException:
             present = True
         if present and "search status unreadable" not in incomplete:
             incomplete.append("search status unreadable")
-    except Exception:
+    except BaseException:
         if "search status unreadable" not in incomplete:
             incomplete.append("search status unreadable")
     else:
@@ -530,10 +556,10 @@ async def get_l1_context(graphiti, user_context: str, hours_back: int = 24) -> s
                 incomplete.append("search status unreadable")
     try:
         episodes = result.episodes
-    except Exception:
+    except BaseException:
         episodes = []
         incomplete.append("episode list unreadable")
-    if episodes is None or isinstance(episodes, (str, bytes, dict)):
+    if episodes is None or _real_isinstance(episodes, (str, bytes, dict)):
         if episodes is not None:
             incomplete.append("episode list unreadable")
         episodes = []
@@ -552,15 +578,15 @@ async def get_l1_context(graphiti, user_context: str, hours_back: int = 24) -> s
         # Base-class iterators: a list/tuple/set subclass must not invent
         # episodes that are not in its storage. Plain generators keep the
         # trusted-iterator behaviour (dying mid-stream is handled below).
-        if isinstance(episodes, list):
+        if _real_isinstance(episodes, list):
             iterator = list.__iter__(episodes)
-        elif isinstance(episodes, tuple):
+        elif _real_isinstance(episodes, tuple):
             iterator = tuple.__iter__(episodes)
-        elif isinstance(episodes, (set, frozenset)):
+        elif _real_isinstance(episodes, (set, frozenset)):
             iterator = type(episodes).__iter__(episodes) if type(episodes) in (set, frozenset) else set.__iter__(episodes)
         else:
             iterator = iter(episodes)
-    except Exception:
+    except BaseException:
         iterator = iter(())
         incomplete.append("episode stream unreadable")
     scanned = 0
@@ -569,7 +595,7 @@ async def get_l1_context(graphiti, user_context: str, hours_back: int = 24) -> s
             episode = next(iterator)
         except StopIteration:
             break
-        except Exception:
+        except BaseException:
             # A driver iterator dying mid-stream must not sink the whole
             # context; what was already collected stays honestly usable,
             # but the partial stream must be named, not read as complete.
@@ -678,7 +704,7 @@ async def get_l1_context(graphiti, user_context: str, hours_back: int = 24) -> s
             incomplete.append("more episodes beyond scan limit not examined")
         except StopIteration:
             pass
-        except Exception:
+        except BaseException:
             incomplete.append("episode stream ended early")
 
     recent = list(recent_by_key.values())
@@ -717,4 +743,21 @@ async def test_l1():
 
 
 if __name__ == "__main__":
-    asyncio.run(test_l1())
+    try:
+        asyncio.run(test_l1())
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

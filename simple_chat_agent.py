@@ -52,6 +52,41 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults a hostile __class__ property: one raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped verbatim
+    # with its secret at every site below (_clean_episode_uuid,
+    # _document_outcome, _episode_uuid, answer_core, summary turns;
+    # 2026-12-17 probe 27/27), and a __class__=str/dict/list/int spoof
+    # crashed the base-class reads that followed. Classify by the real
+    # type only; honest subclasses still pass and are read via the base
+    # class at each site. Same mirror as core/memory_ops.
+    return issubclass(type(value), types)
+
+
+def _plain_str(value) -> str:
+    # Rebuild a real str subclass without its __iter__/strip hooks, so a
+    # lying subclass cannot attest text nobody sent/shown.
+    return value if type(value) is str else str.__getitem__(value, slice(None))
+
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 10/10 on the persist-
+    # outcome sites, 13 raw sites) escaped verbatim with its message --
+    # crashing the persist pipeline after the outcome was recorded,
+    # masking the erasure-fence/core-error fallbacks, and losing a
+    # completed answer/summary at its final info log. Same guard as
+    # core.embeddings/core.memory_ops/api.jobs. The logger call itself
+    # is sync with no await point, so no genuine cancellation is
+    # swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
+
 
 class ChatWriteOutcomeUnknown(RuntimeError):
     """add_episode may have stored the episode; never repeat it automatically.
@@ -143,9 +178,9 @@ def _clean_episode_uuid(value) -> str | None:
     replayed into finalize/quarantine calls).  Anything else is honestly
     "no UUID", which the pipeline already reports as unknown/partial.
     """
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return None
-    cleaned = value.strip()
+    cleaned = str.strip(_plain_str(value))
     if not cleaned or len(cleaned) > 256:
         return None
     if any(_is_invisible(ch) or ch.isspace()
@@ -176,20 +211,32 @@ _DOC_COUNTERS = ("chunks", "added", "skipped_existing", "skipped_claim_held", "u
 
 def _document_outcome(result) -> dict:
     """Map ingest_text_document's summary to a persist status without overstating it."""
-    if not isinstance(result, dict):
+    if not _real_isinstance(result, dict):
         return {**_outcome(PERSIST_UNKNOWN, None, None), "error": "ingest returned no summary"}
-    completeness = result.get("completeness")
+    # Base-class reads: a dict subclass get()/__getitem__ can attest
+    # counters/completeness that were never stored.
+    completeness = dict.get(result, "completeness")
+    # Only an exact str may classify: a hostile stored value's
+    # __hash__/__eq__ in the lookup/comparison below is caller code
+    # escaping with its message, and attests nothing anyway.
+    if type(completeness) is not str:
+        completeness = None
+    result_status = dict.get(result, "status")
     if completeness is None:  # legacy summary cannot confirm persistence
-        status = PERSIST_FAILED if result.get("status") == "error" else PERSIST_UNKNOWN
+        status = PERSIST_FAILED if type(result_status) is str and result_status == "error" else PERSIST_UNKNOWN
     else:
         status = {"complete": PERSIST_PERSISTED, "partial": PERSIST_PARTIAL, "failed": PERSIST_FAILED,
                   "unconfirmed": PERSIST_UNCONFIRMED}.get(
             completeness, PERSIST_UNKNOWN)
-    counters = {
-        k: result[k] for k in _DOC_COUNTERS
-        if isinstance(result.get(k), int) and not isinstance(result.get(k), bool)
-        and result[k] >= 0
-    }
+    counters = {}
+    for k in _DOC_COUNTERS:
+        raw = dict.get(result, k)
+        # Rebuild plain int: a lying int subclass >= / arithmetic could
+        # widen counters into a "complete" attestation nobody earned.
+        if _real_isinstance(raw, int) and type(raw) is not bool:
+            plain = int.__int__(raw)
+            if plain >= 0:
+                counters[k] = plain
     # A claimed "complete" is not evidence: recompute it from the counters
     # (same rule as knowledge.ingest._completeness).  complete beside
     # failed/degraded/unconfirmed chunks, zero chunks, missing counters or
@@ -199,7 +246,7 @@ def _document_outcome(result) -> dict:
             v > chunks_total for k, v in counters.items() if k != "chunks"):
         status = PERSIST_UNKNOWN
     elif status == PERSIST_PERSISTED:
-        if result.get("status") == "error" or len(counters) != len(_DOC_COUNTERS):
+        if (type(result_status) is str and result_status == "error") or len(counters) != len(_DOC_COUNTERS):
             status = PERSIST_UNKNOWN
         else:
             confirmed = counters["added"] + counters["skipped_existing"]
@@ -215,10 +262,13 @@ def _document_outcome(result) -> dict:
                 else:
                     status = PERSIST_PARTIAL
     outcome = _outcome(status, None, None)
-    warnings = result.get("warnings")
-    if status != PERSIST_PERSISTED and isinstance(warnings, (list, tuple)):
-        rendered = [t for w in warnings if isinstance(w, str)
-                    for t in [_inert_text(w)] if t]
+    warnings = dict.get(result, "warnings")
+    if status != PERSIST_PERSISTED and _real_isinstance(warnings, (list, tuple)):
+        # Base-class iteration: a list subclass __iter__ invents warnings.
+        stored = (list.__iter__(warnings) if _real_isinstance(warnings, list)
+                  else tuple.__iter__(warnings))
+        rendered = [t for w in stored if _real_isinstance(w, str)
+                    for t in [_inert_text(_plain_str(w))] if t]
         if rendered:
             outcome["error"] = "; ".join(rendered)[:500]
     # Counters are evidence about what was stored: only real non-negative
@@ -228,10 +278,16 @@ def _document_outcome(result) -> dict:
 
 
 def _episode_uuid(result) -> str | None:
-    episode = getattr(result, "episode", result)
-    if isinstance(episode, dict):
-        return _clean_episode_uuid(episode.get("uuid"))
-    return _clean_episode_uuid(getattr(episode, "uuid", None))
+    # episode/uuid properties are caller code: a forged BaseException
+    # with a secret message must not escape a sync classification
+    # surface; unreadable attests no uuid.
+    try:
+        episode = getattr(result, "episode", result)
+        if _real_isinstance(episode, dict):
+            return _clean_episode_uuid(dict.get(episode, "uuid"))
+        return _clean_episode_uuid(getattr(episode, "uuid", None))
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        return None
 
 
 class SimpleChatAgent:
@@ -251,14 +307,15 @@ class SimpleChatAgent:
         # no recall, no provider call, no buffer entry, no persistence.
         # (The HTTP boundary already rejects these; the agent must not rely
         # on every caller remembering to.)
-        if not isinstance(user_message, str) or not _has_visible(user_message):
+        if not _real_isinstance(user_message, str) or not _has_visible(_plain_str(user_message)):
             fallback = "Пустое сообщение. Напишите, пожалуйста, текст запроса."
             return fallback, f"User: [empty]\nAssistant: {fallback}", None
         # Lone surrogates (broken decode upstream) would make the stored
         # turn and its hash un-encodable as UTF-8; normalize once here so
         # prompt, buffer, persistence and summary all see the same text.
         user_message = "".join(
-            "\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in user_message
+            "\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch
+            for ch in _plain_str(user_message)
         )
         # route=None keeps the legacy call exactly (old fakes/callers);
         # a route changes recall budget/context/effort before any work.
@@ -332,7 +389,7 @@ class SimpleChatAgent:
                         reason=f"recall exceeded {recall_timeout:.3f}s",
                         max_tokens=context_tokens,
                     )
-                    logger.warning(
+                    _safe_log("warning",
                         "Memory recall timed out; continuing without memory",
                         extra={"user_id": self.memory.user_id, "conversation_id": conversation_id},
                     )
@@ -343,7 +400,7 @@ class SimpleChatAgent:
                         reason=safe_type_name(exc),
                         max_tokens=context_tokens,
                     )
-                    logger.warning(
+                    _safe_log("warning",
                         "Memory recall failed; continuing without memory: %s",
                         safe_type_name(exc),
                         extra={"user_id": self.memory.user_id, "conversation_id": conversation_id},
@@ -359,7 +416,7 @@ class SimpleChatAgent:
                 )
                 user_content = build_memory_user_content(user_message)
 
-            logger.debug(
+            _safe_log("debug",
                 "Memory recall decision",
                 extra={
                     "user_id": self.memory.user_id,
@@ -413,7 +470,7 @@ class SimpleChatAgent:
                 ),
                 name=f"chat-persist:{self.memory.user_id}:{conversation_id}",
             )
-            logger.info(
+            _safe_log("info",
                 "Chat answer completed",
                 extra={
                     "user_id": self.memory.user_id,
@@ -426,11 +483,11 @@ class SimpleChatAgent:
             return response, conversation_text, context_result
         except ErasureFenceChanged:
             clear_user_buffer(self.memory.user_id)
-            logger.warning("Chat discarded after erasure fence changed")
+            _safe_log("warning", "Chat discarded after erasure fence changed")
             fallback = "Память изменилась во время обработки. Повторите запрос."
             return fallback, f"User: {user_message}\nAssistant: {fallback}", None
         except Exception as exc:
-            logger.error("Chat agent core error: %s", safe_type_name(exc))
+            _safe_log("error", "Chat agent core error: %s", safe_type_name(exc))
             fallback = "Извините, произошла ошибка при обработке запроса. Попробуйте ещё раз."
             return fallback, f"User: {user_message}\nAssistant: {fallback}", None
 
@@ -484,7 +541,7 @@ class SimpleChatAgent:
                 status = PERSIST_FAILED
             outcome = _outcome(status, turn_uuid, exc)
             self._record_persist_outcome(persist_id, outcome, conversation_id)
-            if isinstance(exc, asyncio.CancelledError):
+            if _real_isinstance(exc, asyncio.CancelledError):
                 raise
             return outcome
         except ErasureFenceChanged as exc:
@@ -492,7 +549,7 @@ class SimpleChatAgent:
                 try:
                     await quarantine_unconfirmed_episode(graphiti, turn_uuid)
                 except Exception:
-                    logger.error("Could not mark stale chat episode; global quarantine remains")
+                    _safe_log("error", "Could not mark stale chat episode; global quarantine remains")
             await finish_chat_attempts(graphiti, attempts, completed=False)
             outcome = _outcome(PERSIST_UNCONFIRMED if episode_write_started else PERSIST_FAILED, turn_uuid, exc)
         except Exception as exc:
@@ -508,9 +565,9 @@ class SimpleChatAgent:
         extra = {"conversation_id": conversation_id, "user_id": self.memory.user_id,
                  "persist_id": persist_id, "persist_status": outcome["status"]}
         if outcome["status"] == PERSIST_PERSISTED:
-            logger.info("Persistence outcome persisted", extra=extra)
+            _safe_log("info", "Persistence outcome persisted", extra=extra)
         else:
-            logger.error("Persistence outcome %s: %s", outcome["status"], outcome.get("error"), extra=extra)
+            _safe_log("error", "Persistence outcome %s: %s", outcome["status"], outcome.get("error"), extra=extra)
 
     async def _persist_episode(self, *, name: str, body: str, op_name: str,
                                expected_state: tuple[int, bool]) -> str:
@@ -566,7 +623,7 @@ class SimpleChatAgent:
             expected_revision=expected_state[0],
         )
         if len(turns) != 10 or [turn.get("turn_index") for turn in turns] != list(range(end_turn_index - 9, end_turn_index + 1)) or len({turn.get("uuid") for turn in turns}) != 10:
-            logger.warning("Skipping chat summary because persisted window is incomplete")
+            _safe_log("warning", "Skipping chat summary because persisted window is incomplete")
             return
         await require_erasure_state(graphiti, expected_state)
         summary_text = await _generate_chat_summary(turns)
@@ -592,9 +649,9 @@ class SimpleChatAgent:
             try:
                 await quarantine_unconfirmed_episode(graphiti, summary_uuid)
             except Exception:
-                logger.error("Could not mark unconfirmed summary")
+                _safe_log("error", "Could not mark unconfirmed summary")
             raise
-        logger.info("Chat summary created", extra={"summary_uuid": summary_uuid, "conversation_id": conversation_id})
+        _safe_log("info", "Chat summary created", extra={"summary_uuid": summary_uuid, "conversation_id": conversation_id})
 
     async def _handle_long_message(self, text: str, *, expected_state: tuple[int, bool] | None = None):
         from core.types import ContextResult
@@ -617,13 +674,13 @@ class SimpleChatAgent:
                 outcome = _document_outcome(result)
             except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
                 self._record_persist_outcome(doc_persist_id, _outcome(PERSIST_UNKNOWN, None, exc))
-                if isinstance(exc, asyncio.CancelledError):
+                if _real_isinstance(exc, asyncio.CancelledError):
                     raise
                 return
             except ErasureFenceChanged as exc:
                 outcome = _outcome(PERSIST_UNCONFIRMED, None, exc)
             except Exception as exc:
-                logger.error("Long chat document persistence failed: %s", safe_type_name(exc))
+                _safe_log("error", "Long chat document persistence failed: %s", safe_type_name(exc))
                 outcome = _outcome(PERSIST_FAILED, None, exc)
             self._record_persist_outcome(doc_persist_id, outcome)
         spawn(store_document(), name=f"chat-document:{self.memory.user_id}")
@@ -633,15 +690,24 @@ class SimpleChatAgent:
 
 
 async def _generate_chat_summary(turns: list[dict]) -> str:
-    if not isinstance(turns, (list, tuple)) or not turns:
+    if not _real_isinstance(turns, (list, tuple)) or not (
+            list.__len__(turns) if _real_isinstance(turns, list)
+            else tuple.__len__(turns)):
         raise ValueError("summary needs a non-empty list of persisted turns")
+    # Base-class slice/reads: subclass __getitem__/get/__iter__ invent
+    # turns or text that were never persisted.
+    stored = (list.__getitem__(turns, slice(0, 50))
+              if _real_isinstance(turns, list)
+              else tuple.__getitem__(turns, slice(0, 50)))
     parts = []
-    for turn in turns[:50]:
-        if not isinstance(turn, dict):
+    for turn in stored:
+        if not _real_isinstance(turn, dict):
             continue
-        content = turn.get("content")
-        if isinstance(content, str) and _has_visible(content):
-            parts.append(content[:20_000])
+        content = dict.get(turn, "content")
+        if _real_isinstance(content, str):
+            plain = _plain_str(content)
+            if _has_visible(plain):
+                parts.append(plain[:20_000])
     if not parts:
         raise ValueError("summary turns carry no text")
     conversation_text = "\n".join(parts)[:100_000]

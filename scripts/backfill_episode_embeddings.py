@@ -43,7 +43,7 @@ _FORMAT_MN = frozenset(
     + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
 
 
-from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name, safe_stderr_print
 
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
@@ -84,10 +84,22 @@ def _clean_id(value: object, *, cap: int = 512) -> str | None:
     return value
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults __class__: a hostile property raised
+    # KeyboardInterrupt/SystemExit/custom BaseException verbatim (with
+    # its message) out of the records classification, and a spoofed
+    # __class__ attested a type the object is not (2026-12-17 probe).
+    # Classify by the real type only; honest subclasses still count.
+    return issubclass(type(value), types)
+
+
 def _clean_group(value: object) -> tuple[bool, str | None]:
     """(ok, group): legacy null/empty group is its own partition, kept
     explicit; a dirty group is refused rather than merged into another."""
-    if value is None or value == "":
+    # Exact empty str only: value == "" consulted a hostile __eq__
+    # (BaseException with secret escaped, an always-True __eq__ attested
+    # the legacy partition for a foreign group; 2026-12-17 probe).
+    if value is None or (type(value) is str and value == ""):
         return True, None
     cleaned = _clean_id(value)
     return (cleaned is not None), cleaned
@@ -101,20 +113,50 @@ def _valid_vec(vec) -> bool:
 
 
 def _record_get(record, key):
+    """One field without trusting a subclass's get/__getitem__.
+
+    Dict records are read through the base class (a dict subclass get()
+    swapped uuid/text/group_id while storing other values, or raised a
+    secret-bearing BaseException past except Exception); a real driver
+    Record keeps its own get(), and every value is exact-type validated
+    by the caller before it can attest anything. Fail closed to None.
+    """
+    if _real_isinstance(record, dict):
+        return dict.get(record, key)
     try:
-        return record.get(key)
-    except Exception:
+        getter = getattr(record, "get", None)
+        if callable(getter):
+            return getter(key)
+        return record[key]
+    except BaseException:  # noqa: BLE001 - sync driver read, fail closed
         return None
 
 
 def _bounded_records(result, cap: int) -> list:
-    """At most ``cap`` records, whatever the driver claims LIMIT did."""
-    records = getattr(result, "records", None)
-    if records is None or isinstance(records, (str, bytes, dict)):
+    """At most ``cap`` records, whatever the driver claims LIMIT did.
+
+    Fail closed to [] (partial rows never attested as a batch): the
+    records property, the isinstance classification and the record
+    iterator are all driver-controlled sync surface, and a hostile
+    __class__/property/iterator raised secret-bearing BaseException
+    verbatim past except Exception (2026-12-17 probe, 16/28).
+    """
+    if type(cap) is not int or cap < 0:
         return []
     try:
+        records = getattr(result, "records", None)
+    except BaseException:  # noqa: BLE001 - driver-raised, fail closed
+        return []
+    if records is None or _real_isinstance(records, (str, bytes, dict)):
+        return []
+    if _real_isinstance(records, (list, tuple)):
+        # Base-class slice, captured once: a subclass __iter__/__getitem__
+        # must not show the cap one batch and the embedder another.
+        base = list if _real_isinstance(records, list) else tuple
+        return list(base.__getitem__(records, slice(cap)))
+    try:
         return list(itertools.islice(iter(records), cap))
-    except Exception:
+    except BaseException:  # noqa: BLE001 - driver-raised, fail closed
         return []
 
 
@@ -288,4 +330,23 @@ async def backfill_embeddings():
             print(f"WARNING: Still missing {total - with_embedding} embeddings.")
 
 if __name__ == "__main__":
-    asyncio.run(backfill_embeddings())
+    try:
+        asyncio.run(backfill_embeddings())
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

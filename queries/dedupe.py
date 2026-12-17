@@ -8,6 +8,7 @@ explicit option.
 
 import argparse
 import asyncio
+import sys
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,8 @@ from core.text_utils import (  # noqa: E402,F401
     IDENTIFIER_SEPARATOR_LOOKALIKES,
     MC_VIRAMA_GLYPHS,
     MODEL_SEPARATOR_BOX_LOOKALIKES,
+    safe_type_name,
+    safe_stderr_print,
 )
 
 _MAX_SCAN = 100_000
@@ -101,9 +104,22 @@ def _has_visible_base(text: str) -> bool:
 # only indistinguishable glyphs, never case.
 
 
+def _real_isinstance(value, types) -> bool:
+    """isinstance by real type only, never consulting ``__class__``.
+
+    A hostile ``__class__`` property raises (KeyboardInterrupt /
+    SystemExit carrying a secret) out of plain isinstance, and a
+    spoofed ``__class__ = str/list/dict/datetime`` passes it only to
+    crash the unbound base-class read with a raw TypeError. Honest
+    subclasses still classify by their real type and are read
+    through the base class (2026-12-17 probe: 8/11 holes).
+    """
+    return issubclass(type(value), types)
+
+
 def _plain(value, max_raw: int) -> str | None:
     """Plain-str rebuild without subclass hooks (lying strip/casefold/len)."""
-    if not isinstance(value, str) or str.__len__(value) > max_raw:
+    if not _real_isinstance(value, str) or str.__len__(value) > max_raw:
         return None
     return str.__getitem__(value, slice(None))
 
@@ -163,7 +179,7 @@ def _bounded_rows(value, cap: int = _MAX_SCAN) -> list:
     """At most `cap` rows; list/tuple snapshotted via the base class
     so a subclass iterator cannot invent rows, other iterables walked
     with a hard cap and per-step failure isolation."""
-    if value is None or isinstance(value, (str, bytes, dict)):
+    if value is None or _real_isinstance(value, (str, bytes, dict)):
         return []
     if type(value) is list:
         return list.__getitem__(value, slice(0, cap))
@@ -171,9 +187,9 @@ def _bounded_rows(value, cap: int = _MAX_SCAN) -> list:
         return list(tuple.__getitem__(value, slice(0, cap)))
     # Subclass containers: snapshot stored items via the base class,
     # never the subclass iterator story.
-    if isinstance(value, list):
+    if _real_isinstance(value, list):
         return list.__getitem__(value, slice(0, cap))
-    if isinstance(value, tuple):
+    if _real_isinstance(value, tuple):
         return list(tuple.__getitem__(value, slice(0, cap)))
     rows = []
     try:
@@ -244,7 +260,7 @@ async def fetch_episodes_with_stats(driver) -> FetchStats:
     truncated = len(raw_rows) > _MAX_SCAN
     for record in raw_rows[:_MAX_SCAN]:
         try:
-            if isinstance(record, dict):
+            if _real_isinstance(record, dict):
                 get = lambda k: dict.get(record, k)  # noqa: E731 - no subclass hooks
             else:
                 get = lambda k: record[k]  # noqa: E731
@@ -283,7 +299,7 @@ def duplicate_groups(episodes) -> list[list[dict]]:
     """
     groups: dict[tuple[str, str], dict[str, dict]] = defaultdict(dict)
     for episode in _bounded_rows(episodes):
-        if not isinstance(episode, dict):
+        if not _real_isinstance(episode, dict):
             continue
         # Base-class reads: a dict subclass get() forged uuid/group/text
         # while the stored row kept other values.
@@ -331,9 +347,9 @@ def _result_count(result, field: str = "updated") -> int:
     several same-uuid copies.
     """
     records = getattr(result, "records", None)
-    if isinstance(records, list):
+    if _real_isinstance(records, list):
         rows = list.__getitem__(records, slice(None))
-    elif isinstance(records, tuple):
+    elif _real_isinstance(records, tuple):
         rows = list(tuple.__getitem__(records, slice(None)))
     else:
         raise RuntimeError(f"driver returned no attested {field} count")
@@ -341,7 +357,7 @@ def _result_count(result, field: str = "updated") -> int:
         raise RuntimeError(f"driver returned no attested {field} count")
     record = rows[0]
     try:
-        value = dict.get(record, field) if isinstance(record, dict) \
+        value = dict.get(record, field) if _real_isinstance(record, dict) \
             else record[field]
     except Exception as exc:
         raise RuntimeError(
@@ -427,8 +443,8 @@ async def purge_deleted(driver, days: int, *, group_id=None) -> int:
     if not records:
         return 0
     record = records[0]
-    purged = dict.get(record, "purged") if isinstance(record, dict) else None
-    if purged is None and not isinstance(record, dict):
+    purged = dict.get(record, "purged") if _real_isinstance(record, dict) else None
+    if purged is None and not _real_isinstance(record, dict):
         try:
             purged = record["purged"]
         except Exception:
@@ -447,7 +463,7 @@ def _plain_datetime(value) -> datetime | None:
     chose itself master; an arbitrary object with isoformat() was
     called at all (and a raising one crashed the sort).
     """
-    if not isinstance(value, datetime):
+    if not _real_isinstance(value, datetime):
         return None
     return datetime(
         datetime.year.__get__(value), datetime.month.__get__(value),
@@ -548,26 +564,43 @@ async def main(*, dry_run: bool = True, purge_days: int | None = None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Namespace-safe Episodic deduplication", allow_abbrev=False)
-    parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="Apply soft-delete/fingerprint mutations. Default is dry-run.",
-    )
-    parser.add_argument(
-        "--purge-deleted-days",
-        type=int,
-        default=None,
-        help="With --apply, hard-delete already soft-deleted episodes older than N days",
-    )
-    args = parser.parse_args()
-    # Validate before connecting: a purge request without --apply must
-    # never be silently ignored, and apply is disabled pending safety
-    # review -- fail fast instead of scanning the whole graph first.
-    if args.purge_deleted_days is not None and not args.apply:
-        parser.error("--purge-deleted-days requires --apply")
-    if args.purge_deleted_days is not None and args.purge_deleted_days < 1:
-        parser.error("--purge-deleted-days must be >= 1")
-    if args.apply:
-        parser.error("episode deduplication apply is disabled pending safety review")
-    asyncio.run(main(dry_run=True, purge_days=None))
+    try:
+        parser = argparse.ArgumentParser(description="Namespace-safe Episodic deduplication", allow_abbrev=False)
+        parser.add_argument(
+            "--apply",
+            action="store_true",
+            help="Apply soft-delete/fingerprint mutations. Default is dry-run.",
+        )
+        parser.add_argument(
+            "--purge-deleted-days",
+            type=int,
+            default=None,
+            help="With --apply, hard-delete already soft-deleted episodes older than N days",
+        )
+        args = parser.parse_args()
+        # Validate before connecting: a purge request without --apply must
+        # never be silently ignored, and apply is disabled pending safety
+        # review -- fail fast instead of scanning the whole graph first.
+        if args.purge_deleted_days is not None and not args.apply:
+            parser.error("--purge-deleted-days requires --apply")
+        if args.purge_deleted_days is not None and args.purge_deleted_days < 1:
+            parser.error("--purge-deleted-days must be >= 1")
+        if args.apply:
+            parser.error("episode deduplication apply is disabled pending safety review")
+        asyncio.run(main(dry_run=True, purge_days=None))
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

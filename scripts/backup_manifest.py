@@ -18,7 +18,7 @@ _BLANK_GLYPHS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa
 _FORMAT_MN = frozenset(
     "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
     + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
-from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name, safe_stderr_print
 
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
@@ -55,10 +55,29 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError) as exc:
         # Operator error / tampered backup: one honest line, exit 1,
         # never a raw traceback (mismatch lists can name 200k files).
-        print(f"❌ {safe_type_name(exc)}: {_inert(str(exc))}", file=sys.stderr)
+        safe_stderr_print(f"❌ {safe_type_name(exc)}: {_inert(str(exc))}")
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

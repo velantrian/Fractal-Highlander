@@ -22,6 +22,7 @@ import math
 import re
 import json
 import os
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -30,14 +31,51 @@ from pathlib import Path
 _SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
 
 
+def _real_isinstance(value, types) -> bool:
+    """isinstance by real type: a hostile __class__ property must not
+    run (it leaked its secret / forged BaseException through every
+    isinstance below, probe 2026-12-17), and a spoofed __class__
+    attests nothing. Honest subclasses still pass."""
+    return issubclass(type(value), types)
+
+
 def safe_type_name(value) -> str:
     try:
-        name = value.__name__ if isinstance(value, type) else type(value).__name__
-    except Exception:
+        name = value.__name__ if _real_isinstance(value, type) else type(value).__name__
+    except BaseException:
         return "object"
     if type(name) is not str or not _SAFE_TYPE_NAME.fullmatch(name):
         return "object"
     return name
+
+
+def safe_stderr_print(text) -> None:
+    # Mirror of core.text_utils.safe_stderr_print: standalone script
+    # (no core import). Best-effort stderr line for error paths; a
+    # broken/hostile sys.stderr must not mask the real error or the
+    # intended exit code (2026-12-17 probe, scripts guards 216/216).
+    # Only the real stored characters of a str are attested (a str
+    # subclass overriding __str__/__format__ forged a fake record
+    # carrying a secret), and the line is capped so a huge error
+    # cannot flood stderr (probed 2026-12-17: mirrors 6/9 holes,
+    # forged record + 5M chars passed through).
+    try:
+        if _real_isinstance(text, str):
+            if type(text) is not str:
+                text = str.__getitem__(text, slice(None))
+        else:
+            # str() of a non-str can itself return a str subclass
+            # overriding __str__/__len__ (probed 2026-12-17: forged
+            # record + lying-len flood, 8/36) -- rebuild plain too.
+            text = str(text)
+            if type(text) is not str:
+                text = str.__getitem__(text, slice(None))
+        if len(text) > 65536:
+            text = (text[:65536]
+                    + f"...[truncated {len(text) - 65536} chars]")
+        print(text, file=sys.stderr)
+    except BaseException:
+        pass
 
 MAX_INPUT_BYTES = 16 << 20
 MAX_MODULES = 5000
@@ -81,8 +119,13 @@ def _has_visible(text: str) -> bool:
 
 
 def _inert(value, *, limit=MAX_FIELD_CHARS, prose=True) -> str:
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise ValueError(f"expected text field, got {safe_type_name(value)}")
+    if type(value) is not str:
+        # Read the stored characters through the base class: a str
+        # subclass overriding __iter__ forges or leaks (probe
+        # 2026-12-17, same rule as safe_stderr_print above).
+        value = str.__getitem__(value, slice(None))
     kept = [ch for ch in value if not _is_invisible(ch) and ch != "`"]
     text = " ".join("".join(kept).split())
     if not _has_visible(text):
@@ -109,8 +152,12 @@ def _required(value, field, *, limit) -> str:
 
 def _items(value, field):
     """(shown items, total count) — the caller says truncation aloud."""
-    if not isinstance(value, list):
+    if not _real_isinstance(value, list):
         raise ValueError(f"{field} must be a list")
+    if type(value) is not list:
+        # Stored items through the base class: a list subclass
+        # overriding __getitem__/__len__ forges or leaks.
+        value = list.__getitem__(value, slice(None))
     return value[:MAX_ITEMS], len(value)
 
 
@@ -217,10 +264,10 @@ def convert_json_to_markdown(json_path: Path, output_path: Path):
         )
     except RecursionError:
         raise ValueError("project map JSON is nested too deeply") from None
-    if not isinstance(data, dict):
+    if not _real_isinstance(data, dict):
         raise ValueError("project map must be a JSON object")
     structure = data.get("structure")
-    if not isinstance(structure, list):
+    if not _real_isinstance(structure, list):
         raise ValueError("project map structure must be a list")
 
     md = [f"# Архитектурный Манифест: {_inert(data.get('project_name', ''), limit=200)}",
@@ -235,7 +282,7 @@ def convert_json_to_markdown(json_path: Path, output_path: Path):
     # before writing. Look-alike-distinct paths only flag (see docstring).
     module_paths = []
     for item in structure[:MAX_MODULES]:
-        if not isinstance(item, dict):
+        if not _real_isinstance(item, dict):
             raise ValueError("structure entries must be objects")
         module_paths.append(
             _required(item.get("path", ""), "path", limit=500))
@@ -256,7 +303,7 @@ def convert_json_to_markdown(json_path: Path, output_path: Path):
         if classes:
             md.append("- **Классы**:")
             for cls in classes:
-                if not isinstance(cls, dict):
+                if not _real_isinstance(cls, dict):
                     raise ValueError("class entries must be objects")
                 methods_raw, methods_total = _items(cls.get("methods", []), "methods")
                 methods = [_inert(m, limit=200) for m in methods_raw]
@@ -278,7 +325,7 @@ def convert_json_to_markdown(json_path: Path, output_path: Path):
         if functions:
             md.append("- **Функции**:")
             for fn in functions:
-                if not isinstance(fn, dict):
+                if not _real_isinstance(fn, dict):
                     raise ValueError("function entries must be objects")
                 desc = _inert(fn.get("description", ""))
                 function_name = _required(
@@ -328,4 +375,23 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # main.py mirror: genuine Ctrl-C and a forged interrupt with a
+        # secret-bearing message both end here, message never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        # Exception plus any custom BaseException subclass forged
+        # driver/record code raises past an except-Exception guard.
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None

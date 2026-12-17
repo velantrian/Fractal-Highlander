@@ -70,6 +70,19 @@ _FORMAT_RE = re.compile(
     "\U000e0020-\U000e007f]"
 )
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # RuntimeError/KeyboardInterrupt/SystemExit escaped verbatim with
+    # its secret at every classification site (2026-12-17 probe:
+    # HOLES=35/38 across case fields, collections, evaluate_case and
+    # evaluate_suite). Sync pure classification, no await point: a
+    # forged BaseException is just "not that type", an honest refusal.
+    # Same mirror as core/dedupe_review._isinstance_safe.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
 
 def _plain_str(value, field, max_raw):
     """Exact plain str from the real stored characters, bounded first.
@@ -79,13 +92,18 @@ def _plain_str(value, field, max_raw):
     "communities" label cleaned itself into "episodes". Rebuilding from the
     stored characters bypasses every override.
     """
-    if not isinstance(value, str):
+    if not _isinstance_safe(value, str):
         raise ValueError(f"{field} must be a string")
-    if str.__len__(value) > max_raw:
-        raise ValueError(f"{field} is too long")
-    if type(value) is str:
-        return value
-    return str.__getitem__(value, slice(None))
+    try:
+        if str.__len__(value) > max_raw:
+            raise ValueError(f"{field} is too long")
+        if type(value) is str:
+            return value
+        return str.__getitem__(value, slice(None))
+    except TypeError:
+        # Stateful __class__ (str on classification, int after): the
+        # base read refuses; that is a clean refusal, not a raw leak.
+        raise ValueError(f"{field} must be a string") from None
 
 
 def _has_bad_chars(text, *, allow_tab=False):
@@ -122,16 +140,23 @@ def _clean_label(value, field, cap=200):
 
 
 def _clean_collections(values, field):
-    if isinstance(values, (str, bytes)) or not isinstance(values, (tuple, list)):
+    # Classify once: a stateful __class__ must not flip tuple->list
+    # between the gate and the unbound base reads below.
+    is_tuple = _isinstance_safe(values, tuple)
+    if not is_tuple and not _isinstance_safe(values, list):
         raise ValueError(f"{field} must be a tuple/list of collection names")
     # Unbound iterator/len: a tuple/list subclass cannot inject entries the
     # real container does not hold, and the raw size is bounded before scan.
-    raw_len = tuple.__len__(values) if isinstance(values, tuple) else list.__len__(values)
-    if raw_len > 64:
-        raise ValueError(f"{field} has too many entries")
-    iterator = tuple.__iter__(values) if isinstance(values, tuple) else list.__iter__(values)
+    try:
+        raw_len = tuple.__len__(values) if is_tuple else list.__len__(values)
+        if raw_len > 64:
+            raise ValueError(f"{field} has too many entries")
+        iterator = tuple.__iter__(values) if is_tuple else list.__iter__(values)
+        items = list(iterator)
+    except TypeError:
+        raise ValueError(f"{field} must be a tuple/list of collection names") from None
     cleaned = []
-    for value in iterator:
+    for value in items:
         name = _clean_label(value, field, 64).casefold()
         if name not in COLLECTIONS:
             raise ValueError(f"unknown collection in {field}: {name!r}")
@@ -176,7 +201,7 @@ class EvalCase:
             # in any log or report that embeds the row verbatim.
             raise ValueError("query must be a non-empty single-line string up to 10000 chars")
         object.__setattr__(self, "query", query)
-        if not isinstance(self.expected_mode, RetrievalMode):
+        if not _isinstance_safe(self.expected_mode, RetrievalMode):
             raise ValueError("expected_mode must be a RetrievalMode")
         required = _clean_collections(self.required_collections, "required_collections")
         if not required:
@@ -263,7 +288,7 @@ def _revalidated(case) -> EvalCase:
     reported coverage 1.0), and object.__setattr__ can mutate a frozen
     case after creation. What is evaluated must be what was validated.
     """
-    if not isinstance(case, EvalCase):
+    if not _isinstance_safe(case, EvalCase):
         raise ValueError("case must be an EvalCase")
     # Read the real instance dict through EvalCase's own getset
     # descriptor: object.__getattribute__(case, "__dict__") invokes a
@@ -272,7 +297,7 @@ def _revalidated(case) -> EvalCase:
     # leaked its raw RuntimeError when the property raised.
     try:
         fields = EvalCase.__dict__["__dict__"].__get__(case, EvalCase)
-    except Exception:
+    except BaseException:
         raise ValueError("case must be an EvalCase") from None
     if type(fields) is not dict:
         raise ValueError("case must be an EvalCase")
@@ -288,7 +313,7 @@ def _revalidated(case) -> EvalCase:
         raise ValueError("case is missing required fields") from None
     except ValueError:
         raise
-    except Exception:
+    except BaseException:
         # A stored field whose hooks raise must not leak its raw error
         # into the evaluation report path.
         raise ValueError("case fields could not be revalidated") from None
@@ -340,26 +365,30 @@ def evaluate_case(case: EvalCase, requested_mode: str = "auto") -> dict:
 
 
 def evaluate_suite(cases: Iterable[EvalCase] = CASES) -> dict:
-    if isinstance(cases, (str, bytes, dict)) or cases is None:
+    if _isinstance_safe(cases, (str, bytes, dict)) or cases is None:
         raise ValueError("cases must be an iterable of EvalCase")
     try:
         iterator = iter(cases)
-    except TypeError:
+    except BaseException:
+        # Hostile __iter__ raising RuntimeError/KeyboardInterrupt must
+        # not leak verbatim either; sync read, forged = refusal.
         raise ValueError("cases must be an iterable of EvalCase") from None
     case_list = []
     try:
         for case in iterator:
             case_list.append(case)
             if len(case_list) > MAX_CASES:
-                # Stop at MAX+1: list(cases) first would consume an endless
-                # iterable whole before the cap ever fired.
-                raise ValueError(f"at most {MAX_CASES} cases per suite")
-    except ValueError:
-        raise
-    except Exception:
+                break
+    except BaseException:
         # A failing source iterable must not leak its raw error (paths,
         # URIs) into the evaluation report path.
         raise ValueError("cases iterable failed while reading") from None
+    if len(case_list) > MAX_CASES:
+        # Stop at MAX+1: list(cases) first would consume an endless
+        # iterable whole before the cap ever fired. Raised outside the
+        # read guard so a hostile iterator's own ValueError (secret in
+        # its message) is sanitised above, never re-raised as the cap.
+        raise ValueError(f"at most {MAX_CASES} cases per suite")
     validated = [_revalidated(case) for case in case_list]
     ids = [_identity_key(case.case_id) for case in validated]
     if len(set(ids)) != len(ids):

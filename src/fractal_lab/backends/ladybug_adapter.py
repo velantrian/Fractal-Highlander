@@ -53,6 +53,14 @@ _QUOTED_OR_COMMENT = re.compile(
 )
 
 
+def _real_isinstance(value: object, types: type | tuple[type, ...]) -> bool:
+    """isinstance by real type: a hostile ``__class__`` property must not
+    raise (verbatim, secret included) or spoof str/dict/bool/Path here --
+    a spoofed ``disposable=True`` would attest a mode nobody granted.
+    Honest subclasses still pass and are read via the base class."""
+    return issubclass(type(value), types)
+
+
 def _raw_write_keyword(query: str) -> str | None:
     """First write keyword outside string literals/comments, else None.
 
@@ -74,13 +82,13 @@ def _raw_write_keyword(query: str) -> str | None:
 
 def _is_catalog_already_exists(exc: BaseException) -> bool:
     """Ladybug raises RuntimeError when CREATE NODE/REL TABLE hits an existing name."""
-    if not isinstance(exc, RuntimeError):
+    if not _real_isinstance(exc, RuntimeError):
         return False
     return "already exists" in str(exc).lower()
 
 
 def _is_missing_table(exc: BaseException) -> bool:
-    if not isinstance(exc, RuntimeError):
+    if not _real_isinstance(exc, RuntimeError):
         return False
     text = str(exc).lower()
     return any(
@@ -138,7 +146,7 @@ def clean_person_name(name: object) -> str:
     control/format/invisible-bearing or oversized names are refused
     before any query.
     """
-    if not isinstance(name, str):
+    if not _real_isinstance(name, str):
         raise ValueError(f"person name must be a string, got {safe_type_name(name)}")
     cleaned = _plain(name).strip()
     if not cleaned:
@@ -200,7 +208,7 @@ def _lookup_person_name(name: object) -> str:
     usual validation runs; the tombstone is stored in the folded,
     honest spelling).
     """
-    if isinstance(name, str) and str.__len__(name) <= MAX_PERSON_NAME_CHARS + 64:
+    if _real_isinstance(name, str) and str.__len__(name) <= MAX_PERSON_NAME_CHARS + 64:
         name = "".join(
             " " if ch != " " and unicodedata.category(ch) == "Zs" else ch
             for ch in _plain(name))
@@ -236,11 +244,11 @@ class LadybugAdapter:
         reconnect to the file it created (verified by device+inode, so a
         swapped-in foreign file is still refused).
         """
-        if not isinstance(disposable, bool):
+        if type(disposable) is not bool:
             raise ValueError("disposable must be a boolean")
-        if isinstance(path, str):
+        if _real_isinstance(path, str):
             path = _plain(path)
-        if not isinstance(path, (str, Path)) or not str(path).strip():
+        if not _real_isinstance(path, (str, Path)) or not str(path).strip():
             raise ValueError("database path must be a non-empty string or Path")
         if any(unicodedata.category(ch) == "Cs" for ch in str(path)):
             raise ValueError("database path must not contain lone surrogates")
@@ -364,7 +372,7 @@ class LadybugAdapter:
         over the caller's object could attest different text than the
         driver binds; rebuild query and parameters from storage first.
         """
-        if not isinstance(query, str):
+        if not _real_isinstance(query, str):
             raise ValueError("query must be a non-empty string")
         plain_query = _plain(query)
         if not plain_query.strip():
@@ -375,14 +383,14 @@ class LadybugAdapter:
             raise ValueError("query is too long or contains lone surrogates")
         if parameters is None:
             return plain_query, None
-        if not isinstance(parameters, dict):
+        if not _real_isinstance(parameters, dict):
             raise ValueError("parameters must be a dict or None")
         pairs = list(dict.items(parameters))
         if len(pairs) > 1000:
             raise ValueError("too many parameters")
         plain_parameters: dict[str, Any] = {}
         for key, value in pairs:
-            if not isinstance(key, str):
+            if not _real_isinstance(key, str):
                 raise ValueError("parameter names must be clean short strings")
             plain_key = _plain(key)
             if (not plain_key.strip() or len(plain_key) > 200
@@ -394,7 +402,7 @@ class LadybugAdapter:
                 raise ValueError("parameter names must be clean short strings")
             if plain_key in plain_parameters:
                 raise ValueError("duplicate parameter name")
-            if isinstance(value, str):
+            if _real_isinstance(value, str):
                 value = _plain(value)
                 if any(unicodedata.category(ch) == "Cs" for ch in value):
                     raise ValueError(
@@ -466,7 +474,7 @@ class LadybugAdapter:
 
     def _stored_names(self, table: str) -> list[str]:
         rows = self._execute_raw(f"MATCH (n:{table}) RETURN n.name")
-        return [row[0] for row in rows if isinstance(row[0], str)]
+        return [row[0] for row in rows if _real_isinstance(row[0], str)]
 
     def _tombstoned_key(self, key: str) -> bool:
         return any(_identity_key(name) == key for name in self._stored_names("LabTombstone"))

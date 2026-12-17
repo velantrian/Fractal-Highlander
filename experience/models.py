@@ -35,10 +35,38 @@ _TextStr = Annotated[str, StringConstraints(max_length=100_000)]
 _ListItem = Annotated[str, StringConstraints(max_length=256)]
 
 
+def _real_isinstance(value: Any, types: Any) -> bool:
+    """isinstance without the __class__ hook.
+
+    A hostile __class__ property raised KeyboardInterrupt/SystemExit
+    (with a secret) verbatim out of every validator below, and a
+    __class__=str/dict/bool spoof crashed base-class reads with a raw
+    TypeError or was attested as a real bool in _plain_data. Real
+    subclasses still pass and are read via the base class everywhere.
+    """
+    return issubclass(type(value), types)
+
+
+def _refuse_class_hook(value: Any, field: str) -> Any:
+    """Refuse objects defining a __class__ hook before pydantic sees them.
+
+    _real_isinstance keeps our own checks hook-free, but a hostile
+    object passed through to pydantic still hit ABC isinstance checks
+    there: the raised secret was logged verbatim as "Exception
+    ignored" (36 lines in probe stderr) even though validation
+    refused cleanly. No honest payload type defines __class__.
+    """
+    if any("__class__" in vars(cls)
+           for cls in type(value).__mro__ if cls is not object):
+        raise ValueError(f"{field} must not define a __class__ hook")
+    return value
+
+
 def _reject_bool(value: Any, field: str) -> Any:
     # bool is an int subclass: True must not silently become exit_code=1,
     # duration_ms=1 or quality_score=1.0 in recorded experience.
-    if isinstance(value, bool):
+    _refuse_class_hook(value, field)
+    if _real_isinstance(value, bool):
         raise ValueError(f"{field} must be a number, not a boolean")
     return value
 
@@ -137,12 +165,13 @@ def _bounded_list(value: Any, field: str, max_scan: int) -> Any:
     the field max_length is only checked after before-validators ran.
     Non-list values pass through for pydantic to judge.
     """
-    if isinstance(value, list):
+    _refuse_class_hook(value, field)
+    if _real_isinstance(value, list):
         count = list.__len__(value)
         if count > max_scan:
             raise ValueError(f"{field} has too many items")
         return [list.__getitem__(value, i) for i in range(count)]
-    if isinstance(value, tuple):
+    if _real_isinstance(value, tuple):
         count = tuple.__len__(value)
         if count > max_scan:
             raise ValueError(f"{field} has too many items")
@@ -157,9 +186,10 @@ def _bounded_iterable(value: Any, field: str, max_scan: int) -> Any:
     consumed it whole (200k items in probe; endless hung validation)
     before the field cap was ever checked.
     """
-    if isinstance(value, (list, tuple)):
+    _refuse_class_hook(value, field)
+    if _real_isinstance(value, (list, tuple)):
         return _bounded_list(value, field, max_scan)
-    if isinstance(value, (str, bytes, dict)) or value is None:
+    if _real_isinstance(value, (str, bytes, dict)) or value is None:
         return value
     try:
         iterator = iter(value)
@@ -241,15 +271,17 @@ class _FrozenList(list):
 
 def _freeze(value: Any) -> Any:
     """Deep-freeze plain containers; scalars and child models pass."""
-    if isinstance(value, dict):
+    _refuse_class_hook(value, "payload")
+    if _real_isinstance(value, dict):
         return _FrozenDict(
             (key, _freeze(item)) for key, item in dict.items(value))
-    if isinstance(value, list):
+    if _real_isinstance(value, list):
         return _FrozenList(_freeze(item) for item in list.__iter__(value))
-    if isinstance(value, tuple):
+    if _real_isinstance(value, tuple):
         return tuple(_freeze(item) for item in tuple.__iter__(value))
-    if isinstance(value, (set, frozenset)):
-        return frozenset(_freeze(item) for item in value)
+    if _real_isinstance(value, (set, frozenset)):
+        base = frozenset if _real_isinstance(value, frozenset) else set
+        return frozenset(_freeze(item) for item in base.__iter__(value))
     return value
 
 
@@ -271,31 +303,35 @@ def _plain_data(
     containers are frozen so the validated copy cannot be mutated
     back into an unvalidated (or secret-bearing, or over-cap) payload.
     """
+    _refuse_class_hook(value, field)
     if _budget is None:
         _budget = [max_nodes, max_total_str]
     _budget[0] -= 1
     if _budget[0] < 0:
         raise ValueError(f"{field} has too many entries")
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         plain = _plain_str(value, field, max_str)
         _budget[1] -= len(plain)
         if _budget[1] < 0:
             raise ValueError(f"{field} text is too large")
         return plain
-    if isinstance(value, bool) or value is None:
+    if _real_isinstance(value, bool) or value is None:
         return value
-    if isinstance(value, float):
+    if _real_isinstance(value, float):
         # NaN/inf attested here became invalid JSON tokens downstream
         # (writer json.dumps); a float subclass must not forge either.
         plain_float = float.__float__(value)
         if not math.isfinite(plain_float):
             raise ValueError(f"{field} number must be finite")
         return plain_float
-    if isinstance(value, int):
-        if not -(10**100) < value < 10**100:
+    if _real_isinstance(value, int):
+        # Plain int first: an int subclass __lt__/__gt__ raised raw
+        # BaseExceptions (or lied about the bound) in the comparison.
+        plain_int = int.__int__(value)
+        if not -(10**100) < plain_int < 10**100:
             raise ValueError(f"{field} integer is too large")
-        return int.__int__(value)
-    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return plain_int
+    if _real_isinstance(value, (dict, list, tuple, set, frozenset)):
         if _depth >= max_depth:
             raise ValueError(f"{field} is nested too deeply")
         if id(value) in _ancestors:
@@ -304,7 +340,7 @@ def _plain_data(
         kwargs = dict(max_nodes=max_nodes, max_depth=max_depth, max_str=max_str,
                       max_total_str=max_total_str, _depth=_depth + 1,
                       _budget=_budget, _ancestors=ancestors)
-        if isinstance(value, dict):
+        if _real_isinstance(value, dict):
             if dict.__len__(value) > max_nodes:
                 raise ValueError(f"{field} has too many entries")
             copied: dict = {}
@@ -317,11 +353,11 @@ def _plain_data(
                 copied[plain_key] = _plain_data(
                     dict.__getitem__(value, key), field, **kwargs)
             return _FrozenDict(copied)
-        if isinstance(value, (set, frozenset)):
+        if _real_isinstance(value, (set, frozenset)):
             # A set returned as-is stayed caller-mutable: adding an
             # item after validation rewrote the validated request.
             # frozenset keeps equality with the caller's set.
-            base = frozenset if isinstance(value, frozenset) else set
+            base = frozenset if _real_isinstance(value, frozenset) else set
             if base.__len__(value) > max_nodes:
                 raise ValueError(f"{field} has too many entries")
             items = [_plain_data(item, field, **kwargs)
@@ -329,7 +365,7 @@ def _plain_data(
             return frozenset(items)
         items = _bounded_list(value, field, max_nodes)
         copied = [_plain_data(item, field, **kwargs) for item in items]
-        return tuple(copied) if isinstance(value, tuple) else _FrozenList(copied)
+        return tuple(copied) if _real_isinstance(value, tuple) else _FrozenList(copied)
     raise ValueError(
         f"{field} must contain only plain data "
         "(str, number, bool, None, dict, list, tuple, set)")
@@ -346,6 +382,25 @@ def _plain_data(
 _STRICT = ConfigDict(extra="forbid", validate_assignment=True, frozen=True)
 
 
+class _StrictModel(BaseModel):
+    model_config = _STRICT
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_class_hook_fields(cls, data):
+        # Fields without a before-validator (stdout, status, stamps,
+        # nested provenance) would otherwise hand a hostile __class__
+        # object straight to pydantic's ABC isinstance checks, which
+        # log the raised secret verbatim. Nested models re-check
+        # their own fields; plain-data fields recurse in _plain_data.
+        _refuse_class_hook(data, "payload")
+        if _real_isinstance(data, dict):
+            for key, value in dict.items(data):
+                _refuse_class_hook(key, "payload")
+                _refuse_class_hook(value, "payload")
+        return data
+
+
 def _clean_identifier(value: Any, field: str) -> Any:
     """Strip an identifier and refuse invisible/control characters.
 
@@ -354,7 +409,8 @@ def _clean_identifier(value: Any, field: str) -> Any:
     Free text fields (goal, command, stdout) are not identifiers and keep
     their content; the writer redacts and caps them.
     """
-    if isinstance(value, str):
+    _refuse_class_hook(value, field)
+    if _real_isinstance(value, str):
         # Plain rebuild first (subclass strip() forged "owner"), raw cap
         # before stripping, NFC so an NFD twin is the same identifier,
         # Zl/Zp refused like Cc/Cf/Cs (they forge log lines visually).
@@ -380,7 +436,8 @@ def _clean_name(value: Any, field: str) -> Any:
     the writer owns blank/duplicate accounting and secret redaction.
     Only forgery material (subclass hooks, bidi/Zl/Zp/control) is refused.
     """
-    if isinstance(value, str):
+    _refuse_class_hook(value, field)
+    if _real_isinstance(value, str):
         value = unicodedata.normalize("NFC", _plain_str(value, field, 16384))
         _refuse_invisible(value, field)
         # Blank stays for writer accounting, but a non-blank name with
@@ -398,7 +455,8 @@ def _clean_prose(value: Any, field: str) -> Any:
     attested a recorded goal/command/result nobody can inspect.
     Raw stdout/stderr/stack text is not prose and stays verbatim.
     """
-    if isinstance(value, str):
+    _refuse_class_hook(value, field)
+    if _real_isinstance(value, str):
         value = _plain_str(value, field, 262_144)
         if value.strip() and not _has_visible_base(value):
             raise ValueError(f"{field} must contain a visible character")
@@ -407,7 +465,7 @@ def _clean_prose(value: Any, field: str) -> Any:
 
 def _clean_optional_identifier(value: Any, field: str) -> Any:
     value = _clean_identifier(value, field)
-    return value or None if isinstance(value, str) else value
+    return value or None if _real_isinstance(value, str) else value
 
 
 def _tag_identity_key(item: str) -> str:
@@ -434,7 +492,7 @@ def _tag_identity_key(item: str) -> str:
 
 def _clean_tag_list(value: Any, field: str) -> Any:
     value = _bounded_iterable(value, field, 1024)
-    if isinstance(value, (list, tuple)):
+    if _real_isinstance(value, (list, tuple)):
         # Bounded index snapshot + set dedupe: 20k tags took 4.7s in the
         # old O(n^2) `not in cleaned` scan before the 64-item field cap
         # was ever checked; an endless list subclass hung forever.
@@ -443,7 +501,7 @@ def _clean_tag_list(value: Any, field: str) -> Any:
         seen_keys: dict[str, str] = {}
         for item in _bounded_list(value, field, 1024):
             item = _clean_identifier(item, field)
-            if isinstance(item, str) and item and item not in seen:
+            if _real_isinstance(item, str) and item and item not in seen:
                 # Exact repeat dedupes above; a differently-spelled
                 # visual twin of an earlier tag is refused, not
                 # attested as a second capability/permission.
@@ -458,8 +516,7 @@ def _clean_tag_list(value: Any, field: str) -> Any:
     return value
 
 
-class ToolCallProvenance(BaseModel):
-    model_config = _STRICT
+class ToolCallProvenance(_StrictModel):
     """Optional recorded provenance for one observed tool call.
 
     These fields describe what was recorded about the historical call. They do
@@ -509,8 +566,7 @@ class ToolCallProvenance(BaseModel):
         return self
 
 
-class ExperienceProvenance(BaseModel):
-    model_config = _STRICT
+class ExperienceProvenance(_StrictModel):
     """Optional run-level provenance envelope metadata.
 
     `provenance_state` is caller-supplied evidence about recording completeness;
@@ -551,8 +607,7 @@ class ExperienceProvenance(BaseModel):
         return self
 
 
-class ToolCallEvent(BaseModel):
-    model_config = _STRICT
+class ToolCallEvent(_StrictModel):
     tool: _ShortStr
     command: _TextStr | None = None
     args: dict[str, Any] | None = None
@@ -565,7 +620,7 @@ class ToolCallEvent(BaseModel):
     @field_validator("tool", mode="before")
     @classmethod
     def _tool_non_blank(cls, value):
-        if isinstance(value, str):
+        if _real_isinstance(value, str):
             value = _clean_identifier(value, "tool")
             if not value:
                 raise ValueError("tool must not be blank")
@@ -584,7 +639,7 @@ class ToolCallEvent(BaseModel):
     @field_validator("args", mode="before")
     @classmethod
     def _args_owned_bounded(cls, value):
-        if isinstance(value, dict):
+        if _real_isinstance(value, dict):
             return _plain_data(value, "args", max_nodes=10_000, max_depth=32,
                                max_str=100_000, max_total_str=1_000_000)
         return value
@@ -595,8 +650,7 @@ class ToolCallEvent(BaseModel):
         return _freeze(value)
 
 
-class TestRunEvent(BaseModel):
-    model_config = _STRICT
+class TestRunEvent(_StrictModel):
     framework: _ShortStr | None = None
     command: _TextStr
     passed: bool | None = None
@@ -636,8 +690,7 @@ class TestRunEvent(BaseModel):
         return self
 
 
-class ErrorEvent(BaseModel):
-    model_config = _STRICT
+class ErrorEvent(_StrictModel):
     error_type: _ShortStr
     message: _TextStr | None = None
     stack: _TextStr | None = None
@@ -647,7 +700,7 @@ class ErrorEvent(BaseModel):
     @field_validator("error_type", mode="before")
     @classmethod
     def _error_type_non_blank(cls, value):
-        if isinstance(value, str):
+        if _real_isinstance(value, str):
             value = _clean_identifier(value, "error_type")
             if not value:
                 raise ValueError("error_type must not be blank")
@@ -669,8 +722,7 @@ class ErrorEvent(BaseModel):
         return _clean_name(value, "file")
 
 
-class ExperienceIngestRequest(BaseModel):
-    model_config = _STRICT
+class ExperienceIngestRequest(_StrictModel):
     run_id: Annotated[str, StringConstraints(max_length=200)] | None = Field(
         default=None, description="uuid (если есть). Если нет — создадим новый."
     )
@@ -699,7 +751,7 @@ class ExperienceIngestRequest(BaseModel):
     @field_validator("task_type", mode="before")
     @classmethod
     def _task_type_clean(cls, value):
-        if isinstance(value, str):
+        if _real_isinstance(value, str):
             return _clean_identifier(value, "task_type") or "generic"
         return value
 
@@ -719,12 +771,12 @@ class ExperienceIngestRequest(BaseModel):
         # Bounded snapshot; blanks/duplicates kept for writer accounting.
         value = _bounded_iterable(value, "affected_files", 2000)
         return [_clean_name(item, "affected_files") for item in value] \
-            if isinstance(value, (list, tuple)) else value
+            if _real_isinstance(value, (list, tuple)) else value
 
     @field_validator("stack", mode="before")
     @classmethod
     def redact_stack_secrets(cls, value):
-        if isinstance(value, dict):
+        if _real_isinstance(value, dict):
             if dict.__len__(value) > 256:
                 raise ValueError("stack must have at most 256 entries")
             # Bound before redaction: one 5M-char stack value spent ~65s
@@ -763,21 +815,45 @@ class ExperienceIngestRequest(BaseModel):
         # Endless/oversized child lists must refuse before pydantic
         # iterates them item by item.
         caps = {"tool_calls": 2000, "test_runs": 1000, "errors": 1000}
-        return _bounded_iterable(value, info.field_name, caps[info.field_name])
+        value = _bounded_iterable(value, info.field_name, caps[info.field_name])
+        if _real_isinstance(value, (list, tuple)):
+            for item in _bounded_list(value, info.field_name,
+                                      caps[info.field_name]):
+                _refuse_class_hook(item, info.field_name)
+        return value
 
     @model_validator(mode="after")
     def _ended_not_before_started(self):
         # A foreign tzinfo can lie in utcoffset() (inverting the order
-        # check) or raise raw errors out of validation; only the stdlib
-        # timezone/ZoneInfo implementations are trusted, as elsewhere.
-        for stamp in (self.started_at, self.ended_at):
-            if stamp is not None and stamp.tzinfo is not None and not isinstance(
-                stamp.tzinfo, (timezone, ZoneInfo)
-            ):
+        # check) or raise raw errors out of validation; only the exact
+        # stdlib timezone/ZoneInfo implementations are trusted, as
+        # elsewhere (a subclass can override utcoffset, a __class__
+        # spoof attested as timezone, a hostile __class__ raised
+        # verbatim). Components are read via the base descriptors and
+        # the record keeps a plain datetime: a datetime subclass
+        # tzinfo/year property raised out of validation, and downstream
+        # readers must not re-run caller hooks on a validated stamp.
+        plain_stamps = {}
+        for name in ("started_at", "ended_at"):
+            stamp = getattr(self, name)
+            if stamp is None:
+                continue
+            tz = datetime.tzinfo.__get__(stamp)
+            if tz is not None and type(tz) not in (timezone, ZoneInfo):
                 raise ValueError("timestamps must use a standard timezone")
+            plain = datetime(
+                datetime.year.__get__(stamp), datetime.month.__get__(stamp),
+                datetime.day.__get__(stamp), datetime.hour.__get__(stamp),
+                datetime.minute.__get__(stamp),
+                datetime.second.__get__(stamp),
+                datetime.microsecond.__get__(stamp), tzinfo=tz,
+                fold=datetime.fold.__get__(stamp))
+            plain_stamps[name] = plain
+            if type(stamp) is not datetime:
+                object.__setattr__(self, name, plain)
         if self.started_at is not None and self.ended_at is not None:
-            started = self.started_at
-            ended = self.ended_at
+            started = plain_stamps["started_at"]
+            ended = plain_stamps["ended_at"]
             if started.tzinfo is None:
                 started = started.replace(tzinfo=timezone.utc)
             if ended.tzinfo is None:
@@ -839,16 +915,19 @@ class ExperienceIngestRequest(BaseModel):
             pending = [value]
             while pending:
                 item = pending.pop()
-                if isinstance(item, str):
+                if _real_isinstance(item, str):
                     total += str.__len__(item)
                     if total > limit:
                         return total
-                elif isinstance(item, dict):
+                elif _real_isinstance(item, dict):
                     for key in dict.keys(item):
                         pending.append(key)
                         pending.append(dict.__getitem__(item, key))
-                elif isinstance(item, (list, tuple, set, frozenset)):
-                    pending.extend(item)
+                elif _real_isinstance(item, (list, tuple, set, frozenset)):
+                    base = next(
+                        cls for cls in (list, tuple, frozenset, set)
+                        if _real_isinstance(item, cls))
+                    pending.extend(base.__iter__(item))
             return total
 
         total = len(self.goal or "") + text_len(self.stack) \
@@ -868,8 +947,7 @@ class ExperienceIngestRequest(BaseModel):
         return self
 
 
-class ExperienceQuery(BaseModel):
-    model_config = _STRICT
+class ExperienceQuery(_StrictModel):
     task_type: _ShortStr | None = None
     context_hash: _ShortStr | None = None
     limit: int = Field(default=5, ge=1, le=100)
@@ -888,8 +966,7 @@ class ExperienceQuery(BaseModel):
         return value
 
 
-class ExperienceResult(BaseModel):
-    model_config = _STRICT
+class ExperienceResult(_StrictModel):
     items: list[dict[str, Any]] = Field(max_length=1000)
 
     @field_validator("items", mode="before")
@@ -901,7 +978,7 @@ class ExperienceResult(BaseModel):
         # Mutating the caller's dicts afterwards still cannot rewrite a
         # result that was already handed out.
         value = _bounded_iterable(value, "items", 1000)
-        if isinstance(value, (list, tuple)):
+        if _real_isinstance(value, (list, tuple)):
             items = _bounded_list(value, "items", 1000)
             return _plain_data(items, "items", max_nodes=200_000, max_depth=64,
                                max_str=1_000_000, max_total_str=16_000_000)

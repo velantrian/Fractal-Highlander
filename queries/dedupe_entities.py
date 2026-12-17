@@ -11,6 +11,7 @@ used to bypass the disabled apply path by accident.
 
 import asyncio
 import logging
+import sys
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -31,9 +32,37 @@ from core.text_utils import (
     is_mixed_script_identifier,
     normalize_entity_name,
     MC_VIRAMA_GLYPHS,
+    safe_type_name,
+    safe_stderr_print,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _real_isinstance(value, types) -> bool:
+    # isinstance() consults a hostile __class__ property, which can
+    # raise KeyboardInterrupt/SystemExit(secret) verbatim, and a
+    # spoofed __class__=bool/dict attests a type the value does not
+    # have (2026-12-17 probe, 11/14: spoofed dry_run even passed).
+    # type() never consults __class__; honest subclasses still pass.
+    return issubclass(type(value), types)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 25/25) escaped verbatim
+    # with its message -- losing the fetch_entities result at the
+    # skipped-rows warning, aborting merge_entity_properties before
+    # its write, aborting deduplicate_entities before any merge, and
+    # masking main()'s dry-run report / apply-disabled refusal. Same
+    # guard as core.embeddings/core.graphiti_client/api.jobs. The
+    # logger call itself is sync with no await point, so no genuine
+    # cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
 
 # Same-script twins, case-preserving (mirror of queries/dedupe.py):
 # l/I/i read as 1, O/o as 0. Case still separates namespaces, so
@@ -136,9 +165,16 @@ def _exact_items(value):
 
 def _record_get(record, key):
     """Read a driver row without trusting dict-subclass overrides."""
-    if isinstance(record, dict):
+    if _real_isinstance(record, dict):
         return dict.__getitem__(record, key)
-    return record[key]
+    try:
+        return record[key]
+    except (KeyError, TypeError):
+        raise
+    except BaseException as exc:  # noqa: BLE001 - sync read, no await
+        # A hostile row __getitem__ raising KeyboardInterrupt(secret)
+        # escaped _rows' except Exception and _result_count verbatim.
+        raise TypeError("driver record is unreadable") from None
 
 
 # Longest legitimate dedupe driver budget; a module constant so tests
@@ -279,7 +315,7 @@ def _clean_label(value, field: str, max_chars: int = MAX_LABEL_CHARS) -> str:
 
 
 def _validated_entity(entity) -> Dict:
-    if not isinstance(entity, dict):
+    if not _real_isinstance(entity, dict):
         raise ValueError("entity entries must be dicts")
     # Base-class reads: a dict subclass get() used to forge the whole
     # uuid/normalized_name/group_id identity over its stored values.
@@ -356,7 +392,7 @@ async def fetch_entities(driver) -> List[Dict]:
         seen_uuids.add(identity)
         entities.append(entity)
     if skipped:
-        logger.warning(
+        _safe_log("warning", 
             "fetch_entities skipped %d entities without a usable name/uuid/namespace",
             skipped,
         )
@@ -542,7 +578,7 @@ async def merge_entity_properties(
                 f"namespace {group_id!r}; refusing property merge"
             )
     if any(report.values()):
-        logger.warning("merge_entity_properties losses: %s", report)
+        _safe_log("warning", "merge_entity_properties losses: %s", report)
 
     assignments = []
     params: Dict[str, object] = {"uuid": to_uuid, "group_id": group_id}
@@ -778,7 +814,7 @@ async def deduplicate_entities(
         stats["duplicates_found"] += len(group) - 1
         master = min(group, key=lambda item: item["uuid"])
         duplicates = [item for item in group if item["uuid"] != master["uuid"]]
-        logger.info(
+        _safe_log("info", 
             "Dedup group %r namespace=%s master=%s duplicates=%d",
             normalized_name,
             group_id,
@@ -802,10 +838,10 @@ async def deduplicate_entities(
             driver, master["uuid"], group_id=group_id)
         master_out = {(e["rel_type"], _identity_key(e["target_uuid"]))
                       for e in master_rels["outgoing"]
-                      if isinstance(e["target_uuid"], str)}
+                      if _real_isinstance(e["target_uuid"], str)}
         master_in = {(e["rel_type"], _identity_key(e["source_uuid"]))
                      for e in master_rels["incoming"]
-                     if isinstance(e["source_uuid"], str)}
+                     if _real_isinstance(e["source_uuid"], str)}
         for duplicate in duplicates:
             relationships = await fetch_entity_relationships(
                 driver, duplicate["uuid"], group_id=group_id)
@@ -814,9 +850,9 @@ async def deduplicate_entities(
             seen_out = set()
             for edge in relationships["outgoing"]:
                 other = edge["target_uuid"]
-                if isinstance(other, str) and _identity_key(other) in pair:
+                if _real_isinstance(other, str) and _identity_key(other) in pair:
                     stats["relationships_dropped_internal"] += 1
-                elif isinstance(other, str) and other.strip():
+                elif _real_isinstance(other, str) and other.strip():
                     expected_moved["outgoing"] += 1
                     key = (edge["rel_type"], _identity_key(other))
                     if key in master_out or key in seen_out:
@@ -831,11 +867,11 @@ async def deduplicate_entities(
             seen_in = set()
             for edge in relationships["incoming"]:
                 other = edge["source_uuid"]
-                if isinstance(other, str) and _identity_key(other) == _identity_key(duplicate["uuid"]):
+                if _real_isinstance(other, str) and _identity_key(other) == _identity_key(duplicate["uuid"]):
                     continue  # self-loop already counted on the outgoing side
-                if isinstance(other, str) and _identity_key(other) in pair:
+                if _real_isinstance(other, str) and _identity_key(other) in pair:
                     stats["relationships_dropped_internal"] += 1
-                elif isinstance(other, str) and other.strip():
+                elif _real_isinstance(other, str) and other.strip():
                     expected_moved["incoming"] += 1
                     key = (edge["rel_type"], _identity_key(other))
                     if key in master_in or key in seen_in:
@@ -865,7 +901,7 @@ async def deduplicate_entities(
 
 
 async def main(dry_run: bool = True):
-    if not isinstance(dry_run, bool):
+    if not _real_isinstance(dry_run, bool):
         raise TypeError("dry_run must be a bool")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     graphiti = await get_graphiti_client().ensure_ready()
@@ -873,21 +909,38 @@ async def main(dry_run: bool = True):
     groups = group_entities(entities)
     duplicates_total = sum(len(group) - 1 for group in groups.values() if len(group) > 1)
 
-    logger.info("Entities: %d", len(entities))
-    logger.info("Unique (normalized_name, group_id) groups: %d", len(groups))
-    logger.info("Potential duplicates: %d", duplicates_total)
+    _safe_log("info", "Entities: %d", len(entities))
+    _safe_log("info", "Unique (normalized_name, group_id) groups: %d", len(groups))
+    _safe_log("info", "Potential duplicates: %d", duplicates_total)
 
     if dry_run:
-        logger.info("✅ Dry run complete; no mutations applied. Re-run with --apply to mutate.")
+        _safe_log("info", "✅ Dry run complete; no mutations applied. Re-run with --apply to mutate.")
         return
 
     raise RuntimeError(APPLY_DISABLED_MESSAGE)
 
 
 if __name__ == "__main__":
-    import argparse
+    try:
+        import argparse
 
-    parser = argparse.ArgumentParser(description="Namespace-safe Entity deduplication", allow_abbrev=False)
-    parser.add_argument("--apply", action="store_true", help="Apply mutations; default is dry-run")
-    args = parser.parse_args()
-    asyncio.run(main(dry_run=not args.apply))
+        parser = argparse.ArgumentParser(description="Namespace-safe Entity deduplication", allow_abbrev=False)
+        parser.add_argument("--apply", action="store_true", help="Apply mutations; default is dry-run")
+        args = parser.parse_args()
+        asyncio.run(main(dry_run=not args.apply))
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
