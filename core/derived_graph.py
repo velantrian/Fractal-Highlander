@@ -28,6 +28,42 @@ state-changing procedures that avoid the blocked words as whole segments
 plain from stored characters, exact types are required where behaviour is
 trusted, confidence is rebuilt and revalidated, identifier identity is
 casefolded, and GDS segments are split on camelCase too.
+
+Third pass (2026-12-15): NFD beside NFC ("café" vs "cafe\\u0301") dodged
+the self-loop/self-derivation guards and double-counted evidence, because
+casefold alone does not compose; noncharacters, private-use and Hangul
+filler / braille-blank characters minted invisible identifier twins; a
+free label could be invisible-only (variation selector + enclosing mark);
+confounders duplicated under case/NFD spellings and an NFD confounder
+hid from the cause/effect check; a source iterable raising ValueError
+leaked its raw error text; a ConfidenceProfile subclass overriding
+_validated_values() minted normalized() = 1.0; the GDS planner accepted
+"pagerank..--".  Identifiers must now be NFKC-stable, unassigned /
+private-use / invisible-blank characters are refused in every label, a
+label needs a visible base character, confounder identity is
+NFKC+casefolded, source errors are always clean, normalized() reads
+through the unbound validator, and algorithm names are clean segments.
+
+Fourth pass (2026-12-15): free labels still accepted an invisible suffix
+(Khmer inherent vowel U+17B4/U+17B5, grapheme joiner U+034F, variation
+selectors) — a "rain\\u17b4" confounder rendered as the cause yet dodged
+the confounder-is-cause check — and punctuation-only labels ("...",
+"///") attested a phantom method/agent/identifier; the GDS planner
+accepted a digit suffix on a state-changing word (pageRankWrite2,
+gds.graph.drop2) and one-letter segments ("w.r.i.t.e").  Invisible
+glyphs are refused in every label, a label needs a visible L/N/S base,
+and blocked GDS words are checked digit-stripped and concatenated.
+
+Fifth pass (2026-12-16): visual-twin identity across ids — cause "l1"
+beside effect "I1" (or "O0"/"00", Latin "a"/Cyrillic "а") dodged the
+self-loop guard, a supporting "l1" beside a contradicting "I1" hid the
+evidence conflict and let SUPPORTED stand on the contradicting twin,
+twin episode ids double-counted evidence, a twin confounder hid from
+the cause check, and lineage/topology self-reference wore a twin.
+Identity is now the Observer/access_gate skeleton (cross-script
+homoglyphs + casefold + same-script l/I/1, O/0; S/5, Z/2, B/8 and
+rn/m, cl/d stay distinct), dedupe/conflict only — stored labels
+verbatim, a singleton twin-shaped id stays valid.
 """
 
 from __future__ import annotations
@@ -39,7 +75,15 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Iterable
 
-from core.text_utils import is_mixed_script_identifier
+from core.text_utils import (
+    IDENTITY_RARE_GLYPH_SKELETON,
+    MC_VIRAMA_GLYPHS,
+    FORMAT_MN_GLYPHS,
+    IDENTIFIER_COLON_LOOKALIKES,
+    IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    MODEL_SEPARATOR_BOX_LOOKALIKES,
+    is_mixed_script_identifier,
+)
 
 
 class DerivedStatus(str, Enum):
@@ -61,6 +105,40 @@ _MAX_ITEMS = 1000
 # Duplicates are dropped, so the unique cap alone never bounds the scan: an
 # endless (or 200k-long) stream of one repeated label was consumed whole.
 _MAX_SCANNED = 10000
+# Invisible despite a letter/symbol category: Hangul fillers, braille
+# pattern blank, object replacement character.  Khmer inherent vowels and
+# the combining grapheme joiner are Mn yet render as nothing, and variation
+# selectors (Mn) only restyle a base glyph: as a suffix on a free label
+# ("rain\u17b4" confounder, "method\ufe0f") each minted a twin rendering as
+# the honest label, dodging the confounder-is-cause check.
+_INVISIBLE_BLANKS = {
+    "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\u303f", "\ufffc",
+    "\u17b4", "\u17b5", "\u034f",
+    # Egyptian full/half blank (Lo) and musical null notehead (So)
+    # render as nothing (centre text_utils set): "node"+U+13441
+    # minted a twin label and a blank alone passed the Lo/So
+    # visible-base check.  Lost sign U+13443 stays visible/legal.
+    "\U00013441", "\U00013442", "\U0001d159",
+    # Mc viramas / musical stems: category Mc yet render as nothing on
+    # a Latin/Cyrillic base, so «method»+virama twinned the honest label.
+} | MC_VIRAMA_GLYPHS
+
+
+def _is_variation_selector(ch: str) -> bool:
+    return "\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef"
+
+
+def _has_invisible(cleaned: str) -> bool:
+    for index, ch in enumerate(cleaned):
+        if ch in _INVISIBLE_BLANKS or ch in FORMAT_MN_GLYPHS:
+            return True
+        if _is_variation_selector(ch):
+            # A selector after a symbol is emoji presentation ("☀️" =
+            # U+2600 U+FE0F, legitimate); after a letter/digit or alone it
+            # only mints an invisible twin of the honest label.
+            if index == 0 or unicodedata.category(cleaned[index - 1])[0] != "S":
+                return True
+    return False
 
 
 def _plain_str(value: object, field: str, max_raw: int) -> str:
@@ -95,13 +173,43 @@ def _label(
     # Cc/Cf/Cs/Zl/Zp: bidi overrides, zero-width marks and lone surrogates
     # mint look-alike labels ("node" vs "node\u200b" bypassed the self-loop
     # guard) and surrogates cannot even be UTF-8 encoded downstream.
+    # Cn (unassigned, incl. noncharacters U+FFFE/U+FDD0) and Co
+    # (private-use) render as nothing or as a local glyph, and the Hangul
+    # fillers / braille blank / object-replacement character are invisible
+    # despite Lo/So categories: all mint identifier twins.
     if any(
-        unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp", "Cn", "Co"}
         for ch in cleaned
-    ):
+    ) or _has_invisible(cleaned):
         raise ValueError(f"{field} must not contain control or format characters")
+    # A label of pure marks (variation selector + enclosing mark) is
+    # invisible-only, and punctuation alone ("...", "///") attests a
+    # phantom method/agent/identifier with no visible base: a label needs
+    # a letter, number or symbol (emoji/Cyrillic/café stay legitimate).
+    # L/N/So only: a bare currency/math symbol («$», «+») attests a
+    # phantom label, while $100 and ☀ stay legal.
+    if not any(unicodedata.category(ch)[0] in "LN"
+               or unicodedata.category(ch) == "So" for ch in cleaned):
+        raise ValueError(f"{field} must contain a visible character")
     if identifier and (
-        any(ch.isspace() for ch in cleaned) or is_mixed_script_identifier(cleaned)
+        # Separator twins render as a path, "[id]" header or the
+        # "ep:1" delimiter while comparing different: "ep"+U+2236+"1"
+        # beside source "ep:1" dodged the self-derivation guard and
+        # minted a parallel episode (probed 2026-12-16, 58/58
+        # path-bracket and 170/170 box glyphs). ASCII ":" stays
+        # legal; free labels stay free.
+        any(ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+            or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
+            or ch in IDENTIFIER_COLON_LOOKALIKES
+            or ch in "/\\[]"
+            for ch in cleaned)
+        or any(ch.isspace() for ch in cleaned)
+        or is_mixed_script_identifier(cleaned)
+        # NFD beside NFC ("café" vs "cafe\u0301") renders as the canonical
+        # id but compares different: it dodged the self-loop guard and
+        # double-counted one episode as two. Refuse, never fold onto
+        # another identity.
+        or unicodedata.normalize("NFKC", cleaned) != cleaned
     ):
         # Identifier fields only: a Cyrillic/Latin homoglyph mix renders as
         # an existing id yet compares different. Free labels stay free.
@@ -135,12 +243,43 @@ def _safe_iterator(values: object, field: str):
                 yield next(iterator)
             except StopIteration:
                 return
-            except ValueError:
-                raise
             except Exception:
+                # ValueError too: a source raising ValueError("token…")
+                # leaked its raw text to the caller.
                 raise ValueError(f"{field} could not be read") from None
 
     return generate()
+
+
+# Visual-twin identity, dedupe/conflict only (stored labels verbatim):
+# same registries as core/observer.py / core/access_gate.py. Upper
+# twins fold before casefold, which would destroy В/B, Н/H, Т/T.
+_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "у": "y", "х": "x", "ѕ": "s",
+    "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t",
+    "υ": "u", "χ": "x", "ι": "i", "κ": "k",
+    "ν": "v", "ω": "w", "ε": "e", "η": "n",
+})
+_SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
+    "А": "A", "В": "B", "Е": "E", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
+    "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z",
+})
+_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
+
+
+def _identity_key(value: str) -> str:
+    # NFKC first: free labels (confounders) may arrive NFD beside NFC.
+    return unicodedata.normalize("NFKC", value.translate(_SKELETON_UPPER)) \
+        .translate(_SKELETON_UPPER).casefold() \
+        .translate(_SKELETON).translate(_SAME_SCRIPT)
 
 
 def _label_list(values: object, field: str, *, identifier: bool = False) -> list[str]:
@@ -155,9 +294,10 @@ def _label_list(values: object, field: str, *, identifier: bool = False) -> list
         if scanned > _MAX_SCANNED:
             raise ValueError(f"{field} exceeds {_MAX_SCANNED} scanned entries")
         label = _label(item, field, identifier=identifier)
-        # Identifier identity is casefolded: "E1"/"e1" is one episode
-        # wearing two spellings, not two pieces of evidence.
-        key = label.casefold() if identifier else label
+        # Identity is NFKC+casefolded: "E1"/"e1" is one episode wearing
+        # two spellings, not two pieces of evidence, and free labels
+        # (confounders) duplicated under "Rain"/"rain" or NFC/NFD.
+        key = _identity_key(label)
         if key not in seen:  # repeat is not evidence
             seen.add(key)
             result.append(label)
@@ -215,9 +355,10 @@ class ConfidenceProfile:
         return values
 
     def normalized(self) -> dict[str, float]:
+        # Unbound: a subclass overriding _validated_values() minted 1.0s.
         return {
             key: min(1.0, max(0.0, value))
-            for key, value in self._validated_values().items()
+            for key, value in ConfidenceProfile._validated_values(self).items()
         }
 
     def score(self) -> float:
@@ -256,7 +397,7 @@ def explain_causal_hypothesis(hypothesis: CausalHypothesis) -> dict:
     stored = vars(hypothesis)
     cause_id = _label(stored.get("cause_id"), "cause_id", identifier=True)
     effect_id = _label(stored.get("effect_id"), "effect_id", identifier=True)
-    if cause_id.casefold() == effect_id.casefold():
+    if _identity_key(cause_id) == _identity_key(effect_id):
         raise ValueError("cause_id and effect_id must differ")
     method = _label(stored.get("method"), "method")
     raw_confidence = stored.get("confidence")
@@ -270,6 +411,10 @@ def explain_causal_hypothesis(hypothesis: CausalHypothesis) -> dict:
         status = raw_status
     elif isinstance(raw_status, str):
         plain_status = _plain_str(raw_status, "status", 64)
+        # ASCII only: "ſ".upper() is "S", so "ſupported" attested a
+        # SUPPORTED status under a name the contract never spoke.
+        if not plain_status.isascii():
+            raise ValueError(f"unknown derived status: {plain_status!r}")
         try:
             status = DerivedStatus(plain_status.strip().upper())
         except ValueError:
@@ -286,13 +431,14 @@ def explain_causal_hypothesis(hypothesis: CausalHypothesis) -> dict:
     )
     confounders = _label_list(stored.get("confounders"), "confounders")
     if any(
-        item.casefold() in {cause_id.casefold(), effect_id.casefold()}
+        _identity_key(item)
+        in {_identity_key(cause_id), _identity_key(effect_id)}
         for item in confounders
     ):
         raise ValueError("a cause or effect cannot be its own confounder")
-    contradicting_folded = {item.casefold() for item in contradicting}
-    supporting_folded = {item.casefold() for item in supporting}
-    conflicts = [item for item in supporting if item.casefold() in contradicting_folded]
+    contradicting_folded = {_identity_key(item) for item in contradicting}
+    supporting_folded = {_identity_key(item) for item in supporting}
+    conflicts = [item for item in supporting if _identity_key(item) in contradicting_folded]
     # A settled status must be earned by evidence on its own side; a bare
     # SUPPORTED label with no supporting episode is a claim, not a result,
     # and an episode on both sides earns neither side.
@@ -339,7 +485,7 @@ def build_provenance_lineage(
     sources = _label_list(source_episode_ids, "source_episode_ids", identifier=True)
     if not sources:
         raise ValueError("at least one source episode is required")
-    if derived.casefold() in {item.casefold() for item in sources}:
+    if _identity_key(derived) in {_identity_key(item) for item in sources}:
         raise ValueError("a derived record cannot be derived from itself")
     return {
         "kind": "PROVENANCE_LINEAGE",
@@ -382,6 +528,9 @@ def build_evidence_topology(
             rel = relation
         elif isinstance(relation, str):
             plain_relation = _plain_str(relation, "relation", 64)
+            # ASCII only, as for status: "ſupports" is not SUPPORTS.
+            if not plain_relation.isascii():
+                raise ValueError(f"unknown evidence relation: {plain_relation!r}")
             try:
                 rel = EvidenceRelation(plain_relation.strip().upper())
             except ValueError:
@@ -389,14 +538,14 @@ def build_evidence_topology(
         else:
             raise ValueError("relation must be an EvidenceRelation or its name")
         target = _label(target_id, "evidence target id", identifier=True)
-        if target.casefold() == claim.casefold():
+        if _identity_key(target) == _identity_key(claim):
             raise ValueError("a claim cannot be evidence for itself")
-        key = (rel.value, target.casefold())
+        key = (rel.value, _identity_key(target))
         if key in seen:  # duplicate edge is not extra evidence
             continue
         seen.add(key)
-        by_target.setdefault(target.casefold(), set()).add(rel.value)
-        display_target.setdefault(target.casefold(), target)
+        by_target.setdefault(_identity_key(target), set()).add(rel.value)
+        display_target.setdefault(_identity_key(target), target)
         edges.append({"relation": rel.value, "target_id": target})
         if len(edges) > _MAX_ITEMS:
             raise ValueError(f"relations exceeds {_MAX_ITEMS} entries")
@@ -417,7 +566,9 @@ def build_evidence_topology(
 
 ALLOWED_GDS_MODES = {"stream", "stats"}
 BLOCKED_GDS_MODES = {"mutate", "write"}
-_ALGORITHM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-]*$")
+# Clean segments only: "pagerank..--" planned a procedure that cannot
+# exist, attesting a plan nobody can run.
+_ALGORITHM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[.\-_][A-Za-z0-9]+)*$")
 # A plan is read-side only: procedure names that create/drop/write graph state
 # must not ride in through the algorithm field (e.g. gds.graph.drop).
 _BLOCKED_ALGORITHM_SEGMENTS = {
@@ -444,6 +595,15 @@ _BLOCKED_ALGORITHM_SEGMENTS = {
     "persist",
     "update",
     "cypher",
+    # Plain state-changing synonyms planned as read-side.
+    "upsert",
+    "merge",
+    "insert",
+    "truncate",
+    "overwrite",
+    "replace",
+    "erase",
+    "destroy",
 }
 
 
@@ -452,6 +612,8 @@ def plan_gds_analysis(
 ) -> dict:
     """Plan read-side Neo4j GDS analysis; writes/mutations are fail-closed."""
     plain_mode = _plain_str(mode, "GDS mode", 64)
+    if not plain_mode.isascii():
+        raise ValueError(f"unsupported GDS mode: {plain_mode!r}")
     normalized_mode = plain_mode.strip().lower()
     if normalized_mode in BLOCKED_GDS_MODES:
         raise ValueError(
@@ -462,11 +624,59 @@ def plan_gds_analysis(
     name = _label(algorithm, "algorithm", max_chars=128)
     if not _ALGORITHM_RE.match(name):
         raise ValueError(f"unsupported GDS algorithm name: {name!r}")
+    # Allowlist, not denylist: only gds.* procedures may be planned.
+    # A denylist of write words let apoc.periodic.iterate/commit,
+    # apoc.refactor.cloneNodes and dbms.killQuery plan as read-side
+    # GDS (Страж 2026-12-16); every non-gds namespace, and a bare
+    # algorithm name with no procedure namespace, is refused. The
+    # write-word check below still applies inside gds.*.
+    if not name.startswith("gds.") or len(name) == len("gds."):
+        raise ValueError(
+            "GDS algorithm must be a gds.* read-side procedure")
     # Split camelCase too: pageRankWrite / graphDrop smuggled a blocked
     # word past the segment check as part of a longer segment.
     camel_split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", ".", name)
-    segments = {part.lower() for part in re.split(r"[.\-_]", camel_split) if part}
-    if segments & _BLOCKED_ALGORITHM_SEGMENTS:
+    raw_segments = [part.lower() for part in re.split(r"[.\-_]", camel_split) if part]
+    # A digit suffix does not launder a state-changing word:
+    # pageRankWrite2 / gds.graph.drop2 / project2 planned as read-side.
+    # Nor does spelling it one letter per segment ("w.r.i.t.e").
+    segments = {part.rstrip("0123456789") for part in raw_segments}
+    segments.add("".join(raw_segments).rstrip("0123456789"))
+    # Skeleton twins do not launder a state-changing word either
+    # (2026-12-17 probe): gds.graph.dr0p / pageRankWr1te / de1ete /
+    # model.10ad / wrlte / deiete planned as read-side, because the
+    # blocked check compared exact spellings while the rest of
+    # Highlander folds l/I/1 and O/0 as one identity.  Fold both
+    # sides the same way (S/5, B/8 stay distinct, as in the central
+    # skeleton); stored algorithm name stays verbatim.
+    _skeleton = str.maketrans({"0": "o", "1": "l", "i": "l"})
+    segments |= {segment.translate(_skeleton) for segment in segments}
+    blocked = _BLOCKED_ALGORITHM_SEGMENTS | {
+        word.translate(_skeleton) for word in _BLOCKED_ALGORITHM_SEGMENTS
+    }
+    # All-lowercase concatenation has no camel boundary to split:
+    # "pagerankwrite" / "graphdrop" / "projectcypher" carried the
+    # blocked word as a segment affix, and "graphwritenode" buried a
+    # long blocked word mid-segment.  Affix-check words of 4+ letters
+    # ("set" stays exact-only, so subset/settings are not write
+    # plans) and substring-check words of 5+ except "train"
+    # (constraintScore is not a training plan; trainModel is already
+    # caught as an exact camel segment).
+    affix_words = {w for w in blocked if len(w) >= 4}
+    buried_words = {
+        w for w in blocked if len(w) >= 5 and w not in ("train", "traln")
+    }
+    concatenated = any(
+        segment != word
+        and not (
+            (segment, word)
+            in (("constraint", "train"), ("constralnt", "traln"))
+        )
+        and (segment.startswith(word) or segment.endswith(word))
+        for segment in segments
+        for word in affix_words
+    ) or any(word in segment for segment in segments for word in buried_words)
+    if segments & blocked or concatenated:
         raise ValueError(
             "GDS algorithm must be read-side; state-changing procedures are not allowed"
         )

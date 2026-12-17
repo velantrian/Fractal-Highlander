@@ -17,13 +17,18 @@ import json
 import math
 import re
 import unicodedata
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from fractions import Fraction
 from itertools import combinations
 
 from core.adaptive_answer import AnswerStatus
-from core.answer_verifier import verify_against_evidence
+from core.text_utils import word_tokens
+from core.answer_verifier import (
+    _BOUNDS, _DIRECTION_WORDS, _PAST_COPULA, _POSSIBLE_WORDS, _REPORTED,
+    _REPORTED_VERBS, _fold_seen_text, _strip_invisible,
+    verify_against_evidence)
 
 _MAX_LINES = 20000
 _MAX_LINE_CHARS = 20000
@@ -129,18 +134,66 @@ def _lines(evidence) -> list[SourceLine] | None:
 
 
 def _norm(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text)
-    text = text.replace("\u00ad", "").replace("−", "-").casefold()
+    # The checked text is the seen text: invisible glyphs (blank
+    # braille/Hangul fillers, private-use, noncharacters, format and
+    # enclosing marks) split qualifier/number words past every check
+    # while rendering identically -- "n<blank>ot" hid a negation and
+    # "1,<blank>000" hid the ambiguous thousands separator, so a
+    # positive claim confirmed against negated evidence and a total
+    # of 1 against 1,000 (2026-12-15).  Stripping joins the word the
+    # reader sees, exactly as the literal verifier already does.
+    # The same seen-text fold as the literal verifier, not full
+    # NFKC (2026-12-16): compat letters and homoglyphs state the
+    # word they render as ("nоt" is a negation), while numeric
+    # glyphs stay distinct quantities -- NFKC folded ４５０ into 450
+    # and 10² into 102, confirming a different quantity.
+    text = _strip_invisible(_fold_seen_text(_strip_invisible(text)))
+    text = text.replace("−", "-").casefold()
     text = text.replace("ё", "е")
     return re.sub(r"\s+", " ", text).strip()
 
 
 _TOKEN = re.compile(r"[a-zа-я0-9]+(?:[.,:/-][a-zа-я0-9]+)*%?|[%$€£₽]")
-_WORD = re.compile(r"[a-zа-я]+(?:-[a-zа-я]+)*")
+_WORD = re.compile(r"[a-zäöüßа-я]+(?:-[a-zäöüßа-я]+)*")
+_WORD_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzäöüß"
+                          "абвгдежзийклмнопрстуфхцчшщъыьэюя")
+
+
+def _exotic_anchors(norm: str) -> list[str]:
+    """Whole words the [a-zäöüßа-я] tokeniser cannot see.
+
+    A Hindi/Bengali/CJK subject vanished from every anchor list, so
+    the bare number confirmed any line carrying it ("भाषा समूह में
+    100 लोग हैं" on "Beta has 100 users", 2026-12-16); a mixed
+    "Alpha भाषा ..." likewise dropped the mark-script subject.
+    Such words anchor whole (central mark-aware word_tokens).  A
+    word with a >=3-letter visible fragment (café -> caf, résumé ->
+    sum) keeps the established accent-fold behaviour and is not
+    re-anchored; Київ (ки+в) and naïve (na+ve) are.
+    """
+    if norm.isascii():
+        return []
+    if not any((ch.isalpha() and ch not in _WORD_LETTERS)
+               or unicodedata.category(ch) in ("Mn", "Mc")
+               for ch in set(norm)):
+        return []
+    anchors: list[str] = []
+    for tok in word_tokens(norm, include_digits=False):
+        if _WORD.fullmatch(tok):
+            continue
+        frags = _WORD.findall(tok)
+        if frags and max(len(f) for f in frags) >= 3:
+            continue
+        if len(tok) < 2 and unicodedata.category(tok[0]) != "Lo":
+            continue
+        if tok not in anchors:
+            anchors.append(tok)
+    return anchors
 
 
 def _tokens(text: str) -> list[str]:
-    return _TOKEN.findall(_norm(text))
+    norm = _norm(text)
+    return _TOKEN.findall(norm) + _exotic_anchors(norm)
 
 
 # ---------------------------------------------------------------- numbers
@@ -176,8 +229,23 @@ for _i, _names in enumerate([
     for _n in _names.split():
         _MONTHS[_n] = _i
 
+# ASCII digits only: \d also matches fullwidth/other-script digits,
+# folding a distinct quantity (４５０) into a plain one (450).
 _NUM_RE = re.compile(
-    r"(?<![\w.,:/-])([-+]?\d+(?:[.,]\d+)?(?:/\d+)?)\s*(%|prozent|percent|процент\w*)?")
+    r"(?<![\w.,:/-])([-+]?[0-9]+(?:[.,][0-9]+)?(?:/[0-9]+)?)"
+    r"\s*(%|prozent|percent|per\s+cent|процент\w*)?")
+
+
+def _has_nonplain_numeric_glyph(text: str) -> bool:
+    """A numeric glyph that is not a plain ASCII digit (４５０, 10², ½).
+
+    Such a quantity is a distinct claim, as in the literal verifier;
+    a paraphrase/arithmetic/date check must not confirm it on the
+    surrounding words or on the ASCII prefix alone.
+    """
+    return any(ord(ch) > 127
+               and unicodedata.category(ch).startswith("N")
+               for ch in _strip_invisible(text))
 
 
 def _parse_number(token: str) -> Fraction | None:
@@ -203,14 +271,61 @@ def _numeric_values(text: str) -> list[tuple[Fraction, bool]]:
     for m in _WORD.finditer(norm):
         if m.group(0) in _NUMBER_WORDS:
             tail = norm[m.end():m.end() + 12]
-            pct = bool(re.match(r"\s*(%|prozent|percent|процент)", tail))
+            pct = bool(re.match(
+                r"\s*(%|prozent|percent|per\s+cent|процент)", tail))
             spans.append((m.start(), _NUMBER_WORDS[m.group(0)], pct))
     spans.sort()
     return [(v, p) for _s, v, p in spans]
 
 
 _AMBIGUOUS_NUMBER = re.compile(
-    r"(?<![\w.,:/-])[-+]?[1-9]\d*[.,]\d{3}(?!\d)")
+    r"(?<![\w.,:/-])[-+]?[1-9][0-9]*[.,][0-9]{3}(?![0-9])")
+# Numeric forms the plain parser truncates to an ASCII prefix:
+# "42e1" read as 42, "0x2A" as 0, "42_000"/"42k"/"42 thousand" as
+# 42, "1'000" as 1, "1/-2" as 1 and 2, "1/0" dropped entirely --
+# each false-confirmed a recomputed total (2026-12-16).  Never
+# guess a reading: such a claim/operand abstains here; the literal
+# layer still confirms verbatim text.
+_NONPLAIN_NUMBER = re.compile(
+    r"(?<![\w.,:/-])[-+]?[0-9]+(?:[.,][0-9]+)?[eE][+-]?[0-9]+"
+    r"|(?<![\w])0[xX][0-9a-fA-F]+"
+    r"|(?<![\w.,:/-])[0-9][0-9_]*_[0-9_]+"
+    r"|(?<![\w.,:/-])[0-9]+'[0-9]{3}\b"
+    r"|(?<![\w.,:/-])[0-9]+(?:[.,][0-9]+)?[a-zа-я]\b"
+    r"|(?<![\w.,:/-])[0-9]+\s+(?:thousand|million|billion|тысяч\w*|"
+    r"миллион\w*|миллиард\w*)\b"
+    r"|[0-9]+\s*/\s*[-+]?[0-9]+"
+    r"|[0-9]+\s*/\s*0+(?![0-9])"
+    # Space-grouped thousands ("1 000", NBSP/thin space collapse to a
+    # plain space in _norm) and the Arabic thousands separator were
+    # read as head + zero operands, confirming "total is 1" from a
+    # 1 000 budget (2026-12-16).  A range on either side ("10-12",
+    # "10–12", "10 to 12") is not two operands nor its left end, and
+    # a dot/colon tail ("1.2.3", "10:30", "1:2") is not its head.
+    r"|(?<![\w.,:/-])[1-9][0-9]{0,2}(?: [0-9]{3})+(?![0-9])"
+    r"|[0-9]٬[0-9]{3}(?![0-9])"
+    r"|[0-9]+\s*[-–—]\s*[0-9]+"
+    r"|[0-9]+\s+(?:to|bis|до)\s+[0-9]+"
+    r"|[0-9]+(?:[.:][0-9]+){2,}"
+    r"|[0-9]+:[0-9]+")
+# Sign / percent / slash glyph twins around plain digits: the parser
+# read the ASCII digits and dropped the glyph, so a fullwidth or
+# en-dash minus before 5 confirmed +5, a per-mille/fullwidth-percent
+# tail confirmed a bare 5, and a fraction-slash 1⁄2 confirmed both
+# ends (2026-12-16).  Like fullwidth digits these state a distinct
+# quantity -- never fold them into ASCII; the identical glyph token
+# on both sides still confirms through the literal trace guard.
+_NONPLAIN_GLYPH_TOKEN = re.compile(
+    r"[\uff0d\ufe63\u2010\u2011\u2012\u2013\u2014\u2043]\s*[0-9]+"
+    r"|[0-9]+(?:[.,][0-9]+)?\s*[\u2030\u2031\uff05\ufe6a\u066a]"
+    r"|[0-9]+\s*[\u2044\u2215\uff0f\ufe68\u29f5]\s*[0-9]+")
+
+
+def _nonplain_glyph_signature(text: str) -> tuple[str, ...]:
+    """Sorted glyph-token multiset, for claim/evidence comparison."""
+    return tuple(sorted(
+        re.sub(r"\s+", "", m.group(0))
+        for m in _NONPLAIN_GLYPH_TOKEN.finditer(_norm(text))))
 
 
 def _has_ambiguous_number(text: str) -> bool:
@@ -218,23 +333,36 @@ def _has_ambiguous_number(text: str) -> bool:
 
     Arithmetic on a guessed reading false-confirmed "total is 1" from
     "budget is 1,000"; an ambiguous operand makes the check abstain.
+    Nonplain forms the parser would truncate (42e1, 0x2A, 42k) are
+    the same class.
     """
-    return bool(_AMBIGUOUS_NUMBER.search(_norm(text)))
+    norm = _norm(text)
+    # A plain fraction "1/2" is exact and parsed whole; only a signed
+    # or zero denominator is nonplain, so strip plain fractions first.
+    norm = re.sub(r"(?<![\w.,:/-])[0-9]+/[1-9][0-9]*(?![\w/])", " ", norm)
+    # Exact dates are anchors, not ranges/versions: strip ISO and
+    # dotted dates so the range/dot-tail patterns below do not make
+    # every dated claim abstain.
+    norm = re.sub(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", " ", norm)
+    norm = re.sub(r"\b[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{4}\b", " ", norm)
+    return bool(_AMBIGUOUS_NUMBER.search(norm)
+                or _NONPLAIN_NUMBER.search(norm)
+                or _NONPLAIN_GLYPH_TOKEN.search(norm))
 
 
 def _dates(text: str) -> list[tuple[int, int, int]]:
     norm = _norm(text)
     found = []
-    for m in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", norm):
+    for m in re.finditer(r"\b([0-9]{4})-([0-9]{2})-([0-9]{2})\b", norm):
         found.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
     months = "|".join(sorted(_MONTHS, key=len, reverse=True))
     for m in re.finditer(
-            rf"\b(\d{{1,2}})\.?\s+({months})\s+(\d{{4}})\b", norm):
+            rf"\b([0-9]{{1,2}})\.?\s+({months})\s+([0-9]{{4}})\b", norm):
         found.append((int(m.group(3)), _MONTHS[m.group(2)], int(m.group(1))))
     for m in re.finditer(
-            rf"\b({months})\s+(\d{{1,2}}),?\s+(\d{{4}})\b", norm):
+            rf"\b({months})\s+([0-9]{{1,2}}),?\s+([0-9]{{4}})\b", norm):
         found.append((int(m.group(3)), _MONTHS[m.group(1)], int(m.group(2))))
-    for m in re.finditer(rf"\b({months})\s+(\d{{4}})\b", norm):
+    for m in re.finditer(rf"\b({months})\s+([0-9]{{4}})\b", norm):
         found.append((int(m.group(2)), _MONTHS[m.group(1)], 0))
     out = []
     for year, month, day in found:
@@ -258,21 +386,73 @@ _STOP = frozenset(
     "zu zum zur in im am an auf für mit als auch sich es er sie wir "
     "и в на с по для что это как из у о об от до за не но а же был была "
     "были есть будет будут".split())
-# Claim verbs that paraphrase source wording; they anchor nothing alone.
+# Claim words that paraphrase source wording; they anchor nothing alone.
+# Meaning-bearing verbs are NOT generic: defines/prohibits, allocates,
+# targets, connects and darf/dürfen (may) sat here, so "Alpha prohibits
+# Beta 100" confirmed on "Alpha defines Beta 100" -- the verb carrying
+# the claim's sense was treated as interchangeable noise (2026-12-16).
+# They anchor as content now (stem matching keeps inflections honest:
+# prohibits ~ prohibited).  rises/falls and below/above stay: the
+# qualifier signature already separates those poles.
+# funding/dated/indicative sat here too: "Alpha funding is 100"
+# confirmed on budget evidence, "dated 100" on "funding 100", and
+# indicative swapped with definitive/plain (2026-12-16).  They anchor
+# as content / qualifier now; the same word both sides still confirms.
 _GENERIC = frozenset(
-    "defines define defined prohibits prohibit prohibited dated date "
-    "connects connecting rises rise falls fall targets target allocate "
-    "allocates funding total indicative below above over under more less "
-    "heißt heisst gilt beziehen bezieht sich hat haben darf dürfen wird "
+    "rises rise falls fall "
+    "total below above over under more less "
+    "heißt heisst gilt beziehen bezieht sich hat haben wird "
     "werden beteiligt überschreiten ueberschreiten bisherigen "
     "составляет равен равна равно составляет".split())
 _QUALIFIERS = {
-    "neg": "not never no nicht kein keine niemals не нет нельзя никогда".split(),
-    "plan": "will planned planning wird werden geplant будет будут планируется".split(),
-    "possible": "maybe perhaps possibly probably vielleicht возможно вероятно".split(),
-    "bound_gt": "over above more свыше больше более über".split(),
+    # "cannot"/contractions ("isn't", "doesn't") and without/ohne/без
+    # negated the fact while the signature saw no negation, so a plain
+    # claim confirmed on "Alpha cannot be the owner" (2026-12-16).
+    # Contractions are matched on the normalised text in
+    # _qualifier_signature: tokenisation splits "can't" into can+t.
+    "neg": ("not never no cannot without nicht kein keine niemals "
+            "keineswegs keinesfalls ohne не нет нельзя никогда без").split(),
+    # will is future, planned/expected/scheduled/intends is plan:
+    # one label strengthened plan evidence into a will claim, and
+    # expected/intends/scheduled/plans-to evidence confirmed a plain
+    # claim (2026-12-16).  "plans to"/"set to" are phrase labels.
+    "plan": ("planned planning plan expected expects scheduled "
+             "intends intend intended geplant планируется").split(),
+    "future": "will wird werden будет будут".split(),
+    # Indicative states no exact fact, like possible/approx: it
+    # swapped with definitive/plain and indicative operands
+    # recomputed an exact total (2026-12-16).
+    "indicative": "indicative".split(),
+    # Modal hedges are not the plain fact: might/could/should/likely
+    # confirmed a plain owner claim here; the literal layer already
+    # knew might (_POSSIBLE_WORDS, shared, not copied).
+    "possible": sorted(set(
+        "maybe perhaps possibly probably might could should likely "
+        "vielleicht möglicherweise könnte sollte dürfte возможно "
+        "вероятно может".split()) | _POSSIBLE_WORDS),
+    # Bound words the literal layer already bounds (_BOUNDS, merged in
+    # _qualifier_signature) plus German/English forms it lacks:
+    # mindestens/höchstens/capped confirmed a plain quantity, and
+    # English maximum/minimum carried only a dir: label, which the
+    # operand check stripped -- a maximum operand recomputed as exact
+    # while Russian максимум already abstained (2026-12-16).
+    "bound_gt": "over above more свыше больше более выше über".split(),
     "bound_lt": "below under less ниже меньше менее unter".split(),
+    "bound_max": "maximum max höchstens maximal capped within".split(),
+    "bound_min": "minimum min mindestens minimal".split(),
     "approx": "about around approximately circa etwa ungefähr около примерно".split(),
+    # A hypothetical/example operand states no fact: "If Alpha budget
+    # were 40 euros" and "Example only: 40" recomputed as exact
+    # operands (2026-12-16).
+    "hypothetical": "if would hypothetical example если бы например".split(),
+    # Shared vocabulary with the literal verifier (2026-12-16): the
+    # paraphrase signature lacked reported/outdated, so hedged or
+    # past evidence confirmed a plain present claim here after the
+    # literal layer had learned to abstain.
+    "reported": sorted(_REPORTED | _REPORTED_VERBS),
+    "outdated": sorted(_PAST_COPULA | {"had", "war", "waren",
+                                        "formerly", "previously",
+                                        "раньше", "ранее", "прежде"}),
 }
 _UNIT_SYNONYMS = [
     {"eur", "euro", "euros", "€"}, {"usd", "dollar", "dollars", "$"},
@@ -280,6 +460,29 @@ _UNIT_SYNONYMS = [
     {"million", "millionen", "миллион", "миллиона", "миллионов"},
     {"year", "years", "jahre", "jahren", "jahr", "год", "года", "лет"},
     {"percent", "prozent", "процент", "процента", "процентов", "%"},
+    # Measure/currency units (2026-12-16): short units fell out of
+    # the paraphrase content anchors (len >= 3), so "10 km" on
+    # "10 miles" and "10 kg" on "10 pounds" CONFIRMED; the groups
+    # also let _word_matches state km == kilometers, never miles.
+    {"rub", "ruble", "rubles", "рубль", "рубля", "рублей", "₽"},
+    {"pound", "pounds", "фунт", "фунта", "фунтов"},
+    {"km", "км", "kilometer", "kilometers", "kilometre",
+     "kilometres", "километр", "километра", "километров"},
+    {"mile", "miles", "миля", "мили", "миль", "милю"},
+    {"meter", "meters", "metre", "metres", "метр", "метра",
+     "метров", "метры"},
+    {"foot", "feet", "фут", "фута", "футов"},
+    {"cm", "см", "centimeter", "centimeters", "centimetre",
+     "centimetres", "сантиметр", "сантиметра", "сантиметров"},
+    {"mm", "мм", "millimeter", "millimeters", "millimetre",
+     "millimetres", "миллиметр", "миллиметра", "миллиметров"},
+    {"kg", "кг", "kilogram", "kilograms", "килограмм",
+     "килограмма", "килограммов"},
+    {"gram", "grams", "грамм", "грамма", "граммов"},
+    {"ton", "tons", "tonne", "tonnes", "тонна", "тонны", "тонн"},
+    {"liter", "liters", "litre", "litres", "литр", "литра",
+     "литров", "литры"},
+    {"gallon", "gallons", "галлон", "галлона", "галлонов"},
 ]
 
 
@@ -300,32 +503,188 @@ def _word_matches(claim_word: str, window_tokens: set[str]) -> bool:
     return False
 
 
+# Phrase bounds the literal verifier labels min/max/up_to: the
+# paraphrase signature knew only single bound words, so a bare
+# "100 users joined" confirmed on "at most 100 users joined"
+# (2026-12-16). Ordered token pairs, labels stay distinct like
+# the literal layer (up_to is not max).
+_PHRASE_BOUNDS = {
+    ("at", "least"): "bound_min", ("не", "менее"): "bound_min",
+    ("at", "most"): "bound_max", ("не", "более"): "bound_max",
+    ("up", "to"): "bound_up_to",
+    ("used", "to"): "outdated",
+    ("plans", "to"): "plan", ("plan", "to"): "plan",
+    ("set", "to"): "plan",
+}
+
+
 def _qualifier_signature(text: str) -> frozenset[str]:
-    toks = set(_tokens(text))
-    return frozenset(name for name, words in _QUALIFIERS.items()
-                     if toks & set(words))
+    norm = _norm(text)
+    # A combining mark (Mn) inside a qualifier splits it past every
+    # word list while the reader still sees the word: "n<U+0301>ot",
+    # "н<U+0301>е", "n<U+0301>icht" and "pl<U+0301>anned" confirmed a
+    # plain claim against negated/planned evidence (2026-12-16).  The
+    # signature therefore also reads the Mn-stripped spelling; only
+    # qualifier labels are taken from it, content anchors and
+    # quantities keep their exact marks (café stays café).
+    variants = [norm]
+    if not norm.isascii():
+        stripped = "".join(
+            ch for ch in norm if unicodedata.category(ch) != "Mn")
+        if stripped != norm:
+            variants.append(stripped)
+    ordered = [tok for variant in variants
+               for tok in _TOKEN.findall(variant)]
+    # _TOKEN has no umlauts, so German qualifiers split past the word
+    # lists ("höchstens" -> h+chstens, "über"/"ungefähr" likewise);
+    # _WORD tokens carry them whole (2026-12-16).
+    toks = set(ordered) | {tok for variant in variants
+                           for tok in _WORD.findall(variant)}
+    labels = {name for name, words in _QUALIFIERS.items()
+              if toks & set(words)}
+    for variant in variants:
+        seq = _TOKEN.findall(variant)
+        labels |= {_PHRASE_BOUNDS[pair]
+                   for pair in zip(seq, seq[1:])
+                   if pair in _PHRASE_BOUNDS}
+    if "минимум" in toks:
+        labels.add("bound_min")
+    if "максимум" in toks:
+        labels.add("bound_max")
+    # The literal layer's bound vocabulary is the same axis, not a
+    # second copy: exceeds/fewer/within/circa bounded a plain claim
+    # there but confirmed it in the paraphrase signature here.
+    labels |= {{"gt": "bound_gt", "lt": "bound_lt",
+                "approx": "approx", "min": "bound_min",
+                "max": "bound_max"}[_BOUNDS[tok]]
+               for tok in toks if tok in _BOUNDS}
+    # Contracted negation states no plain fact ("isn't", "can't",
+    # "won't"): the tokeniser splits it past every word list.
+    if any(re.search(r"\b[a-z]+n['’]t\b", variant)
+           for variant in variants):
+        labels.add("neg")
+    # Symbolic bounds/approximation state no exact quantity either:
+    # ">42", "≠42", "42+" claims and "≥40" / "~40" / "40ish" operands
+    # recomputed as plain exact numbers (2026-12-16).  The same
+    # symbol on both sides keeps the paraphrase signature equal;
+    # arithmetic blocking stops recomputation.
+    if any(re.search(
+            r"(?<![\w])(?:>|≥|≳|≫)\s*-?[0-9]|[0-9]\s*\+(?!\s*[0-9])",
+            variant) for variant in variants):
+        labels.add("bound_gt")
+    if any(re.search(r"(?<![\w])(?:<|≤|≲|≪)\s*-?[0-9]", variant)
+           for variant in variants):
+        labels.add("bound_lt")
+    if any(re.search(r"(?<![\w])(?:~|≈|±)\s*-?[0-9]|[0-9]ish\b",
+                     variant) for variant in variants):
+        labels.add("approx")
+    if any(re.search(r"≠\s*-?[0-9]", variant) for variant in variants):
+        labels.add("bound_ne")
+    # Direction/antonym poles are qualifiers too (shared vocabulary
+    # with the literal verifier): "fell to 100" is not "rose to 100".
+    labels |= {_DIRECTION_WORDS[tok] for tok in toks
+               if tok in _DIRECTION_WORDS}
+    # The shared direction vocabulary labels prohibited/forbidden but
+    # not the active verb: a plain "Alpha Beta 100" claim confirmed
+    # on "Alpha prohibits Beta 100" evidence while the prohibited
+    # spelling abstained (2026-12-16).  Same pole, every inflection.
+    if toks & {"prohibit", "prohibits", "prohibiting"}:
+        labels.add("dir:forbidden")
+    return frozenset(labels)
+
+
+def _claim_blocking(text: str) -> frozenset[str]:
+    """Labels that stop recomputation of a claim: direction/quantifier
+    poles are not recomputed by arithmetic, so "total fell to 110"
+    must not confirm from parts alone. Unit labels never block: the
+    percent cue already enforces the claimed percent flag, and
+    "percent change" itself carries the percent word."""
+    return frozenset(label for label in _qualifier_signature(text)
+                     if not label.startswith("unit:"))
+
+
+# Direction/quantifier poles that state no exact present operand:
+# a maximum/minimum is a bound, may/must/forbidden/optional/possible
+# is modal, tomorrow is not yet, half/double rescales the number,
+# unknown/some/none/many/few do not pin one exact part.  Stripping
+# every dir:/quant: label recomputed all of these as exact operands
+# and confirmed the total (2026-12-16); movement poles ("price rose
+# to 100") and first/left/north still state the exact operand.
+_INEXACT_OPERAND_LABELS = frozenset({
+    "dir:maximum", "dir:minimum", "dir:may", "dir:must",
+    "dir:forbidden", "dir:optional", "dir:possible", "dir:impossible",
+    "dir:tomorrow", "dir:half", "dir:double", "dir:unknown",
+    "quant:some", "quant:none", "quant:many", "quant:few",
+    "quant:majority", "quant:minority",
+})
+
+
+def _operand_blocking(text: str) -> frozenset[str]:
+    """Labels that make an operand inexact: the original
+    negation/plan/bound qualifiers plus the inexact direction/
+    quantifier poles above. "Alpha first 100 euros" and
+    "price rose to 100" still state an exact operand. A past operand
+    ("revenue was 80") is exact history a percent change recomputes
+    from; a reported one ("reportedly 80") is not."""
+    labels = frozenset(
+        label for label in _qualifier_signature(text)
+        if label != "outdated"
+        and (label in _INEXACT_OPERAND_LABELS
+             or not label.startswith(("dir:", "quant:", "unit:"))))
+    # A question states no operand: "Is Alpha budget 40 euros?"
+    # recomputed as an exact 40 (2026-12-16).
+    if "?" in text:
+        labels |= {"question"}
+    return labels
 
 
 def _proper_anchors(claim: str) -> list[str]:
     anchors = []
-    for tok in re.findall(r"[A-Za-zА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]*", claim):
+    for tok in re.findall(r"[A-Za-zÄÖÜА-ЯЁ][A-Za-zÄÖÜäöüßА-Яа-яЁё0-9-]*",
+                          _strip_invisible(claim)):
         if tok[0].isupper() and _norm(tok) not in _STOP and _norm(tok) not in {"der","die","das","the","das","die"}:
             anchors.append(_norm(tok))
     return anchors
 
 
 def _paraphrase(claim: str, lines: list[SourceLine]):
-    if _has_ambiguous_number(claim):
+    if _has_ambiguous_number(claim) \
+            or _has_nonplain_numeric_glyph(claim):
+        return None
+    # A derivation-cue claim is not a paraphrase of a part line:
+    # "Alpha total is 2" confirmed on the reserve line (2026-12-16).
+    # Without a line stating the cue itself, only arithmetic may
+    # confirm it.
+    claim_norm = _norm(claim)
+    cue_words = next(
+        (words for _name, words in _CUES
+         if any(re.search(r"(?<![a-zäöüßа-я])" + re.escape(w)
+                          + r"(?![a-zäöüßа-я])", claim_norm)
+                for w in words)), None)
+    if cue_words is not None and not any(
+            re.search(r"(?<![a-zäöüßа-я])" + re.escape(w)
+                      + r"(?![a-zäöüßа-я])", _norm(line.text))
+            for line in lines for w in cue_words):
+        return None
+    # A range is one exact claim, not its left end: _NUM_RE reads
+    # only 10 out of "10-12" (12 is dash-preceded), so the paraphrase
+    # confirmed a bare "10" evidence (2026-12-16).  The literal
+    # layer still confirms the same range verbatim.
+    if re.search(r"(?<![\w.,])[0-9]+\s*[-–—]\s*[0-9]+(?![\w])",
+                 _norm(claim)):
         return None
     claim_nums = _numeric_values(claim)
     claim_dates = _dates(claim)
     date_parts = {Fraction(x) for d in claim_dates for x in d if x}
     plain_nums = [(v, p) for v, p in claim_nums
                   if p or v not in date_parts or len(claim_dates) == 0]
+    unit_words = set().union(*_UNIT_SYNONYMS)
     content = [w for w in _WORD.findall(_norm(claim))
                if w not in _STOP and w not in _GENERIC
                and w not in _NUMBER_WORDS and w not in _MONTHS
-               and len(w) >= 3]
+               and (len(w) >= 3 or w in unit_words)]
+    content += [w for w in _exotic_anchors(claim_norm)
+                if w not in _STOP and w not in _GENERIC]
     proper = _proper_anchors(claim)
     if not content and not plain_nums and not claim_dates:
         return None
@@ -411,6 +770,7 @@ def _paraphrase(claim: str, lines: list[SourceLine]):
             if not all(_word_matches(w, token_set) for w in content):
                 continue
             if any(_has_ambiguous_number(lines[i].text)
+                   or _has_nonplain_numeric_glyph(lines[i].text)
                    for i in range(start, end + 1)):
                 continue
             window_text = " ".join(norm_lines[start:end + 1])
@@ -449,11 +809,16 @@ def _paraphrase(claim: str, lines: list[SourceLine]):
                 if hits:
                     positions.append(hits)
             num_positions = []
+            _tok_nums: dict[str, list] = {}
             for item in plain_nums:
-                hits = [i for i, tok in enumerate(window_tokens)
-                        if _numeric_values(tok) == [item] or
-                        (tok in _NUMBER_WORDS and
-                         (_NUMBER_WORDS[tok], item[1]) == item)]
+                hits = []
+                for i, tok in enumerate(window_tokens):
+                    if tok not in _tok_nums:
+                        _tok_nums[tok] = _numeric_values(tok)
+                    if _tok_nums[tok] == [item] or \
+                            (tok in _NUMBER_WORDS and
+                             (_NUMBER_WORDS[tok], item[1]) == item):
+                        hits.append(i)
                 if hits:
                     num_positions.append(hits)
             all_positions = positions + num_positions
@@ -461,11 +826,25 @@ def _paraphrase(claim: str, lines: list[SourceLine]):
                 lo = min(min(h) for h in all_positions)
                 hi = max(max(h) for h in all_positions)
                 # Greedy closest cluster around each possible start.
+                # Nearest hit per anchor via bisect, not a full scan:
+                # a repeated anchor word in a long window made this
+                # O(seeds x hits) (~0.38s at 1600 repeats, minutes at
+                # the 5x20k-char window cap, 2026-12-16).  Ties keep
+                # the smaller hit, exactly as min() over sorted hits.
                 best_span = hi - lo
                 best_pair = (lo, hi)
                 for seed in sorted({h for hits in all_positions for h in hits}):
-                    chosen = [min(hits, key=lambda h: abs(h - seed))
-                              for hits in all_positions]
+                    chosen = []
+                    for hits in all_positions:
+                        at = bisect_left(hits, seed)
+                        if at == 0:
+                            chosen.append(hits[0])
+                        elif at == len(hits):
+                            chosen.append(hits[-1])
+                        elif seed - hits[at - 1] <= hits[at] - seed:
+                            chosen.append(hits[at - 1])
+                        else:
+                            chosen.append(hits[at])
                     span = max(chosen) - min(chosen)
                     if span < best_span:
                         best_span = span
@@ -488,8 +867,10 @@ def _paraphrase(claim: str, lines: list[SourceLine]):
             if identity:
                 left = [w for w in _WORD.findall(identity.group(1))
                         if w not in _STOP]
+                left += _exotic_anchors(identity.group(1))
                 right = [w for w in _WORD.findall(identity.group(3))
                          if w not in _STOP]
+                right += _exotic_anchors(identity.group(3))
                 number = identity.group(2)
                 ok = False
                 for i, tok in enumerate(window_tokens):
@@ -531,28 +912,72 @@ _CUES = [
 
 
 def _subject_anchors(claim: str, extra_generic=()) -> list[str]:
+    # Mark-script/CJK subjects anchor beside a Latin proper name too:
+    # "Alpha भाषा total ..." operands must carry both subjects.
+    exotic = [w for w in _exotic_anchors(_norm(claim))
+              if w not in extra_generic]
     proper = _proper_anchors(claim)
     if proper:
-        return proper
+        return proper + [w for w in exotic if w not in proper]
     unit_words = set().union(*_UNIT_SYNONYMS)
     return [w for w in _WORD.findall(_norm(claim))
             if w not in _STOP and w not in _GENERIC
             and w not in _NUMBER_WORDS and w not in _MONTHS
             and w not in unit_words and w not in extra_generic
-            and len(w) >= 4]
+            and len(w) >= 4] + exotic
+
+
+def _unit_adjacent(line_norm: str, value: Fraction, unit_groups) -> bool:
+    """True when a number equal to value carries each claimed unit
+    within a short window in the normalised line."""
+    for match in _NUM_RE.finditer(line_norm):
+        if _parse_number(match.group(1)) != value:
+            continue
+        window = line_norm[max(0, match.start() - 18):match.end() + 18]
+        window_tokens = set(_TOKEN.findall(window))
+        if all(window_tokens & group for group in unit_groups):
+            return True
+    return False
+
+
+def _operand_dedupe_key(line_norm: str) -> str:
+    """Identity of a stated fact for operand dedupe.
+
+    Edge punctuation is presentation, not a second fact: the same
+    "Alpha budget is 40 euros" with "." vs "!" vs quotes counted as
+    two operands and recomputed 40+40=80 (2026-12-16).  Strip
+    non-alphanumeric edges token by token and fold apostrophe/dash
+    variants; internal punctuation and every word/number stay, so
+    different subjects, numbers or units remain different facts.
+    """
+    folded = line_norm.translate({
+        0x2019: "'", 0x2018: "'", 0x02BC: "'", 0x0060: "'",
+        0x2013: "-", 0x2014: "-", 0x2212: "-",
+    })
+    tokens = []
+    for token in folded.split(" "):
+        start, end = 0, len(token)
+        while start < end and not token[start].isalnum():
+            start += 1
+        while end > start and not token[end - 1].isalnum():
+            end -= 1
+        if end > start:
+            tokens.append(token[start:end])
+    return " ".join(tokens)
 
 
 def _arithmetic(claim: str, lines: list[SourceLine]):
     norm = _norm(claim)
     cue = next((name for name, words in _CUES
-                if any(re.search(r"(?<![a-zа-я])" + re.escape(w) + r"(?![a-zа-я])", norm) for w in words)), None)
+                if any(re.search(r"(?<![a-zäöüßа-я])" + re.escape(w) + r"(?![a-zäöüßа-я])", norm) for w in words)), None)
     claim_nums = _numeric_values(claim)
     # One exact claimed value only: an earlier invented number, a
     # negation/bound/approximation, or an ambiguous 1,000 reading must
     # not ride along on a recomputed last number.
     if cue is None or len(claim_nums) != 1:
         return None
-    if _qualifier_signature(claim) or _has_ambiguous_number(claim):
+    if _claim_blocking(claim) or _has_ambiguous_number(claim) \
+            or _has_nonplain_numeric_glyph(claim):
         return None
     claimed, claimed_pct = claim_nums[0]
     if claimed_pct != (cue in ("percent_change", "percent_of")):
@@ -570,20 +995,53 @@ def _arithmetic(claim: str, lines: list[SourceLine]):
     # claimed unit where one is stated.
     operands: list[tuple[Fraction, SourceLine]] = []
     needles = [a[:5] for a in subjects]
+    seen_lines: set[str] = set()
     for line in lines:
         line_norm = _norm(line.text)
+        # The same line twice states one fact, not two operands:
+        # a duplicated "Alpha budget is 40 euros" confirmed a total
+        # of 80 by double-counting (2026-12-16).  The dedupe key
+        # ignores edge punctuation, so "...euros." + "...euros!"
+        # is still one fact, not two operands.
+        dedupe_key = _operand_dedupe_key(line_norm)
+        if dedupe_key in seen_lines:
+            continue
+        seen_lines.add(dedupe_key)
         if not any(needle in line_norm for needle in needles):
             continue
         toks = set(_tokens(line.text))
         if not any(_word_matches(w, toks) for w in subjects):
             continue
+        # Subjects are alternatives, but an exotic subject beside a
+        # Latin proper name is an additional required anchor, not
+        # an alternative: Alpha-only lines must not supply operands
+        # for "Alpha भाषा total ..." (2026-12-16).
+        if not all(_word_matches(w, toks)
+                   for w in _exotic_anchors(norm)):
+            continue
         if any(not (toks & group) for group in unit_groups):
             continue
         if _has_ambiguous_number(line.text):
             continue
+        # A qualified operand is not an exact operand: "not 10",
+        # "more than 10" and "planned 10" recomputed as a plain 10
+        # and confirmed the total (2026-12-16).
+        if _operand_blocking(line.text) \
+                or _has_nonplain_numeric_glyph(line.text):
+            continue
         for value, pct in _numeric_values(line.text):
-            if not pct:
-                operands.append((value, line))
+            if pct:
+                continue
+            # With a claimed unit, the operand number itself must
+            # carry that unit nearby: a year beside a budget ("in
+            # 2026 has a budget of 40 euros" confirmed 2066) and an
+            # incidental unit mention ("10 km, shown on a miles
+            # chart" confirmed 20 miles) are not operands in the
+            # claimed unit (2026-12-16).
+            if unit_groups and not _unit_adjacent(line_norm, value,
+                                                  unit_groups):
+                continue
+            operands.append((value, line))
         if len(operands) >= 60:
             operands = operands[:60]
             break
@@ -592,8 +1050,12 @@ def _arithmetic(claim: str, lines: list[SourceLine]):
     # subset (10+20) must not confirm "total 30" when a third anchored
     # part (40) makes the total 70.
     total_claim = cue == "sum" and bool(re.search(
-        r"(?<![a-zа-я])(total|итог|итого|сумма|всего)(?![a-zа-я])", norm))
-    pair_operands = [] if total_claim and len(operands) > 2 else operands
+        r"(?<![a-zäöüßа-я])(total|итог|итого|сумма|всего)(?![a-zäöüßа-я])", norm))
+    # A mean likewise accounts for every anchored operand: scores
+    # 10, 20, 60 confirmed "mean 15" from the (10+20)/2 subset
+    # (2026-12-16).
+    pair_operands = [] if (total_claim or cue == "average") \
+        and len(operands) > 2 else operands
     for (a, la), (b, lb) in combinations(pair_operands, 2):
         cand = []
         if cue == "sum":
@@ -620,6 +1082,12 @@ def _arithmetic(claim: str, lines: list[SourceLine]):
         if total == claimed:
             results.append((total, tuple(l for _v, l in operands),
                             " + ".join(str(v) for v, _l in operands)))
+    if cue == "average" and 2 < len(operands) <= 12:
+        mean = sum(v for v, _l in operands) / len(operands)
+        if mean == claimed:
+            results.append((mean, tuple(l for _v, l in operands),
+                            "(" + " + ".join(str(v) for v, _l in operands)
+                            + f") / {len(operands)}"))
     if not results:
         return None
     # Ambiguous derivations (different operand sets) still confirm the
@@ -638,7 +1106,8 @@ def _date_duration(claim: str, lines: list[SourceLine]):
     if not any(w in norm for w in ("days", "дней", "дня", "duration",
                                    "длительность", "between", "между")):
         return None
-    if _qualifier_signature(claim) or _has_ambiguous_number(claim):
+    if _claim_blocking(claim) or _has_ambiguous_number(claim) \
+            or _has_nonplain_numeric_glyph(claim):
         return None
     claim_dates = [d for d in _dates(claim) if d[2]]
     date_parts = {Fraction(x) for d in claim_dates for x in d if x}
@@ -653,6 +1122,11 @@ def _date_duration(claim: str, lines: list[SourceLine]):
     dated: list[tuple[tuple[int, int, int], SourceLine]] = []
     for line in lines:
         if not any(ch.isdigit() for ch in line.text):
+            continue
+        # A qualified date is not an exact anchor ("starts not
+        # 2027-01-01" still anchored the duration, 2026-12-16).
+        if _operand_blocking(line.text) \
+                or _has_nonplain_numeric_glyph(line.text):
             continue
         for d in _dates(line.text):
             if d[2]:
@@ -670,8 +1144,10 @@ def _date_duration(claim: str, lines: list[SourceLine]):
             anchored = []
             for line in (l1, l2):
                 toks = set(_tokens(line.text))
-                anchored.append(any(_word_matches(w, toks)
-                                    for w in subjects))
+                anchored.append(
+                    any(_word_matches(w, toks) for w in subjects)
+                    and all(_word_matches(w, toks)
+                            for w in _exotic_anchors(norm)))
             if not all(anchored):
                 continue
         else:
@@ -705,25 +1181,53 @@ def _strict_json(text: str):
     def no_float(token):
         raise ValueError("float in structured claim")
 
+    def no_constant(name):
+        # NaN/Infinity bypass parse_float (they go through
+        # parse_constant) and are not JSON at all: a structured claim
+        # carrying one parsed to a float this parser promised to refuse
+        # (probe 2026-12-17).
+        raise ValueError("non-JSON constant in structured claim")
+
     return json.loads(text, object_pairs_hook=no_duplicates,
-                      parse_float=no_float)
+                      parse_float=no_float, parse_constant=no_constant)
 
 
-_LABEL_LINE = re.compile(
-    r"^\s*(?:[-*]|\d+[.)])?\s*\*\*[^*0-9]{1,80}:?\*\*\s*:?\s*$")
+_LABEL_SEGMENT = re.compile(
+    r"^\s*(?:[-*]|\d+[.)])?\s*(?:\*\*(.+?)\*\*\s*:?)?\s*$", re.S)
 
 
-def _claim_json_values(claim: str):
-    ticks = _TICK.findall(claim)
-    if not ticks:
+def _claim_json_values(claim: str, labels):
+    """JSON values of a claim that is exactly its labelled values.
+
+    ``labels`` holds, per expected value, the bold labels that solver
+    legitimately uses (from its tests/frozen answer format).  A label
+    is allowlisted, never free text: any bold line used to pass the
+    remainder check unchecked, so a substantive assertion without
+    digits ("**Alpha is guilty and owes everything to Beta:**") rode
+    along on a correct structured derivation and was confirmed
+    (2026-12-16).  Each value may carry at most its own label, in
+    order; extra label-only lines are extra text.  Unlabelled values
+    stay accepted.
+    """
+    matches = list(_TICK.finditer(claim))
+    if not matches or len(matches) > len(labels):
         return None
-    # The claim must be exactly its labelled JSON values: extra
-    # substantive text ("Also Alpha guarantees 999 billion") rode
-    # along on a correct structured derivation before.
-    remainder = _TICK.sub("", claim)
-    for line in remainder.splitlines():
-        if line.strip() and not _LABEL_LINE.match(line):
+    segments = []
+    pos = 0
+    for match in matches:
+        segments.append(claim[pos:match.start()])
+        pos = match.end()
+    if claim[pos:].strip():
+        return None
+    for segment, allowed in zip(segments, labels):
+        m = _LABEL_SEGMENT.match(segment)
+        if not m:
             return None
+        if m.group(1) is not None:
+            label = " ".join(m.group(1).split()).rstrip(":").strip()
+            if label.casefold() not in {a.casefold() for a in allowed}:
+                return None
+    ticks = [match.group(1) for match in matches]
     values = []
     for tick in ticks:
         try:
@@ -734,14 +1238,24 @@ def _claim_json_values(claim: str):
 
 
 def _json_rows(lines: list[SourceLine]):
+    """Every ``- [...]`` row, or None if any row is malformed.
+
+    A row that fails strict parsing (float, duplicate key, truncated)
+    used to be silently dropped, so the surviving rows confirmed a
+    claim the dropped row contradicted (2026-12-16).  Callers must
+    likewise abstain on a parsed row of the wrong shape instead of
+    filtering it out.
+    """
     rows = []
     for line in lines:
         m = _ROW.match(line.text)
+        if not m and re.match(r"\s*-\s*[\[{]", line.text):
+            return None  # row-shaped (truncated/object) but not a row
         if m:
             try:
                 rows.append((_strict_json(m.group(1)), line))
             except (ValueError, RecursionError):
-                continue
+                return None
     return rows
 
 
@@ -751,7 +1265,7 @@ def _frac_str(value: Fraction) -> str:
 
 
 def _solve_numeric_pipeline(claim, lines, evidence_text):
-    if "exact scalar settlement begins at" not in evidence_text:
+    if evidence_text.count("exact scalar settlement begins at") != 1:
         return None
     m = re.search(r"begins at\s+([-+]?\d+(?:/\d+)?)", evidence_text)
     if not m:
@@ -759,10 +1273,13 @@ def _solve_numeric_pipeline(claim, lines, evidence_text):
     if len(m.group(1)) > 64:
         return None
     initial = _parse_number(m.group(1))
-    ops = [(row, line) for row, line in _json_rows(lines)
-           if isinstance(row, list) and len(row) == 2
-           and isinstance(row[0], str) and isinstance(row[1], str)
-           and len(row[1]) <= 64]
+    rows = _json_rows(lines)
+    if rows is None or any(
+            not (isinstance(row, list) and len(row) == 2
+                 and isinstance(row[0], str) and isinstance(row[1], str)
+                 and len(row[1]) <= 64) for row, _line in rows):
+        return None
+    ops = rows
     if initial is None or not initial or not ops or len(ops) > 1000:
         return None
 
@@ -825,7 +1342,8 @@ def _solve_numeric_pipeline(claim, lines, evidence_text):
         "delayed_round_final": _frac_str(delayed),
     }
     expected = [intermediates, comparison]
-    if _claim_json_values(claim) != expected:
+    if _claim_json_values(claim, (("Intermediate values",),
+                                  ("Policy comparison",))) != expected:
         return None
     steps.append(DerivationStep(
         "pipeline_comparison",
@@ -869,8 +1387,12 @@ def _solve_route(claim, lines, evidence_text):
             or not set(checkpoints) <= set(vertices)
             or (avoid is not None and avoid not in vertices)):
         return None
-    arcs = [(row, line) for row, line in _json_rows(lines)
-            if isinstance(row, list) and len(row) == 4]
+    rows = _json_rows(lines)
+    if rows is None or any(
+            not (isinstance(row, list) and len(row) == 4)
+            for row, _line in rows):
+        return None
+    arcs = rows
     if not arcs or len(arcs) > 500:
         return None
     adjacency: dict[str, list] = {}
@@ -880,10 +1402,35 @@ def _solve_route(claim, lines, evidence_text):
                 or not 0 <= cost <= 10**12
                 or not 0 <= resource <= 10**12):
             return None
-        adjacency.setdefault(tail, []).append((head_v, cost, resource, line))
+        # Parallel arcs multiply the enumeration: six copies of every
+        # arc of a 9-vertex digraph (432 arcs, inside the 500 cap)
+        # hung the background check past 25s (2026-12-16).  An arc
+        # dominated on its own vertex pair (another arc no dearer
+        # and no heavier) can never change either optimum: the same
+        # vertex path through the dominating arc costs no more and
+        # stays admissible whenever the dominated one was.  Keep
+        # only the Pareto frontier per pair; a dearer-but-lighter
+        # arc survives, since the resource cap may need it.
+        peers = adjacency.setdefault(tail, [])
+        if any(h == head_v and c <= cost and r <= resource
+               for h, c, r, _l in peers):
+            continue
+        peers[:] = [p for p in peers
+                    if not (p[0] == head_v and cost <= p[1]
+                            and resource <= p[2])]
+        peers.append((head_v, cost, resource, line))
     paths = []
+    # Pareto frontiers can still be wide (cost up, resource down on
+    # every hop), so the enumeration itself stays budgeted: past
+    # the budget the solver abstains (UNKNOWN) instead of hanging
+    # the background verification.  A plain 9-vertex digraph needs
+    # ~20k expansions, well inside it.
+    budget = [200_000]
 
     def walk(node, path, cost, resource, used_lines):
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise RecursionError("route enumeration budget")
         if node == target and len(path) > 1:
             paths.append((cost, resource, tuple(path), tuple(used_lines)))
             return
@@ -892,7 +1439,10 @@ def _solve_route(claim, lines, evidence_text):
                 walk(nxt, path + [nxt], cost + c, resource + r,
                      used_lines + [line])
 
-    walk(source, [source], 0, 0, [])
+    try:
+        walk(source, [source], 0, 0, [])
+    except RecursionError:
+        return None
 
     def optimum(candidates):
         if not candidates:
@@ -916,7 +1466,9 @@ def _solve_route(claim, lines, evidence_text):
 
     constrained, used_c = optimum(
         [p for p in paths if admissible(p[2], p[1])])
-    if _claim_json_values(claim) != [unconstrained, constrained]:
+    if _claim_json_values(claim, (("Unconstrained optimum",),
+                                  ("Constrained optimum",))) != \
+            [unconstrained, constrained]:
         return None
     all_lines = tuple(line for _row, line in arcs)
     steps = [
@@ -940,8 +1492,13 @@ def _solve_offset_time(claim, lines, evidence_text):
     if "fictional timezone uses exactly these UTC periods" not in evidence_text:
         return None
     periods = []
-    for row, line in _json_rows(lines):
-        if isinstance(row, list) and len(row) == 3:
+    rows = _json_rows(lines)
+    if rows is None:
+        return None
+    for row, line in rows:
+        if not (isinstance(row, list) and len(row) == 3):
+            return None
+        if True:
             if (not isinstance(row[0], str)
                     or not isinstance(row[1], str)
                     or type(row[2]) is not int
@@ -962,6 +1519,8 @@ def _solve_offset_time(claim, lines, evidence_text):
     for line in lines:
         m = re.match(r"\s*-\s*(L\d+):\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})",
                      line.text)
+        if not m and re.match(r"\s*-\s*L\d+\s*:", line.text):
+            return None  # reading-shaped line with no valid time
         if m:
             if m.group(1) in readings:
                 return None  # duplicate reading silently overwrote
@@ -972,6 +1531,8 @@ def _solve_offset_time(claim, lines, evidence_text):
                 return None
             reading_lines[m.group(1)] = line
     if len(readings) > 128:
+        return None
+    if len(re.findall(r"Compare\s+L\d+\s+\(first\)", evidence_text)) != 1:
         return None
     pair = re.search(r"Compare\s+(L\d+)\s+\(first\)\s+and\s+(L\d+)\s+\(second\)",
                      evidence_text)
@@ -1007,7 +1568,8 @@ def _solve_offset_time(claim, lines, evidence_text):
          for name in sorted(candidates)},
         {"order": order, "signed_minutes": signed},
     ]
-    if _claim_json_values(claim) != expected:
+    if _claim_json_values(claim, (("UTC candidates",),
+                                  ("Elapsed possibilities",))) != expected:
         return None
     src = tuple([p[3] for p in periods] +
                 [reading_lines[n] for n in sorted(reading_lines)])
@@ -1149,7 +1711,7 @@ def _bool_eval(node, assignment) -> bool:
 
 
 def _solve_boolean(claim, lines, evidence_text):
-    if "Boolean variables" not in evidence_text:
+    if evidence_text.count("Boolean variables") != 1:
         return None
     vm = re.search(r"Boolean variables\s+(\[[^]]*\])", evidence_text)
     if not vm:
@@ -1167,6 +1729,8 @@ def _solve_boolean(claim, lines, evidence_text):
     seen_names = set()
     for line in lines:
         m = re.match(r"\s*-\s*(S\d+):\s*(.+)$", line.text)
+        if not m and re.match(r"\s*-\s*[A-Z]\d+\b", line.text):
+            return None  # assertion-shaped line that is not S<id>: ...
         if m:
             if m.group(1) in seen_names:
                 return None
@@ -1212,7 +1776,9 @@ def _solve_boolean(claim, lines, evidence_text):
         {"all_minimum_repairs": sorted(repairs),
          "minimum_removed": minimum},
     ]
-    if _claim_json_values(claim) != expected:
+    if _claim_json_values(
+            claim, (("Consistency", "Minimal inconsistent subsets"),
+                    ("Repairs", "Minimum repairs"))) != expected:
         return None
     src = tuple(line for _name, _node, line in assertions)
     steps = [DerivationStep(
@@ -1263,6 +1829,73 @@ def verify_with_derivation(claim, evidence) -> DerivationResult:
                     break
                 if hits[0] not in matched:
                     matched.append(hits[0])
+            # A derivation-cue claim ("total", "mean", "ratio") is
+            # not literally stated by a part line carrying the same
+            # number: "Alpha total is 2" confirmed on the reserve
+            # line alone (2026-12-16).  Literal acceptance needs a
+            # matched line stating the cue itself; otherwise the
+            # arithmetic layer must recompute it.
+            claim_norm = _norm(claim)
+            cue_words = next(
+                (words for _name, words in _CUES
+                 if any(re.search(
+                     r"(?<![a-zäöüßа-я])" + re.escape(w)
+                     + r"(?![a-zäöüßа-я])", claim_norm) for w in words)),
+                None)
+            if complete and matched and cue_words is not None and not any(
+                    re.search(r"(?<![a-zäöüßа-я])" + re.escape(w)
+                              + r"(?![a-zäöüßа-я])", _norm(line.text))
+                    for line in matched for w in cue_words):
+                complete = False
+            # A bound/modal/negated matched line is not the plain
+            # claim (and a bound claim is not the plain line): the
+            # literal layer confirmed "40 euros" on mindestens/
+            # höchstens/capped lines it has no bound word for, so
+            # the derivation trace must not inherit that acceptance
+            # (2026-12-16).  Plan/reported/outdated join the guard:
+            # an Mn-split "pl<U+0301>anned" / "r<U+0301>eportedly" /
+            # "f<U+0301>ormerly" hid those labels from the literal
+            # layer while the signature now sees them.  The same
+            # label on both sides is fine; movement poles
+            # ("rose to 100") are not guarded here.
+            if complete and matched:
+                guard = ({"neg", "possible", "plan", "future",
+                          "indicative", "reported",
+                          "outdated", "bound_gt", "bound_lt",
+                          "bound_max", "bound_min", "bound_up_to",
+                          "bound_ne", "approx"}
+                         | _INEXACT_OPERAND_LABELS)
+                claim_labels = _qualifier_signature(claim) & guard
+                line_labels = set()
+                for line in matched:
+                    line_labels |= _qualifier_signature(line.text) & guard
+                if claim_labels != line_labels:
+                    complete = False
+            # The literal layer drops sign/percent/slash glyph twins
+            # around digits ("5‰" confirmed a bare 5, "1⁄2" both
+            # ends), so its acceptance is inherited only when the
+            # identical glyph tokens stand on both sides
+            # (2026-12-16).
+            if complete and matched:
+                line_signature = tuple(sorted(
+                    token for line in matched
+                    for token in _nonplain_glyph_signature(line.text)))
+                if _nonplain_glyph_signature(claim) != line_signature:
+                    complete = False
+            # The literal layer's tokeniser likewise drops a whole
+            # mark-script/CJK subject ("Alpha भाषा has 100 users"
+            # confirmed on the Alpha line alone), so its acceptance
+            # is inherited only when every exotic anchor of the
+            # claim stands in the matched lines (2026-12-16).
+            if complete and matched:
+                exotic = _exotic_anchors(claim_norm)
+                if exotic:
+                    matched_toks = set()
+                    for line in matched:
+                        matched_toks.update(_tokens(line.text))
+                    if not all(_word_matches(w, matched_toks)
+                               for w in exotic):
+                        complete = False
             if complete and matched:
                 return _confirmed(
                     "literal", [DerivationStep(

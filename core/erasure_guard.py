@@ -9,11 +9,24 @@ there is no whole-graph quarantine, no scan of unrelated nodes and no legacy
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import unicodedata
 from datetime import datetime, timezone
 from uuid import uuid4
+
+from core.driver_bounds import bounded_await
+from core.text_utils import (
+    IDENTITY_RARE_GLYPH_SKELETON,
+    MC_VIRAMA_GLYPHS,
+    IDENTIFIER_COLON_LOOKALIKES,
+    IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    MODEL_SEPARATOR_BOX_LOOKALIKES,
+    is_mixed_script_identifier,
+    strip_invisible_glyphs,
+    word_tokens,
+)
 
 
 class ErasureFenceChanged(RuntimeError):
@@ -36,7 +49,31 @@ LOCK_ERASURE_CONTROL = """
 OPEN_STATUSES = "['PENDING_SCOPE','SCOPED']"
 OPEN_TOMBSTONE = "(t.status IS NULL OR t.status IN " + OPEN_STATUSES + ")"   # callers bind `t` themselves
 
-_TOKEN = re.compile(r"[A-Za-z0-9Ѐ-ӿ][A-Za-z0-9Ѐ-ӿ_-]{4,}")
+# Candidate tokens in any script; the length floor is applied in
+# token_hashes (5 chars, or 3 for dense CJK/Hangul/kana).
+_TOKEN = re.compile(r"[^\W_][\w-]{2,}")
+_CJK = re.compile(
+    "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    "\uac00-\ud7a3\U00020000-\U0002a6df]")
+# Han/kana runs have no spaces, so a whole run hashes only itself;
+# overlapping 4-grams let a copy with a different frame still match.
+_HAN_KANA_RUN = re.compile(
+    "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    "\U00020000-\U0002a6df]{3,}")
+# Grouped digit sequences (card/phone) and grouped IBANs: each group is
+# under the token floor, the joined sequence is the distinctive secret
+# and hashes exactly like its ungrouped spelling.
+_DIGIT_GROUPS = re.compile(r"\d{3,}(?:[ -]\d{3,})+")
+_IBAN_GROUPS = re.compile(r"\b[a-z]{2}\d{2}(?: [a-z0-9]{4}){2,}(?: [a-z0-9]{1,3})?\b")
+# Letter variants writers interchange, folded for token hashing only:
+# Arabic wasla alef / alef maksura / teh marbuta and Persian yeh/keheh
+# to their Arabic spellings, Hebrew final letters to regular ones.
+_TOKEN_LETTER_FOLDS = {
+    "\u0671": "\u0627", "\u0649": "\u064a", "\u0629": "\u0647",
+    "\u06cc": "\u064a", "\u06a9": "\u0643",
+    "\u05da": "\u05db", "\u05dd": "\u05de", "\u05df": "\u05e0",
+    "\u05e3": "\u05e4", "\u05e5": "\u05e6",
+}
 
 
 _ALIAS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
@@ -88,6 +125,39 @@ def _check_alias(alias: str) -> str:
 
 
 _MAX_ID_CHARS = 512
+# Blank-rendering glyphs (same policy as erasure_dry_run._inert_id):
+# "personal" + U+2800 renders as the real group while partitioning
+# separately, so erasing the twin would report success on nothing real.
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc"
+    "\U00013441\U00013442\U0001d159")
+# Invisible Mn modifiers (Mongolian FVS, Egyptian mirror/damaged,
+# Khitan filler) render as nothing inside an id, so category
+# filters miss them and mixed-script detection only caught them
+# incidentally: "personal" + U+180B is the same parallel
+# partition as the blank glyphs above (same set as
+# erasure_dry_run). Refused explicitly here.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+# Mc viramas/musical stems render as nothing after a Latin base yet are
+# spacing marks, so category filters miss them (same set as
+# erasure_dry_run/erasure_scope): "personal" + U+A9C0 minted a parallel
+# group here while scope refused it, so the erasure attested success on
+# a twin the real area never touched.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _has_visible_base(value: str) -> bool:
+    # Punctuation/currency alone ("...", "$") is not an identity a reader
+    # can inspect; letters, numbers and symbols like ☀/🧠 are. Blank
+    # glyphs and viramas are excluded despite their Lo/Mc category.
+    return any(
+        ch not in _BLANK_GLYPHS and ch not in _MC_VIRAMAS
+        and ch not in _FORMAT_MN
+        and unicodedata.category(ch) in ("Lu", "Ll", "Lt", "Lm", "Lo",
+                                         "Nd", "Nl", "No", "So")
+        for ch in value)
 _MAX_REVISION = 10 ** 12  # a 10**5000 revision crashed str/json downstream and the driver
 
 
@@ -112,8 +182,23 @@ def _clean_id(value, field: str) -> str:
         # victim, and a padded event_id was attested as its stripped twin.
         # Identity is exact or refused, as candidate_key already required.
         raise ValueError(f"{field} must not have surrounding whitespace")
-    if any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in cleaned):
+    if any(ch in _BLANK_GLYPHS or ch in _MC_VIRAMAS or ch in _FORMAT_MN
+           or unicodedata.category(ch) in {"Cc", "Cf", "Co", "Cn", "Cs", "Zl", "Zp", "Me"}
+           for ch in cleaned):
         raise ValueError(f"{field} must not contain control or invisible characters")
+    if not _has_visible_base(cleaned):
+        # An invisible/combining/punctuation/currency-only id names
+        # nothing visible; erasing it would attest success on an object
+        # nobody can identify.
+        raise ValueError(f"{field} must contain a visible letter, number or symbol")
+    if any(ch in "/\\[]" or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+           or ch in IDENTIFIER_COLON_LOOKALIKES
+           or ch in MODEL_SEPARATOR_BOX_LOOKALIKES for ch in cleaned):
+        # Path/bracket/box separator twins ("personal【x】", "personal⁄x",
+        # "personal│x") mint a parallel partition erasure_dry_run calls
+        # inert, so erasing the twin attested success on nothing real.
+        # Same canonical registries as identity/instance/dry_run.
+        raise ValueError(f"{field} must not contain path, bracket or box separators")
     if any(ch != " " and unicodedata.category(ch) == "Zs" for ch in cleaned):
         raise ValueError(f"{field} must not contain non-ASCII spaces")
     if any("\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef" for ch in cleaned):
@@ -127,7 +212,48 @@ def _clean_id(value, field: str) -> str:
         # Mixed-script homoglyphs (Latin a + Cyrillic а) mint look-alike
         # identities; pure Cyrillic or pure Latin ids stay valid.
         raise ValueError(f"{field} must not mix ASCII and non-ASCII letters")
+    if is_mixed_script_identifier(cleaned):
+        # Same policy as erasure_scope/erasure_dry_run: combining-mark
+        # twins ("personal" + U+20D0) and cross-script homoglyphs the
+        # ASCII check above cannot see are a second identity here too.
+        raise ValueError(f"{field} must not mix scripts or combining twins")
     return cleaned
+
+
+# Visual-twin identity (same registries as Observer/access_gate/
+# config/gateway, probed 2026-12-16): exact keys let candidates
+# "l1"/"I1", "O0"/"00", "ace"/all-Cyrillic "асе", "log1"/"logl" both
+# admit as two sources, and twin uuids both enter the previous-
+# episode window (one episode double-counted). Upper twins fold
+# before casefold so В/B, Н/H, Т/T, Η/H, Μ/M, Ν/N, Ζ/Z survive.
+# S/5, Z/2, B/8, rn/m, cl/d stay distinct; stored ids stay verbatim
+# and matching stays exact -- a twin is only refused/conflicted
+# beside its twin in one set, never folded into the other's place.
+_IDENTITY_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "у": "y", "х": "x", "ѕ": "s",
+    "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t",
+    "υ": "u", "χ": "x", "ι": "i", "κ": "k",
+    "ν": "v", "ω": "w", "ε": "e", "η": "n",
+})
+_IDENTITY_SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
+    "А": "A", "В": "B", "Е": "E", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
+    "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z",
+})
+_IDENTITY_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
+
+
+def _identity_key(value: str) -> str:
+    return unicodedata.normalize("NFKC", value.translate(_IDENTITY_SKELETON_UPPER)) \
+        .translate(_IDENTITY_SKELETON_UPPER).casefold() \
+        .translate(_IDENTITY_SKELETON).translate(_IDENTITY_SAME_SCRIPT)
 
 
 def _records(result, what: str) -> list:
@@ -148,6 +274,134 @@ def _single_row(result, what: str):
 _MAX_TOKEN_SCAN_CHARS = 2_000_000
 
 
+def _fold_token_variants(text: str) -> list[str]:
+    """Search-folded spellings of a text for token hashing.
+
+    The old [A-Za-z0-9 Cyrillic] tokeniser hashed nothing at all for a
+    Greek/Hebrew/Arabic/Armenian/Georgian/Hindi/Thai/Korean/CJK secret,
+    fragmented accented Latin (résumé, café, größte) under the length
+    floor, and let an invisible glyph inside a token split it under the
+    floor, so a derived copy carrying the erased text was never flagged.
+    Folding is containment-only (a skeleton collision only holds more,
+    and live-text hashes are subtracted by the caller): NFKC + casefold
+    (ß->ss, ſ->s, fullwidth/ligatures plain), combining marks stripped
+    (résumé->resume, münchen->munchen, ё->е, pointed Hebrew/Arabic ->
+    plain, Devanagari/Thai -> consonant skeleton), non-ASCII decimal
+    digits folded to ASCII. Invisibles are hashed both glued (inside a
+    token: "zor<ZWSP>blax" is zorblax) and as a space (between words:
+    "hello<blank>world" still yields hello/world). Plain Latin/Cyrillic
+    tokens fold to themselves, so stored tombstone hashes still match.
+    """
+    if text.isascii():
+        return [text.lower()] + _skeleton_token_variants(text)
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    # Translate tables are built from the text's unique chars only, so a
+    # 2M-char scan never pays a per-char Python loop.
+    space_table = {}
+    for ch in set(folded):
+        if (ch in _BLANK_GLYPHS or ch in _FORMAT_MN or ch in _MC_VIRAMAS
+                # Zl/Zp joined the central blank registry, so the
+                # glued variant now joins across them; the spaced
+                # variant must still split (hello<LS>world).
+                or unicodedata.category(ch) in ("Cf", "Co", "Cs",
+                                                "Zl", "Zp")):
+            space_table[ord(ch)] = " "
+    glued = strip_invisible_glyphs(folded)
+    variants = [glued]
+    if space_table:
+        spaced = folded.translate(space_table)
+        if spaced != glued:
+            variants.append(spaced)
+    out = []
+    for variant in variants:
+        decomposed = unicodedata.normalize("NFD", variant)
+        table = {}
+        mark_table = {}
+        has_marks = False
+        for ch in set(decomposed):
+            if ch in _TOKEN_LETTER_FOLDS:
+                table[ord(ch)] = _TOKEN_LETTER_FOLDS[ch]
+                mark_table[ord(ch)] = _TOKEN_LETTER_FOLDS[ch]
+            elif ch == "\u0640":  # Arabic tatweel: elongation, not a letter
+                table[ord(ch)] = None
+                mark_table[ord(ch)] = None
+            elif unicodedata.category(ch).startswith("M"):
+                table[ord(ch)] = None
+                has_marks = True
+            elif unicodedata.category(ch) == "Nd" and not ch.isascii():
+                table[ord(ch)] = str(unicodedata.digit(ch))
+                mark_table[ord(ch)] = str(unicodedata.digit(ch))
+        skeleton = decomposed.translate(table) if table else decomposed
+        out.append(unicodedata.normalize("NFC", skeleton))
+        if has_marks:
+            # Mark-preserving twin beside the skeleton: stripping
+            # every M mark left Hindi/Bengali/Tamil words as a
+            # 2-3 char consonant skeleton under the distinctive
+            # floor, so token_hashes(भाषा/বাংলা/தமிழ்) was empty and
+            # a derived copy carrying the erased word was never
+            # flagged (probe 2026-12-16).  The skeleton variant is
+            # unchanged, so stored tombstone hashes still match;
+            # this only adds containment.
+            kept = (decomposed.translate(mark_table)
+                    if mark_table else decomposed)
+            out.append(unicodedata.normalize("NFC", kept))
+    return out + _skeleton_token_variants(text)
+
+
+# Every identity-registry glyph triggers too: "sⲉcretword" /
+# "passwօrd" / "Ꮪecretword" / "ӏogin" hashed nothing in common
+# with the erased plain spelling while the identity skeleton
+# already folded those glyphs (probed 2026-12-16); the same held
+# for Georgian/Lisu/IPA and kin once the registry grew to the
+# whole manual table. Derived from the registry, never re-typed,
+# so a glyph added there triggers here automatically. Over-
+# triggering only adds a containment variant beside the plain
+# hashes, never instead of them.
+_SKELETON_TRIGGER = re.compile(
+    "[аеорсхуѕіјһαορτυχικνεηАВЕКМНОРСТХЅІЈΑΒΕΗΙΚΜΝΟΡΤΧΖ01"
+    + re.escape("".join(IDENTITY_RARE_GLYPH_SKELETON)) + "]")
+
+
+def _skeleton_token_variants(text: str) -> list[str]:
+    """Homoglyph-folded spellings beside the plain ones (containment).
+
+    A derived copy respelling the erased word with a Cyrillic/Greek
+    twin ("sеcretword", "ехposure") or same-script digits
+    ("passw0rd", "10gin", "log1n") hashed nothing in common with the
+    erased plain spelling, so containment never flagged it (probed
+    2026-12-16). The folded variant is added beside the plain
+    variants, never instead of them, so stored tombstone hashes
+    still match; it is only built when an ASCII letter stands beside
+    a twin glyph or 0/1, so plain Latin/Cyrillic text hashes exactly
+    as before. Digits fold back to letters (0->o, 1->l and 1->i as
+    two variants) because the plain side emits no digit form.
+    """
+    if not _SKELETON_TRIGGER.search(text) \
+            or not re.search(r"[A-Za-z]", text):
+        return []
+    folded = strip_invisible_glyphs(
+        unicodedata.normalize(
+            "NFKC", text.translate(_IDENTITY_SKELETON_UPPER))
+        .translate(_IDENTITY_SKELETON_UPPER).casefold()
+        .translate(_IDENTITY_SKELETON))
+    variants = [folded.translate(str.maketrans({"0": "o", "1": "l"}))]
+    if "1" in folded:
+        variants.append(
+            folded.translate(str.maketrans({"0": "o", "1": "i"})))
+    return variants
+
+
+def _distinctive(token: str) -> bool:
+    if len(token) >= 5:
+        return True
+    if len(token) >= 3 and _CJK.search(token) is not None:
+        return True
+    # A 4-codepoint mark word (भाषा) is two syllables, as
+    # distinctive as a 5-letter plain token; its skeleton is 2.
+    return len(token) == 4 and any(
+        unicodedata.category(c).startswith("M") for c in token)
+
+
 def token_hashes(text: str, cap: int = 600) -> list[str]:
     """Hashed distinctive-candidate tokens of a text (the erased text itself is not retained).
 
@@ -159,11 +413,27 @@ def token_hashes(text: str, cap: int = 600) -> list[str]:
         raise ValueError("cap must be an int between 0 and 1000000")
     if not isinstance(text, str):
         text = ""
-    text = str.lower(str.__getitem__(text, slice(0, _MAX_TOKEN_SCAN_CHARS)))
+    text = str.__getitem__(text, slice(0, _MAX_TOKEN_SCAN_CHARS))
     found: set[str] = set()
-    for token in _TOKEN.findall(text):
-        found.add(token)
-        found.update(part for part in re.split(r"[-_]", token) if len(part) >= 5)
+    for variant in _fold_token_variants(text):
+        for token in word_tokens(variant, extra_continuation="-_"):
+            if _distinctive(token):
+                found.add(token)
+            found.update(part for part in re.split(r"[-_]", token)
+                         if _distinctive(part))
+            for run in _HAN_KANA_RUN.findall(token):
+                if len(run) == 3:
+                    found.add(run)
+                else:
+                    found.update(run[i:i + 4] for i in range(len(run) - 3))
+        for groups in _DIGIT_GROUPS.findall(variant):
+            joined = re.sub(r"[ -]", "", groups)
+            if len(joined) >= 9:
+                found.add(joined)
+        for groups in _IBAN_GROUPS.findall(variant):
+            joined = groups.replace(" ", "")
+            if len(joined) >= 15:
+                found.add(joined)
     return sorted(hashlib.sha256(t.encode()).hexdigest()[:16] for t in found)[:cap]
 
 
@@ -241,12 +511,49 @@ def visible_edge(rel: str, start: str, end: str) -> str:
 
 
 # --- state ----------------------------------------------------------------------------
+
+# Every driver query in this module goes through _execute: the raw
+# execute_query sites were unbounded (2026-12-16 probe) -- a hanging
+# driver hung the erasure fence forever, a driver-raised TimeoutError
+# leaked its bolt URI with credentials and masqueraded as budget
+# expiry, and a self-cancelling driver masqueraded as the caller
+# being cancelled. 180s matches the other driver boundaries. A timed
+# -out mutation is "unknown, reconcile" (the tombstone/event identity
+# is idempotent per target UUID), never "did not happen".
+_DRIVER_TIMEOUT_S = 180.0
+_SAFE_DRIVER_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,127}\Z")
+
+
+async def _execute(graphiti, query: str, **params):
+    """One bounded driver query; failure attests nothing, leaks nothing.
+
+    The driver's plain error ``code`` (e.g. Neo.ClientError...) is the
+    one field _create_schema legitimately needs, so a code shaped
+    like a code is carried over; the message, which can carry the
+    bolt URI and credentials, never is.
+    """
+    try:
+        return await bounded_await(
+            graphiti.driver.execute_query(query, **params),
+            _DRIVER_TIMEOUT_S)
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        raise RuntimeError("erasure driver query timed out") from None
+    except Exception as exc:
+        err = RuntimeError("erasure driver query failed")
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and _SAFE_DRIVER_CODE.match(_plain(code)):
+            err.code = _plain(code)
+        raise err from None
+
+
 async def _create_schema(graphiti, statement: str) -> None:
     """``IF NOT EXISTS`` is not race-free: two connections creating the same schema rule at the
     same moment make the loser fail with ...SchemaRuleAlreadyExists. That outcome is the one we
     wanted, so it is not an error; anything else is raised."""
     try:
-        await graphiti.driver.execute_query(statement)
+        await _execute(graphiti, statement)
     except Exception as exc:  # noqa: BLE001 - narrowed by the server code below
         # Only the driver's plain error code attests "already exists": a
         # lying __str__ containing AlreadyExists used to swallow a real
@@ -269,7 +576,7 @@ async def ensure_erasure_constraints(graphiti) -> None:
 
 async def read_erasure_state(graphiti) -> tuple[int, bool]:
     """(revision, any open erasure). A fresh observation of two tiny labels; no node scan."""
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         "OPTIONAL MATCH (c:FractalErasureControl {key:'global'}) "
         "WITH coalesce(c.revision,0) AS revision "
         "RETURN revision, EXISTS { MATCH (t:FractalErasure) WHERE " + OPEN_TOMBSTONE + " } AS open"
@@ -283,7 +590,7 @@ async def read_erasure_state(graphiti) -> tuple[int, bool]:
 
 async def last_erasure_at(graphiti):
     """Time of the most recent erasure (None if there never was one)."""
-    result = await graphiti.driver.execute_query("OPTIONAL MATCH (t:FractalErasure) RETURN max(t.erased_at) AS at")
+    result = await _execute(graphiti, "OPTIONAL MATCH (t:FractalErasure) RETURN max(t.erased_at) AS at")
     records = _plain_seq(getattr(result, "records", None))
     if records is None or len(records) > 1:
         raise RuntimeError("last erasure time unavailable or ambiguous")
@@ -300,13 +607,15 @@ async def last_erasure_at(graphiti):
                         tzinfo=field("tzinfo"), fold=field("fold"))
     if not isinstance(value, str):
         raise RuntimeError("invalid last erasure time")
-    value = _plain(value)
-    if len(value) > 128:
+    # Central contract, canonical UTC: bare fromisoformat attested twin
+    # spellings ("-00:00", "+00:60") and returned naive datetimes that
+    # callers' .timestamp() read as local time, shifting the
+    # export-predates-erasure gate by the local offset (2026-12-16).
+    from core.datetime_utils import normalize_dt
+    parsed = normalize_dt(_plain(value))
+    if parsed is None:
         raise RuntimeError("invalid last erasure time")
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        raise RuntimeError("invalid last erasure time") from None
+    return parsed
 
 
 async def require_erasure_revision(graphiti, expected: int, group_id: str | None = None) -> None:
@@ -323,7 +632,7 @@ async def require_erasure_revision(graphiti, expected: int, group_id: str | None
             raise ErasureFenceChanged("erasure revision changed; start a new authorized operation")
         return
     group_id = _clean_id(group_id, "group_id")
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         "OPTIONAL MATCH (t:FractalErasure {group_id:$g}) WHERE t.revision > $r RETURN count(t) AS n",
         g=group_id, r=expected)
     n = _row_get(_single_row(result, "erasure revision"), "n")
@@ -440,7 +749,7 @@ async def require_group_writable(graphiti, group_id: str) -> None:
     them at read time does not help. Other groups are unaffected.
     """
     group_id = _clean_id(group_id, "group_id")
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         "OPTIONAL MATCH (t:FractalErasure) WHERE " + OPEN_TOMBSTONE
         + " AND $g IN coalesce(t.blocked_groups, [t.group_id]) WITH count(t) AS n RETURN n, "
         + "EXISTS { MATCH (c:FractalIngestClaim {group_id:$g}) WHERE " + UNSETTLED_INGEST
@@ -485,18 +794,18 @@ async def live_previous_episode_uuids(graphiti, group_id: str, reference_time, l
                                   field("minute"), field("second"), field("microsecond"),
                                   tzinfo=field("tzinfo"), fold=field("fold"))
     elif isinstance(reference_time, str):
-        reference_time = _plain(reference_time)
-        if len(reference_time) > 128:
-            raise ValueError("reference_time is too long")
-        try:
-            datetime.fromisoformat(reference_time)
-        except ValueError:
-            # Garbage used to reach the driver verbatim and surface as a
-            # raw driver error; refuse it here, inertly.
-            raise ValueError("reference_time must be an ISO datetime") from None
+        # Central contract, canonicalised before the driver: a twin
+        # spelling ("-00:00", "+00:60", week without weekday) used to
+        # pass bare-fromisoformat validation and reach the driver
+        # verbatim, where its comparison attested a different moment
+        # than the one validated (2026-12-16).
+        from core.datetime_utils import normalize_dt
+        reference_time = normalize_dt(_plain(reference_time))
+        if reference_time is None:
+            raise ValueError("reference_time must be an ISO datetime")
     elif reference_time is not None:
         raise ValueError("reference_time must be a datetime, ISO string or None")
-    has = await graphiti.driver.execute_query(
+    has = await _execute(graphiti,
         "OPTIONAL MATCH (t:FractalErasure {group_id:$g}) WITH count(t) AS n "
         "RETURN n + CASE WHEN EXISTS { MATCH (e:Episodic {group_id:$g}) "
         "WHERE coalesce(e.deleted,false) OR coalesce(e.erasure_quarantined,false) "
@@ -506,11 +815,11 @@ async def live_previous_episode_uuids(graphiti, group_id: str, reference_time, l
         raise RuntimeError("invalid previous episode state")
     if n == 0:
         return None
-    rows = await graphiti.driver.execute_query(
+    rows = await _execute(graphiti,
         """
         MATCH (e:Episodic {group_id:$g})
         WHERE e.valid_at <= $ref AND """ + visible_node("e") + """
-        RETURN e.uuid AS uuid ORDER BY e.valid_at DESC LIMIT $limit
+        RETURN e.uuid AS uuid ORDER BY e.valid_at DESC, e.uuid DESC LIMIT $limit
         """,
         g=group_id, ref=reference_time, limit=limit,
     )
@@ -518,21 +827,25 @@ async def live_previous_episode_uuids(graphiti, group_id: str, reference_time, l
     if records is None or len(records) > limit:
         raise RuntimeError("invalid previous episode window")
     uuids = []
+    seen_keys = set()
     for record in records:
         try:
             uuid = _clean_id(_row_get(record, "uuid"), "episode uuid")
         except ValueError:
             raise RuntimeError("invalid previous episode window") from None
-        if uuid in uuids:
+        if _identity_key(uuid) in seen_keys:
             # A duplicated episode identity in the window is ambiguous:
             # feeding it twice to add_episode double-counts one episode.
+            # Visual twins ("l1"/"I1", "ace"/"асе") are the same
+            # ambiguity under exact keys (probed 2026-12-16).
             raise RuntimeError("invalid previous episode window")
+        seen_keys.add(_identity_key(uuid))
         uuids.append(uuid)
     return list(reversed(uuids))
 
 
 async def _content_hashes(graphiti, uuid: str) -> list[str]:
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         "MATCH (n:Episodic {uuid:$u}) RETURN coalesce(n.content, n.episode_body, '') AS c", u=uuid)
     records = _plain_seq(getattr(result, "records", None))
     if records is None or len(records) > 1:
@@ -658,7 +971,7 @@ async def erase_node(graphiti, *, uuid: str, hard: bool = False) -> dict:
            "erasure_revision": None, "database_revision": None, "event_mode": None,
            "event_status": None, "node_state": "absent", "area": None}
     event_id = str(uuid4())
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         _NEW_EVENT, uuid=uuid, ts=ts, mode=mode, event_id=event_id, hashes=hashes, hard=hard)
     records = _records(result, "erasure event")
     if len(records) == 1:
@@ -683,7 +996,7 @@ async def erase_node(graphiti, *, uuid: str, hard: bool = False) -> dict:
             if isinstance(status, str) and _EVENT_STATUS.match(_plain(status)):
                 out["event_status"] = _plain(status)
         return out
-    result = await graphiti.driver.execute_query(_KNOWN_EVENT, uuid=uuid, ts=ts, hard=hard)
+    result = await _execute(graphiti, _KNOWN_EVENT, uuid=uuid, ts=ts, hard=hard)
     records = _records(result, "erasure event")
     if len(records) != 1:
         return out
@@ -707,7 +1020,7 @@ async def erase_node(graphiti, *, uuid: str, hard: bool = False) -> dict:
 async def quarantine_unconfirmed_episode(graphiti, episode_uuid: str) -> None:
     """Monotonic isolation of an exact known upstream write; no auto-repair."""
     episode_uuid = _clean_id(episode_uuid, "episode_uuid")
-    await graphiti.driver.execute_query(
+    await _execute(graphiti,
         "MATCH (e:Episodic {uuid:$uuid}) SET e.erasure_quarantined=true",
         uuid=episode_uuid,
     )
@@ -761,6 +1074,16 @@ async def admit_search_candidates(graphiti, candidates: list[dict]) -> set[tuple
     episode content; entity name+summary; edge fact+name; community name+summary. If the text changed after the
     search, the candidate is excluded: its relevance score was computed for the old text and must not pass to a
     new one. Candidates without ``_raw_text`` are checked for identity and erasure state only.
+
+    Provenance stamp: every candidate dict leaves with ``primary_source``
+    overwritten by this gate (a caller-supplied value is never trusted).
+    It is True only when lineage reaches a visible, same-group episode that
+    is not chat-derived (episode: itself; entity: MENTIONS; edge:
+    ``episodes``/``entity_edges``; community: HAS_MEMBER then MENTIONS).
+    Derived objects extracted only from prior chat turns — or with no
+    lineage at all — are continuity/navigation, never verifier evidence:
+    otherwise an assistant reply would confirm itself through its own
+    extraction. The contract is tool-agnostic; this Cypher is one adapter.
     """
     candidates = _plain_seq(candidates)
     if candidates is None:
@@ -771,10 +1094,30 @@ async def admit_search_candidates(graphiti, candidates: list[dict]) -> set[tuple
         return set()
     by_key: dict[tuple[str, str, str], list | None] = {}
     conflicted: set[tuple[str, str, str]] = set()
+    skeleton_owner: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    items_by_key: dict[tuple[str, str, str], list[dict]] = {}
     raw_budget = 32_000_000  # aggregate freshness-proof text sent to the driver
     for item in candidates:
+        if isinstance(item, dict):
+            # Reset before any check: a forged stamp must not survive a
+            # conflict, an exclusion, or an early return below.
+            dict.__setitem__(item, "primary_source", False)
         key = candidate_key(item)
         if key == _INVALID_CANDIDATE:
+            continue
+        items_by_key.setdefault(key, []).append(item)
+        # Visual-twin candidates in one set ("l1" beside "I1", group
+        # "ace" beside "асе") attest one source twice as two
+        # independent memories under exact keys (probed 2026-12-16):
+        # ambiguous identity, neither twin is admitted. Matching
+        # stays exact -- a lone twin-shaped candidate still admits.
+        skeleton = tuple(_identity_key(part) for part in key)
+        owner = skeleton_owner.setdefault(skeleton, key)
+        if owner != key:
+            conflicted.add(owner)
+            conflicted.add(key)
+            by_key.pop(owner, None)
+            by_key.pop(key, None)
             continue
         raw = dict.get(item, RAW_TEXT)
         raw_parts = _plain_seq(raw) if raw is not None else None
@@ -807,39 +1150,67 @@ async def admit_search_candidates(graphiti, candidates: list[dict]) -> set[tuple
              "check": by_key[(kind, uuid, group)] is not None,
              "t1": (by_key[(kind, uuid, group)] or ["", ""])[0],
              "t2": (by_key[(kind, uuid, group)] or ["", ""])[1]} for kind, uuid, group in sorted(keys)]
-    result = await graphiti.driver.execute_query(
+    # Chat-derived episode: kind, source, or (Graphiti shape) name. A chat
+    # episode is never a primary source for a derived object, because the
+    # extraction saw the assistant segment too.
+    def _chat(alias: str) -> str:
+        return (f"(coalesce({alias}.episode_kind,'') IN ['chat_turn','chat_summary']"
+                f" OR coalesce({alias}.source_description,'') = 'chat'"
+                f" OR coalesce({alias}.name,'') IN ['chat_turn','chat_summary'])")
+
+    primary_e = ("(e.group_id = candidate.group_id AND " + visible_node("e")
+                 + " AND NOT " + _chat("e") + ")")
+    result = await _execute(graphiti,
         """
         UNWIND $candidates AS candidate
         CALL (candidate) {
             MATCH (n:Episodic {uuid:candidate.uuid})
             WHERE candidate.kind='episode' AND n.group_id=candidate.group_id AND """ + visible_node("n") + """
-            RETURN n.uuid AS uuid, coalesce(n.content, n.summary, '') AS d1, '' AS d2
+            RETURN n.uuid AS uuid, coalesce(n.content, n.summary, '') AS d1, '' AS d2,
+                   NOT """ + _chat("n") + """ AS primary
             UNION ALL
             MATCH (n:Entity {uuid:candidate.uuid})
             WHERE candidate.kind='entity' AND n.group_id=candidate.group_id AND """ + visible_node("n") + """
-            RETURN n.uuid AS uuid, coalesce(n.name,'') AS d1, coalesce(n.summary,'') AS d2
+            RETURN n.uuid AS uuid, coalesce(n.name,'') AS d1, coalesce(n.summary,'') AS d2,
+                   EXISTS { MATCH (e:Episodic)-[:MENTIONS]->(n) WHERE """ + primary_e + """ } AS primary
             UNION ALL
             MATCH (n:Community {uuid:candidate.uuid})
             WHERE candidate.kind='community' AND n.group_id=candidate.group_id AND """ + visible_node("n") + """
-            RETURN n.uuid AS uuid, coalesce(n.name,'') AS d1, coalesce(n.summary,'') AS d2
+            RETURN n.uuid AS uuid, coalesce(n.name,'') AS d1, coalesce(n.summary,'') AS d2,
+                   EXISTS { MATCH (n)-[:HAS_MEMBER]->(m:Entity)<-[:MENTIONS]-(e:Episodic)
+                            WHERE m.group_id = candidate.group_id AND """ + visible_node("m")
+        + " AND " + primary_e + """ } AS primary
             UNION ALL
             MATCH (s:Entity)-[r:RELATES_TO]->(t:Entity)
             WHERE candidate.kind='edge' AND r.uuid=candidate.uuid
               AND r.group_id=candidate.group_id
               AND s.group_id=candidate.group_id AND t.group_id=candidate.group_id
               AND """ + visible_edge("r", "s", "t") + """
-            RETURN r.uuid AS uuid, coalesce(r.fact,'') AS d1, coalesce(r.name,'') AS d2
+            RETURN r.uuid AS uuid, coalesce(r.fact,'') AS d1, coalesce(r.name,'') AS d2,
+                   EXISTS { MATCH (e:Episodic)
+                            WHERE (e.uuid IN coalesce(r.episodes,[])
+                                   OR r.uuid IN coalesce(e.entity_edges,[]))
+                              AND """ + primary_e + """ } AS primary
         }
-        WITH candidate, count(uuid) AS matches, head(collect(d1)) AS d1, head(collect(d2)) AS d2
+        WITH candidate, count(uuid) AS matches, head(collect(d1)) AS d1, head(collect(d2)) AS d2,
+             head(collect(primary)) AS primary
         WHERE matches=1 AND (NOT candidate.check OR (d1 = candidate.t1 AND d2 = candidate.t2))
-        RETURN candidate.kind AS kind, candidate.uuid AS uuid, candidate.group_id AS group_id
+        RETURN candidate.kind AS kind, candidate.uuid AS uuid, candidate.group_id AS group_id,
+               primary AS primary
         """,
         candidates=rows,
     )
     admitted = set()
+    primary_keys: set[tuple[str, str, str]] = set()
     for row in _records(result, "candidate admission"):
         key = candidate_key({"type": _row_get(row, "kind"), "uuid": _row_get(row, "uuid"),
                              "group_id": _row_get(row, "group_id")})
-        if key != _INVALID_CANDIDATE:
+        if key != _INVALID_CANDIDATE and key in keys:
             admitted.add(key)
-    return admitted & keys
+            if _row_get(row, "primary") is True:  # exact bool, not truthy
+                primary_keys.add(key)
+    admitted &= keys
+    for key in admitted & primary_keys:
+        for item in items_by_key.get(key, []):
+            dict.__setitem__(item, "primary_source", True)
+    return admitted

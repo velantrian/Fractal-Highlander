@@ -8,6 +8,7 @@ UUIDs.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import re
@@ -16,14 +17,26 @@ from itertools import islice
 from time import monotonic
 from typing import Any
 
+from core.driver_bounds import bounded_await
 from core.erasure_guard import (
     LOCK_ERASURE_CONTROL, ErasureFenceChanged, ensure_erasure_constraints, visible_node,
 )
-from core.text_utils import is_mixed_script_identifier
+from core.text_utils import (
+    IDENTITY_RARE_GLYPH_SKELETON,
+    MC_VIRAMA_GLYPHS,
+    IDENTIFIER_COLON_LOOKALIKES, IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES,
+    IDENTIFIER_SEPARATOR_LOOKALIKES, MODEL_SEPARATOR_BOX_LOOKALIKES,
+    has_identifier_dot_lookalike, has_non_ascii_decimal_digit,
+    is_mixed_script_identifier,
+)
 
 logger = logging.getLogger(__name__)
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# Digest of no context at all: recall derived from it is recall that
+# never happened (same constant as context_guard._EMPTY_CONTEXT_SHA256).
+_EMPTY_CONTEXT_SHA256 = hashlib.sha256(b"").hexdigest()
 _COVERS = re.compile(r"([1-9][0-9]*)-([1-9][0-9]*)")
 # A chat cannot have a trillion turns; an unbounded counter value is
 # corruption, not a turn index, and must not certify downstream ranges.
@@ -35,6 +48,9 @@ MAX_TURN_CONTENT_CHARS = 1_000_000
 # Bound the per-poll row scan: duplicate/corrupt nodes must not make every
 # poll walk an endless record stream.
 MAX_WINDOW_ROWS_SCANNED = 10_000
+# A hung driver must not hang allocation/finalization forever: every
+# query here is one small indexed statement, 30s is generous.
+QUERY_TIMEOUT_SECONDS = 30.0
 
 
 def _plain(value: str) -> str:
@@ -43,6 +59,83 @@ def _plain(value: str) -> str:
     if type(value) is str:
         return value
     return str.__getitem__(value, slice(None))
+
+
+# Blank-rendering glyphs that are not whitespace/format chars: braille
+# blank, Hangul/Khmer fillers, object replacement, combining grapheme
+# joiner. "owner\u2800" renders as "owner" but stored raw mints a
+# parallel counter/conversation beside it.
+# Mc viramas / musical stems render as nothing on a Latin/Cyrillic base
+# yet are category Mc, so the category list alone let them twin an id.
+# Egyptian full/half blank (U+13441/U+13442, Lo) and musical null
+# notehead (U+1D159, So) render as nothing too (probed 2026-12-16:
+# "owner"+blank and a blank alone attested as a user/conversation id).
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc"
+    "\U00013441\U00013442\U0001d159") | MC_VIRAMA_GLYPHS
+# Invisible Mn modifiers (Mongolian FVS, Egyptian mirror/damaged,
+# Khitan filler) render as nothing: same parallel twin.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+# Visual-twin identity (same registries as access_gate/memory_ops/
+# persist_outcomes, probed 2026-12-16): exact dedupe/self-guards let
+# turn uuids "l1"+"I1", "O0"+"00", "ace"+all-Cyrillic "асе",
+# "Personal"+"personal" attest as two turns/sources in one call, a
+# summary mark its own twin, and twin user/conversation spellings
+# mint parallel turn counters rendering as one conversation. Upper
+# twins fold before casefold so В/B, Н/H survive; same-script
+# l/i->1, o->0 fold too. S/5, Z/2, B/8, rn/m, cl/d stay distinct; a
+# single twin-shaped id stays valid and stored ids stay verbatim --
+# only in-call twin pairs are refused and the counter skeleton key
+# folds (folding stored user/conversation itself would orphan the
+# verbatim User/Episodic nodes other modules match exactly).
+_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "у": "y", "х": "x", "ѕ": "s",
+    "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t",
+    "υ": "u", "χ": "x", "ι": "i", "κ": "k",
+    "ν": "v", "ω": "w", "ε": "e", "η": "n",
+})
+_SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
+    "А": "A", "В": "B", "Е": "E", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
+    "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z",
+})
+_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
+# Pipe/backslash twins fold onto the honest "|" (same fold as
+# core.identity): _require_id refuses them at the entrance, this is
+# legacy defence so a stored "a\u00a6b" collides with honest "a|b"
+# in twin pairs and the counter skeleton key instead of attesting
+# as a different identity beside it.
+_PIPE_SKELETON = str.maketrans(
+    {glyph: "|" for glyph in IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES})
+
+
+def _identity_key(value: str) -> str:
+    key = unicodedata.normalize("NFKC", value.translate(_SKELETON_UPPER)) \
+        .translate(_SKELETON_UPPER).casefold() \
+        .translate(_SKELETON).translate(_SAME_SCRIPT) \
+        .translate(_PIPE_SKELETON)
+    # Non-ASCII Nd digits fold onto their ASCII value ("turn\u0661"
+    # is "turn1" to int()/re \d and to every reader): refused at the
+    # entrance by _require_id, folded here so a legacy stored twin
+    # cannot attest as a different turn/user/conversation. NFKC
+    # above already folded fullwidth/math digits; decimal() is
+    # defined for every remaining Nd glyph.
+    if has_non_ascii_decimal_digit(key):
+        key = "".join(
+            str(unicodedata.decimal(ch))
+            if ord(ch) > 127 and unicodedata.category(ch) == "Nd" else ch
+            for ch in key)
+    return key
 
 
 def _require_id(value: Any, name: str) -> str:
@@ -57,20 +150,109 @@ def _require_id(value: Any, name: str) -> str:
     """
     if not isinstance(value, str):
         raise ValueError(f"invalid {name}")
+    # Raw length before the plain copy: a 50M-char id must be refused
+    # without first duplicating it (str.__len__ bypasses subclass lies).
+    if not 1 <= str.__len__(value) <= 512:
+        raise ValueError(f"invalid {name}")
     plain = _plain(value)
-    if (not plain or len(plain) > 512
-            or any(ch.isspace() for ch in plain)
-            or any(unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+    # NFKC-stable only: decomposed "cafe\u0301", Angstrom/Kelvin signs
+    # and decomposed Hangul jamo render as the composed identity but
+    # stored raw mint a parallel counter/conversation beside it (the
+    # mixed-script check folds them away and cannot see the twin).
+    # Co (private use) / Cn (noncharacters) render as nothing or a
+    # placeholder box, and blank glyphs render as nothing at all: each
+    # suffix mints a look-alike twin. An id also needs a visible
+    # letter/number/So base — invisible-only, punctuation-only and
+    # bare currency/math/modifier-symbol ids ("$", "€", "+", "^":
+    # every S category counted before) attest a phantom identity
+    # (emoji/Cyrillic/accented/"$100" stay legit).
+    # Path/bracket shapes: identity/instance/authorship/erasure refuse
+    # ASCII /\\[] plus the central look-alike registry (fraction slash,
+    # lenticular brackets...), but this surface checked neither, so
+    # "owner/admin" / "[owner]" minted path-like identities and forged
+    # rendered "[owner]" headers beside the real counter/conversation.
+    if (any(ch.isspace() or ch in "/\\[]"
+            or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+            # Box/colon separator twins (central registries): render as
+            # "velan|x"/"velan:x" yet keyed a parallel id beside it.
+            or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
+            or ch in IDENTIFIER_COLON_LOOKALIKES
+            # Dash/underscore/apostrophe twins (central registry):
+            # "velan"+U+2010+"x" rendered as "velan-x" yet minted a
+            # parallel counter/conversation beside it, which identity/
+            # instance already refuse (probed 2026-12-16). Honest ASCII
+            # "-"/"_"/"'" stay legal.
+            or ch in IDENTIFIER_SEPARATOR_LOOKALIKES
+            # Pipe/backslash twins (central registry, as gateway/
+            # identity/authorship): "a"+U+00A6+"b" rendered as honest
+            # "a|b" and U+2216 as a backslash, yet each minted a
+            # parallel counter/conversation/turn beside it (probed
+            # 2026-12-16). Honest ASCII "|" stays legal; ASCII "\\"
+            # is already refused above.
+            or ch in IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES for ch in plain)
+            # Dot twins likewise ("ep"+U+00B7+"1" beside "ep.1"); the
+            # predicate keeps native orthography (Catalan "l·l").
+            or has_identifier_dot_lookalike(plain)
+            # Non-ASCII Nd digits (central predicate): NFKC-stable,
+            # yet int()/re \d parse "turn"+U+0661 as "turn1", so it
+            # minted a numeric twin turn/user/conversation beside
+            # the ASCII spelling (probed 2026-12-16).
+            or has_non_ascii_decimal_digit(plain)
+            or any(ch in _BLANK_GLYPHS or ch in _FORMAT_MN
+                   or unicodedata.category(ch)
+                   in ("Cc", "Cf", "Cs", "Zl", "Zp", "Co", "Cn")
                    for ch in plain)
+            or not any(unicodedata.category(ch)[0] in "LN"
+                       or unicodedata.category(ch) == "So"
+                       for ch in plain)
+            or unicodedata.normalize("NFKC", plain) != plain
             or is_mixed_script_identifier(plain)):
         raise ValueError(f"invalid {name}")
     return plain
 
 
+async def _execute(graphiti, query: str, timeout: float | None = None,
+                   **params):
+    """One bounded driver query; failure attests nothing, leaks nothing.
+
+    A hung driver used to hang turn allocation, counting, marking and
+    finalization forever (the window poll deadline is only checked
+    between polls), and a raising driver leaked its raw/forged message
+    to the caller. Timeout or driver error is a clean RuntimeError;
+    cancellation still propagates.
+    """
+    try:
+        # bounded_await, not wait_for (2026-12-16 probe): a driver
+        # swallowing CancelledError hung turn allocation/finalization
+        # forever, and one returning after the budget attested its
+        # forged/late result as if it had answered in time. The
+        # abandoned call is discarded, never attested; a timeout here
+        # means the write outcome is unknown, not "did not happen".
+        return await bounded_await(
+            graphiti.driver.execute_query(query, **params),
+            QUERY_TIMEOUT_SECONDS if timeout is None else timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        raise RuntimeError("graph query failed") from None
+
+
+def _stored_records(result: Any):
+    # A list/tuple subclass __iter__ invented rows over empty
+    # storage (2026-12-16 probe, late_writes/read_receipts);
+    # read the stored container via the base class.
+    records = result.records
+    if isinstance(records, list):
+        return list.__iter__(records)
+    if isinstance(records, tuple):
+        return tuple.__iter__(records)
+    return iter(records)
+
+
 def _records(result: Any, maximum: int) -> list:
     """Bounded record list; more than ``maximum`` is corruption, not data."""
     try:
-        rows = list(islice(iter(result.records), maximum + 1))
+        rows = list(islice(_stored_records(result), maximum + 1))
     except Exception:
         raise RuntimeError("graph query returned unreadable records") from None
     if len(rows) > maximum:
@@ -96,17 +278,31 @@ def _require_hash(value: Any, name: str) -> str | None:
     # "a"*64 + "\n" used to certify as a hash.
     if value is None:
         return None
-    if not isinstance(value, str) or not _SHA256.fullmatch(_plain(value)):
+    if (not isinstance(value, str) or str.__len__(value) != 64
+            or not _SHA256.fullmatch(_plain(value))):
         raise ValueError(f"invalid {name}")
     return _plain(value)
 
 
 async def ensure_counter_constraint(graphiti) -> None:
-    await graphiti.driver.execute_query(
+    await _execute(graphiti,
         """
         CREATE CONSTRAINT chat_turn_counter_unique IF NOT EXISTS
         FOR (c:ChatTurnCounter)
         REQUIRE (c.user_id, c.conversation_id) IS UNIQUE
+        """
+    )
+    # Skeleton twin of an existing counter ("owner"/"l1" beside
+    # "owner"/"I1") must not mint a parallel counter restarting at
+    # turn 1: the folded key is unique, stored spellings verbatim.
+    # Legacy counters carry no skeleton_key until their next allocate
+    # backfills it (SET below); a twin minted before that backfill
+    # still wins the key and the honest allocate then fails closed.
+    await _execute(graphiti,
+        """
+        CREATE CONSTRAINT chat_turn_counter_skeleton_unique IF NOT EXISTS
+        FOR (c:ChatTurnCounter)
+        REQUIRE c.skeleton_key IS UNIQUE
         """
     )
 
@@ -116,15 +312,19 @@ async def allocate_turn_index(graphiti, user_id: str, conversation_id: str) -> i
     user_id = _require_id(user_id, "user_id")
     conversation_id = _require_id(conversation_id, "conversation_id")
     await ensure_counter_constraint(graphiti)
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MERGE (c:ChatTurnCounter {user_id:$user_id, conversation_id:$conversation_id})
         ON CREATE SET c.value = 0
-        SET c.value = c.value + 1
+        SET c.value = c.value + 1, c.skeleton_key = $skeleton_key
         RETURN c.value AS turn_index
         """,
         user_id=user_id,
         conversation_id=conversation_id,
+        # NUL join: ids cannot contain it (Cc refused), so the pair
+        # key is unambiguous; a skeleton collision only fails closed.
+        skeleton_key=_identity_key(user_id) + "\x00"
+        + _identity_key(conversation_id),
     )
     rows = _records(result, 1)
     if not rows:
@@ -144,7 +344,7 @@ async def allocate_turn_index(graphiti, user_id: str, conversation_id: str) -> i
 async def get_conversation_turn_count(graphiti, user_id: str, conversation_id: str) -> int:
     user_id = _require_id(user_id, "user_id")
     conversation_id = _require_id(conversation_id, "conversation_id")
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MATCH (e:Episodic {
             episode_kind:'chat_turn', conversation_id:$conversation_id
@@ -158,9 +358,11 @@ async def get_conversation_turn_count(graphiti, user_id: str, conversation_id: s
         conversation_id=conversation_id,
     )
     # int("7")/int(True)/-3 used to pass; int(None) crashed with TypeError.
+    # count() always returns exactly one row: zero rows is an unreadable
+    # answer, not proof of an empty conversation (false zero).
     rows = _records(result, 1)
     if not rows:
-        return 0
+        raise RuntimeError("turn count returned no record")
     try:
         count = _field(rows[0], "turn_count")
     except Exception:
@@ -223,53 +425,102 @@ async def fetch_persisted_turn_window(
     """
 
     while True:
-        result = await graphiti.driver.execute_query(
-            query,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            start_turn_index=start_turn_index,
-            end_turn_index=end_turn_index,
-            expected_revision=expected_revision,
-        )
+        # One poll query is bounded by the wait deadline (0.5s floor so a
+        # wait_timeout=0 read still gets its single attempt): a hung
+        # driver used to hang past the deadline forever. A failed poll
+        # is an incomplete window, never a certified one.
+        poll_timeout = min(QUERY_TIMEOUT_SECONDS,
+                           max(0.5, deadline - monotonic()))
+        try:
+            result = await _execute(
+                graphiti, query, timeout=poll_timeout,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                start_turn_index=start_turn_index,
+                end_turn_index=end_turn_index,
+                expected_revision=expected_revision,
+            )
+        except RuntimeError:
+            result = None
         # Drop malformed rows instead of certifying them as a summary source:
         # non-string uuid/content or bool turn_index can never be exact.
-        # Out-of-range and duplicate turn_index rows (corrupt/duplicated
-        # nodes) used to be returned verbatim on timeout, so an incomplete
-        # window could look full-sized; keep the first row per in-range
-        # index only, bounded by window_size, sorted by turn_index.
+        # Conflicting duplicates must not be first-row-wins: ORDER BY
+        # turn_index leaves tie order arbitrary, so a corrupt/forged node
+        # sharing an index (or a uuid reused at another index) used to
+        # shadow the real turn and a summary was built from forged text.
+        # Exact duplicate rows are one turn; any conflict poisons its
+        # index/uuid for this poll, so the window stays honestly
+        # incomplete. The scan does not break early when the window
+        # fills: a conflicting row may sit after the filling row.
         by_index: dict[int, dict[str, Any]] = {}
+        conflicted: set[int] = set()
+        uuid_index: dict[str, int] = {}
+        # Skeleton key -> index: twin uuids ("l1" at 1, "I1" at 2)
+        # certified a complete window of two visually identical
+        # turns; a twin at another index poisons both, like an exact
+        # uuid reused at another index (probed 2026-12-16).
+        skeleton_index: dict[str, int] = {}
+        overflow = False
         # Bounded scan per poll; a hostile row (get() raising, lying str
         # subclass, look-alike uuid, megabyte body) is dropped alone and
         # must not kill the poll or leak its message into the caller.
+        # One row past the cap proves overflow: unscanned rows could hide
+        # a conflict, so an overflowed window certifies nothing.
         try:
-            scanned = islice(iter(result.records), MAX_WINDOW_ROWS_SCANNED)
+            scanned = islice(_stored_records(result), MAX_WINDOW_ROWS_SCANNED + 1)
         except Exception:
             scanned = iter(())
+        scanned_count = 0
         for record in scanned:
+            scanned_count += 1
+            if scanned_count > MAX_WINDOW_ROWS_SCANNED:
+                overflow = True
+                break
             try:
                 index = _field(record, "turn_index")
                 raw_uuid = _field(record, "uuid")
                 raw_content = _field(record, "content")
                 if (type(index) is not int
                         or not start_turn_index <= index <= end_turn_index
-                        or index in by_index
                         or not (raw_content is None
                                 or isinstance(raw_content, str))
                         or (isinstance(raw_content, str)
-                            and len(_plain(raw_content)) > MAX_TURN_CONTENT_CHARS)):
+                            and str.__len__(raw_content) > MAX_TURN_CONTENT_CHARS)):
                     continue
                 uuid = _require_id(raw_uuid, "turn uuid")
+                content = _plain(raw_content) if raw_content else ""
             except Exception:
                 continue
+            if index in conflicted:
+                continue
+            existing = by_index.get(index)
+            if existing is not None:
+                if existing["uuid"] != uuid or existing["content"] != content:
+                    conflicted.add(index)
+                    del by_index[index]
+                continue
+            other = uuid_index.get(uuid)
+            if other is not None and other != index:
+                conflicted.update((index, other))
+                by_index.pop(other, None)
+                continue
+            skeleton = _identity_key(uuid)
+            twin = skeleton_index.get(skeleton)
+            if twin is not None and twin != index:
+                conflicted.update((index, twin))
+                by_index.pop(twin, None)
+                continue
+            uuid_index[uuid] = index
+            skeleton_index[skeleton] = index
             by_index[index] = {
                 "uuid": uuid,
-                "content": _plain(raw_content) if raw_content else "",
+                "content": content,
                 "turn_index": index,
             }
-            if len(by_index) == expected_count:
-                break
+        if overflow:
+            by_index = {}
         turns = [by_index[index] for index in sorted(by_index)]
-        if len(turns) == expected_count and [turn["turn_index"] for turn in turns] == list(range(start_turn_index, end_turn_index + 1)) and len({turn["uuid"] for turn in turns}) == expected_count:
+        if len(turns) == expected_count and [turn["turn_index"] for turn in turns] == list(range(start_turn_index, end_turn_index + 1)) and len({_identity_key(turn["uuid"]) for turn in turns}) == expected_count:
             return turns
         if monotonic() >= deadline:
             logger.warning(
@@ -296,6 +547,14 @@ async def mark_turns_summarized(
         raise ValueError("invalid turn_uuids")
     turn_uuids = list(dict.fromkeys(_require_id(u, "turn uuid") for u in turn_uuids))
     summary_uuid = _require_id(summary_uuid, "summary_uuid")
+    # Exact duplicates above are one turn (honest); skeleton twins
+    # ("l1"+"I1") are two spellings rendering as one turn, and a
+    # summary twin of a turn bypassed the exact self-mark guard.
+    turn_keys = {_identity_key(u) for u in turn_uuids}
+    if len(turn_keys) != len(turn_uuids):
+        raise ValueError("turn_uuids contain skeleton twins")
+    if _identity_key(summary_uuid) in turn_keys:
+        raise ValueError("summary cannot mark itself as a turn")
     if not turn_uuids:
         return 0
     # Marking used to match any Episodic by uuid alone: an erased,
@@ -306,7 +565,7 @@ async def mark_turns_summarized(
     # conversation/group/user, and the summary must already name the turn
     # in summarized_turns. Legacy summaries without that contract are
     # refused here; finalize_chat_episode marks its own sources atomically.
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MATCH (s:Episodic {uuid:$summary_uuid})-[:STORED_FOR]->(u:User)
         WHERE s.episode_kind='chat_summary'
@@ -328,9 +587,11 @@ async def mark_turns_summarized(
         turn_uuids=turn_uuids,
         summary_uuid=summary_uuid,
     )
+    # count(e) always returns one row; zero rows means the write outcome
+    # is unknown, not "nothing was marked" (false zero after a write).
     rows = _records(result, 1)
     if not rows:
-        return 0
+        raise RuntimeError("updated count returned no record")
     try:
         updated = _field(rows[0], "updated")
     except Exception:
@@ -400,10 +661,16 @@ async def finalize_chat_episode(
         # Bounded exact ids, same rule as every other identity here:
         # unbounded/control-char source ids reached Cypher verbatim.
         sources = [_require_id(source, "source uuid") for source in raw_sources]
-        if (len(set(sources)) != 10 or type(derived) is not list
+        # Skeleton-distinct, not only exact: twin sources attested
+        # one turn twice, and an episode twin of a source bypassed
+        # the exact own-source guard (probed 2026-12-16).
+        if (len({_identity_key(s) for s in sources}) != 10
+                or type(derived) is not list
                 or len(derived) != 10
                 or [_require_id(d, "source uuid") for d in derived] != sources):
             raise ValueError("summary requires ten exact distinct source UUIDs")
+        if _identity_key(episode_uuid) in {_identity_key(s) for s in sources}:
+            raise ValueError("summary cannot be its own source")
         metadata["summarized_turns"] = list(sources)
         metadata["derived_source_ids"] = list(sources)
     elif (type(metadata["turn_index"]) is not int
@@ -427,9 +694,38 @@ async def finalize_chat_episode(
             raise ValueError("invalid recall_source_ids")
         source_ids = [_require_id(sid, "recall source id")
                       for sid in raw_source_ids]
-        if len(set(source_ids)) != len(source_ids):
+        # Skeleton-distinct, not only exact (twin recall sources
+        # attested one source twice, probed 2026-12-16).
+        if len({_identity_key(s) for s in source_ids}) != len(source_ids):
             raise ValueError("invalid recall_source_ids")
+        # Self-derived recall is cyclic lineage: erasure/derivation
+        # walks would chase the turn through itself; a skeleton twin
+        # of the episode is the same cycle in another spelling.
+        if _identity_key(episode_uuid) in {_identity_key(s) for s in source_ids}:
+            raise ValueError("chat turn cannot be its own recall source")
         metadata["recall_source_ids"] = source_ids
+        # A turn is born unsummarized: summarized=true at finalize claims
+        # a summary that does not exist (marking happens only through a
+        # summary's own finalization / mark_turns_summarized binding).
+        if metadata["summarized"] is not False:
+            raise ValueError("chat turn cannot be born summarized")
+        # Not recall-derived yet carrying recall sources/context hash is
+        # provenance that contradicts itself (the honest producer,
+        # context_guard.recall_guard_fields, never emits it; a query
+        # hash alone may exist without derivation and stays allowed).
+        if metadata["recall_derived"] is False and (
+                source_ids or metadata["recall_context_sha256"] is not None):
+            raise ValueError("recall metadata contradicts recall_derived")
+        # Mirror direction (probed 2026-12-17): derived=True with no
+        # context hash, or the empty-context digest, attested recall
+        # that never happened -- the honest producer sets derived only
+        # over a real non-empty context digest. Source ids may still
+        # be [] (inert/over-cap filtering), so only the hash is due.
+        if metadata["recall_derived"] is True and (
+                metadata["recall_context_sha256"] is None
+                or metadata["recall_context_sha256"]
+                == _EMPTY_CONTEXT_SHA256):
+            raise ValueError("recall metadata contradicts recall_derived")
     else:
         # Bound the digit count before int(): a 5000-digit covers_turns
         # crashed on Python's int-conversion limit instead of a clean
@@ -437,7 +733,7 @@ async def finalize_chat_episode(
         # fullmatch: "$" let "11-20\n" certify as a covers range.
         covers = (_COVERS.fullmatch(_plain(metadata["covers_turns"]))
                   if isinstance(metadata["covers_turns"], str)
-                  and len(_plain(metadata["covers_turns"])) <= 39 else None)
+                  and str.__len__(metadata["covers_turns"]) <= 39 else None)
         if covers is None:
             raise ValueError("invalid covers_turns")
         covers_start, covers_end = int(covers.group(1)), int(covers.group(2))
@@ -454,7 +750,7 @@ async def finalize_chat_episode(
             metadata["payload_sha256"], "payload_sha256")
 
     await ensure_erasure_constraints(graphiti)
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         LOCK_ERASURE_CONTROL + """ WHERE coalesce(gate.revision,0)=$revision
         MATCH (e:Episodic {uuid:$uuid})
         WHERE e.group_id=$group_id AND e.source_description='chat'

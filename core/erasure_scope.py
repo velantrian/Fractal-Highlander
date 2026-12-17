@@ -22,12 +22,22 @@ content carries none of its tokens.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from itertools import islice
 from uuid import uuid4
 
+from core.datetime_utils import normalize_dt
+from core.driver_bounds import bounded_await
+from core.text_utils import (
+    MC_VIRAMA_GLYPHS,
+    IDENTIFIER_COLON_LOOKALIKES, IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    IDENTIFIER_SEPARATOR_LOOKALIKES, MODEL_SEPARATOR_BOX_LOOKALIKES,
+    has_identifier_dot_lookalike, is_mixed_script_identifier,
+    redact_credential_text)
 from core.erasure_guard import (
     LOCK_ERASURE_CONTROL, OPEN_STATUSES, UNSETTLED_CHAT, UNSETTLED_INGEST, ErasureFenceChanged, blocked_node,
     read_erasure_state, token_hashes, active_recall_claim, ingest_crosses_erasure, ingest_erasure_relation,
@@ -41,6 +51,55 @@ WINDOW = 10
 MAX_ROWS = 200_000
 MAX_ID_CHARS = 512
 _CLASSES = {"pure", "mixed", "exposed", "derived"}
+
+
+def _event_markers(event_id: str) -> list[str]:
+    """Every marker this event can own, exact: "<event_id>:<cls>".
+
+    Matching/stripping by the "event_id:" PREFIX is ambiguous because
+    ":" is a legal id character (guard/scope both accept "ev:derived"):
+    event "ev" prefix-matched "ev:derived:exposed", so marking,
+    committing or closing "ev" stripped another open erasure's
+    quarantine and rebuild("ev") could purge its objects
+    (2026-12-16 probe). The class set is closed, so the exact marker
+    list is finite; a marker outside it is not this event's to strip
+    (readers still block on any non-empty quarantine list).
+    """
+    return [f"{event_id}:{cls}" for cls in sorted(_CLASSES)]
+# Blank-rendering glyphs and private-use/noncharacter code points render as
+# nothing or a missing glyph (same policy as erasure_dry_run._inert_id):
+# "personal" + U+2800 is a parallel partition reading exactly like the real
+# group, so an erasure scoped to it would publish the real area untouched.
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc"
+    "\U00013441\U00013442\U0001d159")
+# Invisible Mn modifiers (Mongolian FVS, Egyptian mirror/damaged,
+# Khitan filler) render as nothing inside an id, so category
+# filters miss them and mixed-script detection only caught them
+# incidentally: "personal" + U+180B is the same parallel
+# partition as the blank glyphs above (same set as
+# erasure_dry_run). Refused explicitly here.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+# Mc viramas/musical stems render as nothing after a Latin base yet are
+# spacing marks, so category filters miss them (same set as
+# erasure_dry_run): "personal" + U+A9C0 is a parallel partition an
+# erasure could scope to while the real group stays untouched. Refused
+# explicitly here, not only incidentally via mixed-script detection.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _has_visible_base(value: str) -> bool:
+    # Punctuation/currency alone ("...", "$") is not an identity a reader
+    # can inspect; letters, numbers and symbols like ☀/🧠 are. Blank
+    # glyphs and viramas are excluded despite their Lo/Mc category.
+    return any(
+        ch not in _BLANK_GLYPHS and ch not in _MC_VIRAMAS
+        and ch not in _FORMAT_MN
+        and unicodedata.category(ch) in ("Lu", "Ll", "Lt", "Lm", "Lo",
+                                         "Nd", "Nl", "No", "So")
+        for ch in value)
 _LIVE = "coalesce({a}.deleted,false) = false AND NOT EXISTS {{ MATCH (:FractalErasure {{target_uuid:{a}.uuid}}) }}"
 
 
@@ -57,8 +116,32 @@ def _inert_id(value) -> str | None:
     """
     if type(value) is not str or not 1 <= len(value) <= MAX_ID_CHARS:
         return None
-    if any(ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+    if any(ch.isspace() or ch in _BLANK_GLYPHS or ch in _MC_VIRAMAS or ch in _FORMAT_MN
+           or ch in "/\\[]" or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+               # Box/colon separator twins (central registries): render as
+               # "velan|x"/"velan:x" yet keyed a parallel id beside it.
+               or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
+               or ch in IDENTIFIER_COLON_LOOKALIKES
+               # Dash/underscore/apostrophe twins ("velan\u2010x")
+               # render as "velan-x" yet scope a parallel identity
+               # (2026-12-16 probe); honest ASCII -/_/. stay legal.
+               or ch in IDENTIFIER_SEPARATOR_LOOKALIKES
+           or unicodedata.category(ch) in {"Cc", "Cf", "Co", "Cn", "Cs", "Zl", "Zp", "Me"}
            for ch in value):
+        return None
+    if has_identifier_dot_lookalike(value):
+        return None
+    # An invisible/combining/punctuation/currency-only id attests an
+    # object nobody can name; a real identifier carries a visible base.
+    if not _has_visible_base(value):
+        return None
+    if any("\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef" for ch in value):
+        return None
+    # NFD/fullwidth twins and mixed-script homoglyphs are a second identity
+    # for the same visible id (same policy as erasure_guard._clean_id): an
+    # erasure scoped to the twin never touches the real object, yet would
+    # publish its area as complete.
+    if unicodedata.normalize("NFKC", value) != value or is_mixed_script_identifier(value):
         return None
     return value
 
@@ -93,6 +176,32 @@ def _count(value, what: str) -> int:
     return value
 
 
+def _valid_at(value) -> str:
+    """Seed valid_at, exact: it is compared lexicographically in Cypher to
+    bound the exposed window, so a garbage/oversized value ("9999...") would
+    silently empty that window and publish an incomplete area as complete.
+    Empty means unknown (window from the start); anything else must parse."""
+    if type(value) is not str or len(value) > 64:
+        raise ValueError("invalid seed valid_at")
+    if not value:
+        return value
+    if value != value.strip():
+        raise ValueError("invalid seed valid_at")
+    # The raw spelling must never reach the lexicographic Cypher
+    # comparison: basic ("20261216") and week ("2026-W51-3") spellings
+    # sort after every extended "2026-12-..." timestamp, so the exposed
+    # window silently emptied and an incomplete area published as
+    # complete; a space separator, Z suffix or non-UTC offset likewise
+    # sorts away from the moment it states, and fromisoformat silently
+    # truncated 7+-digit fractions. Canonicalise through the hardened
+    # normalize_dt (UTC ISO, the spelling stored timestamps sort by);
+    # anything it refuses is refused here, never an empty window.
+    moment = normalize_dt(value)
+    if moment is None:
+        raise ValueError("invalid seed valid_at")
+    return moment.isoformat()
+
+
 class ErasureScopeTooLarge(ValueError):
     """A scope query returned more rows than may be materialised; the
     erasure stays pending rather than publishing a partial area."""
@@ -102,9 +211,57 @@ async def _checkpoint(name: str) -> None:  # test hook: lets a test interleave a
     return None
 
 
+_DRIVER_TIMEOUT = 180.0
+_EXTRACTOR_TIMEOUT = 180.0
+
+
+def _driver_error(exc: Exception) -> RuntimeError:
+    # Raw driver text carried the bolt URI with its password into
+    # callers/logs (2026-12-16 probe); keep a bounded, redacted,
+    # single-line detail so the failure stays diagnosable.
+    text = str(exc)[:512]
+    # Central redactor: the local two-regex copy leaked quoted/
+    # multi-word passphrases, prefixed keys, auth headers and
+    # homoglyph/fullwidth spellings (probed 2026-12-17).
+    text = redact_credential_text(text)
+    text = "".join(ch if ch.isprintable() else "?" for ch in text)[:160]
+    return RuntimeError(f"erasure driver query failed: {text}")
+
+
+async def _execute(graphiti, cypher: str, **params):
+    # bounded_await, not wait_for (2026-12-16 probe): a driver
+    # swallowing CancelledError attested FORGED after the budget and
+    # LATE after 1s as scope rows, and a driver-raised TimeoutError
+    # masqueraded as budget expiry. Abandoned call discarded, never
+    # attested; timeout = scope unknown, erasure stays pending.
+    try:
+        return await bounded_await(
+            graphiti.driver.execute_query(cypher, **params),
+            _DRIVER_TIMEOUT)
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        raise RuntimeError("erasure driver query timed out") from None
+    except Exception as exc:
+        raise _driver_error(exc) from None
+
+
 async def _rows(graphiti, cypher: str, **params) -> list[dict]:
-    records = (await graphiti.driver.execute_query(cypher, **params)).records
-    rows = [dict(r) for r in islice(records, MAX_ROWS + 1)]
+    result = await _execute(graphiti, cypher, **params)
+    records = getattr(result, "records", None)
+    # isinstance, not type-is: a list/tuple subclass fell through
+    # to islice(records) and its __iter__ invented scope rows over
+    # empty storage (2026-12-16 probe); base-class getitem reads
+    # only what is stored.
+    if isinstance(records, list):
+        records = list.__getitem__(records, slice(0, MAX_ROWS + 1))
+    elif isinstance(records, tuple):
+        records = tuple.__getitem__(records, slice(0, MAX_ROWS + 1))
+    elif records is None:
+        raise ValueError("driver result without records")
+    else:
+        records = islice(records, MAX_ROWS + 1)
+    rows = [dict(r) if isinstance(r, dict) else dict(r) for r in records]
     if len(rows) > MAX_ROWS:
         raise ErasureScopeTooLarge(f"scope query exceeded {MAX_ROWS} rows; refusing a partial area")
     return rows
@@ -166,9 +323,8 @@ async def seed_from_node(graphiti, episode_uuid: str, *, flagged_only: bool = Fa
         raise ValueError(f"duplicate episode identity: {episode_uuid!r:.80}")
     r = rows[0]
     va = r.get("va")
-    if va is not None and type(va) is not str:
-        raise ValueError("invalid seed valid_at")
-    return Seed(episode_uuid, _require_id(r.get("g"), "seed group_id"), va or "",
+    return Seed(episode_uuid, _require_id(r.get("g"), "seed group_id"),
+                _valid_at("" if va is None else va),
                 _id_list(r.get("ents"), "seed entities"), _id_list(r.get("edges"), "seed edges"))
 
 
@@ -177,9 +333,7 @@ async def compute_area(graphiti, seed: Seed) -> Area:
     # look-alike identity or a bare-string id list into the scope.
     t = _require_id(seed.target_uuid, "seed target_uuid")
     g = _require_id(seed.group_id, "seed group_id")
-    if type(seed.valid_at) is not str:
-        raise ValueError("invalid seed valid_at")
-    seed = Seed(t, g, seed.valid_at, _id_list(seed.entities, "seed entities"),
+    seed = Seed(t, g, _valid_at(seed.valid_at), _id_list(seed.entities, "seed entities"),
                 _id_list(seed.edges, "seed edges"))
     area = Area()
     if seed.entities:
@@ -200,7 +354,7 @@ async def compute_area(graphiti, seed: Seed) -> Area:
     # Exposure: the previous-episode window, plus every later episode mentioning an affected entity.
     later = await _rows(graphiti, f"""
         MATCH (e:Episodic {{group_id:$g}}) WHERE e.uuid <> $t AND {_live('e')} AND toString(e.valid_at) >= $va
-        WITH e ORDER BY e.valid_at ASC LIMIT $w RETURN e.uuid AS uuid""", g=g, t=t, va=seed.valid_at, w=WINDOW)
+        WITH e ORDER BY e.valid_at ASC, e.uuid ASC LIMIT $w RETURN e.uuid AS uuid""", g=g, t=t, va=seed.valid_at, w=WINDOW)
     exposed = {_require_id(r.get("uuid"), "exposed episode uuid") for r in later}
     area.exposed_episodes = sorted(exposed)
     while True:
@@ -265,9 +419,13 @@ async def close_derived_graph(graphiti, area: Area, seed: Seed) -> None:
     one -> mixed (held until a clean rebuild from that source - never destroyed together with the dependent one).
     Identical text or a fresh UUID is not independence: a second retelling that carries lineage is dependent too, and
     one without lineage cannot be told from an independent source (documented limit for legacy writes)."""
+    _require_id(seed.target_uuid, "seed target_uuid")
+    if any(type(d) is not dict for d in (area.derived, area.entities, area.edges,
+                                         area.communities, area.groups)):
+        raise ValueError("invalid derived area")
     if not area.derived:
         return
-    dep = sorted(set(area.derived) | {seed.target_uuid})
+    dep = sorted(set(dict.keys(area.derived)) | {seed.target_uuid})
     ents = await _rows(graphiti, f"""
         MATCH (d:Episodic)-[:MENTIONS]->(e:Entity) WHERE d.uuid IN $d AND d.uuid <> $t
         WITH DISTINCT e
@@ -304,8 +462,11 @@ async def close_derived_graph(graphiti, area: Area, seed: Seed) -> None:
 
 async def extend_lineage(graphiti, area: Area, seed: Seed, frontier: set[str]) -> None:
     """Follow explicit derived/recall/summary lineage lists to any depth, in any group."""
-    known = set(area.derived) | {seed.target_uuid}
-    frontier = set(frontier)
+    _require_id(seed.target_uuid, "seed target_uuid")
+    if type(area.derived) is not dict or type(frontier) not in (set, frozenset, list, tuple):
+        raise ValueError("invalid lineage frontier")
+    known = set(dict.keys(area.derived)) | {seed.target_uuid}
+    frontier = {_require_id(u, "lineage frontier id") for u in frontier}
     while frontier:
         rows = await _rows(graphiti, """
             MATCH (x:Episodic)
@@ -322,29 +483,33 @@ async def extend_lineage(graphiti, area: Area, seed: Seed, frontier: set[str]) -
 
 
 async def _mark(graphiti, event_id: str, label: str, items: dict[str, str]) -> None:
-    if label not in {"edge","Entity","Episodic","Community"}:
-        raise ValueError(f"bad label {label!r}")
+    # Exact plain label: a str subclass with forged __eq__/__hash__ passes a
+    # membership test and its __format__ is interpolated into the Cypher.
+    if type(label) is not str or label not in {"edge","Entity","Episodic","Community"}:
+        raise ValueError(f"bad label {label!r:.80}")
     _require_id(event_id, "event_id")
     if type(items) is not dict or len(items) > MAX_ROWS:
         raise ValueError("invalid quarantine items")
     if not items:
         return
     # The marker is "<event_id>:<cls>": a free-text cls could forge another
-    # event's marker (or a newline in a log), so cls is a closed set.
+    # event's marker (or a newline in a log), so cls is a closed set of
+    # exact plain strings (a subclass stored value reaches the driver).
     payload = []
-    for u, c in items.items():
-        if c not in _CLASSES:
+    for u, c in dict.items(items):
+        if type(c) is not str or c not in _CLASSES:
             raise ValueError(f"bad quarantine class {c!r:.80}")
         payload.append({"uuid": _require_id(u, "quarantine uuid"), "cls": c})
     payload.sort(key=lambda it: it["uuid"])
-    strip = "[m IN coalesce(@V.erasure_quarantine,[]) WHERE NOT m STARTS WITH $prefix] + [$prefix + it.cls]"
+    strip = "[m IN coalesce(@V.erasure_quarantine,[]) WHERE NOT m IN $markers] + [$prefix + it.cls]"
     if label == "edge":
         cypher = ("UNWIND $items AS it MATCH ()-[x:RELATES_TO {uuid:it.uuid}]->() SET x.erasure_quarantine = "
                   + strip.replace("@V", "x"))
     else:
         cypher = (f"UNWIND $items AS it MATCH (x:{label} {{uuid:it.uuid}}) SET x.erasure_quarantine = "
                   + strip.replace("@V", "x"))
-    await graphiti.driver.execute_query(cypher, items=payload, prefix=event_id + ":")
+    await _execute(graphiti, cypher, items=payload, prefix=event_id + ":",
+                   markers=_event_markers(event_id))
 
 
 async def _load(graphiti, event_id: str) -> dict:
@@ -366,10 +531,7 @@ def _seed(t: dict) -> Seed:
     elif group != "":
         _require_id(group, "seed group_id")
     valid_at = t.get("valid_at")
-    if valid_at is None:
-        valid_at = ""
-    elif type(valid_at) is not str:
-        raise ValueError("invalid seed valid_at")
+    valid_at = _valid_at("" if valid_at is None else valid_at)
     entities, edges = t.get("seed_entities"), t.get("seed_edges")
     return Seed(_require_id(t.get("target_uuid"), "seed target_uuid"), group, valid_at,
                 [] if entities is None else _id_list(entities, "seed entities"),
@@ -381,6 +543,16 @@ async def scope_erasure(graphiti, event_id: str) -> dict:
     tomb = await _load(graphiti, event_id)
     if tomb.get("status") != "PENDING_SCOPE":
         return {"status": tomb.get("status"), "event_id": event_id, "counts": tomb.get("area_counts_json")}
+    # Closed set of labels this code can scope: anything else (None,
+    # lowercase, zero-width twin, unknown label) used to fall into the
+    # empty-area branch and attest SCOPED with zero counts for an
+    # object whose area was never computed (2026-12-16 probe).
+    # Fail closed before the lease claim; the tombstone stays
+    # PENDING_SCOPE for the owner to resolve.
+    if type(tomb.get("target_label")) is not str \
+            or tomb["target_label"] not in {"Episodic", "Entity", "Community"}:
+        raise ValueError(
+            f"invalid erasure target_label for event {event_id!r:.80}")
     # One scoper at a time: a lease (CAS on the tombstone) so a request, a retry and the background
     # sweep cannot compute and publish the same area twice. An abandoned lease expires.
     token = str(uuid4())
@@ -414,10 +586,11 @@ async def scope_erasure(graphiti, event_id: str) -> dict:
     pure_edges = [u for u, c in area.edges.items() if c == "pure"]
     pure_entities = [u for u, c in area.entities.items() if c == "pure"]
     if pure_edges:
-        await graphiti.driver.execute_query(
+        await _execute(
+            graphiti,
             "MATCH ()-[r:RELATES_TO]->() WHERE r.uuid IN $u DELETE r", u=pure_edges)
     if pure_entities:
-        await graphiti.driver.execute_query("MATCH (n:Entity) WHERE n.uuid IN $u DETACH DELETE n", u=pure_entities)
+        await _execute(graphiti, "MATCH (n:Entity) WHERE n.uuid IN $u DETACH DELETE n", u=pure_entities)
     await _mark(graphiti, event_id, "Entity", {u: c for u, c in area.entities.items() if c != "pure"})
     await _mark(graphiti, event_id, "edge", {u: c for u, c in area.edges.items() if c != "pure"})
     await _mark(graphiti, event_id, "Community", area.communities)
@@ -428,12 +601,16 @@ async def scope_erasure(graphiti, event_id: str) -> dict:
                         if c != "pure" and u in area.groups and area.groups[u]})
     counts = area.counts()
     counts["purged_entities"], counts["purged_edges"] = len(pure_entities), len(pure_edges)
-    await graphiti.driver.execute_query(
+    published = await _rows(graphiti,
         "MATCH (t:FractalErasure {event_id:$e}) WHERE t.scope_lease=$tok "
         "SET t.status='SCOPED', t.scoped_at=datetime(), t.scope_lease=null, "
         "t.scope_relation_version=CASE WHEN t.target_label='Episodic' THEN 1 ELSE null END, "
-        "t.blocked_groups=$blocked, t.area_counts_json=$counts",
+        "t.blocked_groups=$blocked, t.area_counts_json=$counts RETURN t.event_id AS event",
         e=event_id, blocked=blocked, counts=_json(counts), tok=token)
+    if len(published) != 1 or published[0].get("event") != event_id:
+        # Lease expired/stolen during a long scope: the publish matched no
+        # tombstone, so reporting SCOPED would attest an area nobody owns.
+        raise ErasureFenceChanged("erasure scope lease changed before publishing the area")
     return {"status": "SCOPED", "event_id": event_id, "counts": counts, "blocked_groups": blocked,
             "derived_groups": sorted(set(area.derived.values()))}
 
@@ -448,7 +625,10 @@ async def scope_pending_erasures(graphiti) -> list[dict]:
     rows = await _rows(graphiti, "MATCH (t:FractalErasure {status:'PENDING_SCOPE'}) RETURN t.event_id AS e")
     # A dirty/duplicate event_id in recovery must stop the sweep loudly,
     # not scope the same event twice or a look-alike identity.
-    event_ids = _id_list([r.get("e") for r in rows], "pending event_ids")
+    raw_ids = [r.get("e") for r in rows]
+    event_ids = _id_list(raw_ids, "pending event_ids")
+    if len(event_ids) != len(raw_ids):
+        raise ValueError("duplicate pending erasure event_id")
     out = [await scope_erasure(graphiti, e) for e in event_ids]
     from core.late_writes import contain_known_unsettled_writes, reopen_for_unsettled_writes
     await contain_known_unsettled_writes(graphiti)      # after a restart: what is known is contained,
@@ -477,17 +657,22 @@ def _clean_candidates(raw) -> list[dict]:
     if type(raw) not in (list, tuple):
         return []
     out = []
-    for c in raw[:MAX_CANDIDATES]:
+    # Base-class snapshot: a list subclass slice/__iter__ can invent
+    # candidates a live source never stated.
+    snapshot = list.__getitem__(raw, slice(0, MAX_CANDIDATES)) if type(raw) is list \
+        else tuple.__getitem__(raw, slice(0, MAX_CANDIDATES))
+    for c in snapshot:
         if type(c) is not dict:
             continue
-        if _inert_id(c.get("source")) is None or _inert_id(c.get("target")) is None:
+        if _inert_id(dict.get(c, "source")) is None or _inert_id(dict.get(c, "target")) is None:
             continue
-        if type(c.get("fact")) is not str:
-            continue
-        name = c.get("name")
-        digest = c.get("input_sha256")
-        out.append({"source": c["source"], "target": c["target"], "fact": c["fact"],
-                    "name": name if type(name) is str else None,
+        fact = dict.get(c, "fact")
+        if type(fact) is not str or len(fact) > 100_000:
+            continue  # oversized fact: held, never compared/scanned unbounded
+        name = dict.get(c, "name")
+        digest = dict.get(c, "input_sha256")
+        out.append({"source": dict.get(c, "source"), "target": dict.get(c, "target"), "fact": fact,
+                    "name": name if type(name) is str and len(name) <= 512 else None,
                     "input_sha256": digest if type(digest) is str and len(digest) <= 128 else "unknown"})
     return out
 
@@ -500,7 +685,9 @@ def confirms(stored: str | None, stated: str | None) -> bool:
     scored: a reworded or opposite statement is a different claim under an old UUID and is left to
     reconciliation.
     """
-    return stored is not None and stated is not None and stored == stated
+    # Exact plain strings only: a str subclass __eq__ can "confirm" an
+    # opposite statement; stored characters are what was stated.
+    return type(stored) is str and type(stated) is str and stored == stated
 
 
 def _sha(text: str) -> str:
@@ -519,19 +706,20 @@ def graphiti_edge_extractor(graphiti):
     from graphiti_core.utils.maintenance.edge_operations import extract_edges
 
     async def extract(episode_uuid: str) -> list[dict]:
-        episode = await EpisodicNode.get_by_uuid(graphiti.driver, episode_uuid)
         _require_id(episode_uuid, "episode_uuid")
+        episode = await EpisodicNode.get_by_uuid(graphiti.driver, episode_uuid)
         mentioned = _id_list([r.get("u") for r in await _rows(
             graphiti, "MATCH (:Episodic {uuid:$e})-[:MENTIONS]->(n:Entity) RETURN n.uuid AS u",
             e=episode_uuid)], "mentioned entities")
         nodes = await EntityNode.get_by_uuids(graphiti.driver, mentioned)
         edges = await extract_edges(graphiti.clients, episode, nodes, [], {("Entity", "Entity"): []}, episode.group_id)
         content = episode.content if type(episode.content) is str else ""
-        names = sorted(n.name for n in nodes if type(n.name) is str)
-        digest = _sha(content + "|" + "|".join(names))
+        names = sorted(n.name for n in nodes if type(n.name) is str and len(n.name) <= 512)
+        digest = _sha(content[:1_000_000] + "|" + "|".join(names[:10_000]))
+        plain_edges = list.__getitem__(edges, slice(0, MAX_CANDIDATES)) if type(edges) is list else []
         return [{"source": e.source_node_uuid, "target": e.target_node_uuid, "name": e.name, "fact": e.fact,
                  "input_sha256": digest}
-                for e in edges]
+                for e in plain_edges]
 
     return extract
 
@@ -623,16 +811,16 @@ async def rebuild_area(graphiti, event_id: str | None = None, *, extractor=None)
             summary["held_for_recall_claim"] += 1
             continue
         prefix = ev + ":"
-        marked = lambda x: f"any(m IN coalesce({x}.erasure_quarantine,[]) WHERE m STARTS WITH $p)"  # noqa: E731
+        marked = lambda x: f"any(m IN coalesce({x}.erasure_quarantine,[]) WHERE m IN $marks)"  # noqa: E731
         raw_edges = await _rows(graphiti, f"""
             MATCH (s:Entity)-[r:RELATES_TO]->(t:Entity) WHERE {marked('r')}
             RETURN r.uuid AS uuid, r.group_id AS g, r.fact AS fact, r.name AS name,
-                   coalesce(r.episodes,[]) AS episodes, s.uuid AS s, t.uuid AS t""", p=prefix)
+                   coalesce(r.episodes,[]) AS episodes, s.uuid AS s, t.uuid AS t""", marks=_event_markers(ev))
         raw_ents = await _rows(graphiti, f"""
             MATCH (n:Entity) WHERE {marked('n')}
-            RETURN n.uuid AS uuid, n.group_id AS g, n.name AS name""", p=prefix)
-        comms = await _rows(graphiti, f"MATCH (n:Community) WHERE {marked('n')} RETURN count(n) AS n", p=prefix)
-        derived = await _rows(graphiti, f"MATCH (n:Episodic) WHERE {marked('n')} RETURN count(n) AS n", p=prefix)
+            RETURN n.uuid AS uuid, n.group_id AS g, n.name AS name""", marks=_event_markers(ev))
+        comms = await _rows(graphiti, f"MATCH (n:Community) WHERE {marked('n')} RETURN count(n) AS n", marks=_event_markers(ev))
+        derived = await _rows(graphiti, f"MATCH (n:Episodic) WHERE {marked('n')} RETURN count(n) AS n", marks=_event_markers(ev))
         summary["owner_decision_needed"] += one_count(derived, "derived episodes")
         summary["held_communities"] += one_count(comms, "communities")
 
@@ -684,7 +872,17 @@ async def rebuild_area(graphiti, event_id: str | None = None, *, extractor=None)
         for _, live in pending:
             for ep in live:
                 if ep not in extracted_cache:
-                    extracted_cache[ep] = _clean_candidates(await extractor(ep))
+                    try:
+                        # A hung/raising extractor must hold its edges, not
+                        # hang or crash the whole rebuild (other events and
+                        # the summary still complete; nothing reopens).
+                        # bounded_await: a cancel-swallowing extractor
+                        # returning late candidates could clear (reopen)
+                        # an edge on forged re-derivation evidence.
+                        extracted_cache[ep] = _clean_candidates(
+                            await bounded_await(extractor(ep), _EXTRACTOR_TIMEOUT))
+                    except Exception:
+                        extracted_cache[ep] = []
 
         def candidates(ep: str, r: dict) -> list[dict]:
             """Facts a source states for exactly this edge: same direction and same relation name."""
@@ -793,13 +991,13 @@ async def _close_event(graphiti, event_id: str, prefix: str, owner_decisions: in
     An event also stays open while a write that crossed it has an unsettled outcome (its objects
     are unknown, so nothing can be marked): see core/late_writes.py."""
     _require_id(event_id, "event_id")
-    if prefix != event_id + ":":
+    if type(prefix) is not str or prefix != event_id + ":":
         # Counting another event's marks would close this event on a count
         # that never described it.
         raise ValueError("prefix must be the event's own marker prefix")
     if owner_decisions is not None:
         _count(owner_decisions, "owner decisions")
-    marked = "any(m IN coalesce({x}.erasure_quarantine,[]) WHERE m STARTS WITH $p)"
+    marked = "any(m IN coalesce({x}.erasure_quarantine,[]) WHERE m IN $marks)"
     rows = await _rows(graphiti, LOCK_ERASURE_CONTROL + f"""
         MATCH (t:FractalErasure {{event_id:$e}})
         OPTIONAL MATCH (n:Entity|Community) WHERE {marked.format(x='n')}
@@ -818,7 +1016,8 @@ async def _close_event(graphiti, event_id: str, prefix: str, owner_decisions: in
             t.status = CASE WHEN size(groups)=0 THEN 'RESOLVED' ELSE 'SCOPED' END,
             t.resolved_at = CASE WHEN size(groups)=0 THEN datetime() ELSE null END,
             t.owner_decision_needed = coalesce($d, t.owner_decision_needed)
-        RETURN t.status AS status""", e=event_id, p=prefix, d=owner_decisions)
+        RETURN t.status AS status""", e=event_id, marks=_event_markers(event_id),
+        d=owner_decisions)
     if len(rows) != 1 or rows[0].get("status") not in ("RESOLVED", "SCOPED"):
         raise ValueError(f"invalid close result for erasure event {event_id!r:.80}")
     return rows[0]["status"]
@@ -826,14 +1025,19 @@ async def _close_event(graphiti, event_id: str, prefix: str, owner_decisions: in
 
 def _fenced_count(result, expected: int) -> None:
     records = getattr(result, "records", None)
-    if type(records) not in (list, tuple) or len(records) != 1 \
-            or type(records[0].get("n")) is not int or records[0]["n"] != expected:
+    if type(records) not in (list, tuple) or len(records) != 1:
+        raise ErasureFenceChanged("erasure revision changed during rebuild; nothing was reopened")
+    record = records[0]
+    # dict subclass get/__getitem__ can forge the fenced count over a stored
+    # mismatch; the real driver Record is not a dict and keeps its get.
+    value = dict.get(record, "n") if isinstance(record, dict) else getattr(record, "get", lambda k: None)("n")
+    if type(value) is not int or value != expected:
         raise ErasureFenceChanged("erasure revision changed during rebuild; nothing was reopened")
 
 
 async def _purge(graphiti, rev: int, label: str, ids: list[str]) -> None:
     """Delete derived objects no live source supports; fenced like every rebuild commit."""
-    if label not in ("edge", "Entity"):
+    if type(label) is not str or label not in ("edge", "Entity"):
         raise ValueError(f"bad label {label!r:.80}")
     _count(rev, "erasure revision")
     ids = _id_list(ids, "purge ids")
@@ -842,14 +1046,15 @@ async def _purge(graphiti, rev: int, label: str, ids: list[str]) -> None:
     match = ("OPTIONAL MATCH ()-[x:RELATES_TO {uuid:id}]->()" if label == "edge"
              else "OPTIONAL MATCH (x:Entity {uuid:id})")
     delete = "DELETE x" if label == "edge" else "DETACH DELETE x"
-    result = await graphiti.driver.execute_query(
+    result = await _execute(
+        graphiti,
         LOCK_ERASURE_CONTROL + " WHERE coalesce(gate.revision,0) = $rev UNWIND $ids AS id "
         + match + " WITH id, x " + delete + " RETURN count(id) AS n", rev=rev, ids=ids)
     _fenced_count(result, len(ids))
 
 
 async def _commit(graphiti, rev: int, prefix: str, label: str, items: list[dict]) -> None:
-    if label not in ("edge", "Entity"):
+    if type(label) is not str or label not in ("edge", "Entity"):
         raise ValueError(f"bad label {label!r:.80}")
     _count(rev, "erasure revision")
     if type(prefix) is not str or not prefix.endswith(":") or _inert_id(prefix[:-1]) is None:
@@ -857,6 +1062,7 @@ async def _commit(graphiti, rev: int, prefix: str, label: str, items: list[dict]
     if type(items) not in (list, tuple) or len(items) > MAX_ROWS:
         raise ValueError("invalid commit items")
     seen: set[str] = set()
+    items = list.__getitem__(items, slice(None)) if type(items) is list else tuple.__getitem__(items, slice(None))
     for it in items:
         if type(it) is not dict or _inert_id(it.get("uuid")) is None or it["uuid"] in seen \
                 or type(it.get("evidence")) is not str \
@@ -865,16 +1071,17 @@ async def _commit(graphiti, rev: int, prefix: str, label: str, items: list[dict]
         seen.add(it["uuid"])
     if not items:
         return
-    ev_expr = "x.erasure_quarantine = [m IN coalesce(x.erasure_quarantine,[]) WHERE NOT m STARTS WITH $prefix], " \
+    ev_expr = "x.erasure_quarantine = [m IN coalesce(x.erasure_quarantine,[]) WHERE NOT m IN $markers], " \
               "x.erasure_evidence = coalesce(x.erasure_evidence,[]) + [it.evidence]"
     if label == "edge":
         match, extra = "MATCH ()-[x:RELATES_TO {uuid:it.uuid}]->()", ", x.fact = it.fact"
     else:
         match, extra = "MATCH (x:Entity {uuid:it.uuid})", ", x.summary = it.summary"
-    result = await graphiti.driver.execute_query(
+    result = await _execute(
+        graphiti,
         LOCK_ERASURE_CONTROL + " WHERE coalesce(gate.revision,0) = $rev UNWIND $items AS it "
         + match + " SET " + ev_expr + extra + " RETURN count(it) AS n",
-        rev=rev, items=list(items), prefix=prefix)
+        rev=rev, items=list(items), markers=_event_markers(prefix[:-1]))
     _fenced_count(result, len(items))
 
 
@@ -933,11 +1140,11 @@ async def mark_late_write(graphiti, group_id: str | None, since_revision: int, e
         FOREACH (e IN eps | SET e.erasure_quarantined = true)
         FOREACH (t IN tombs |
           FOREACH (n IN ents | SET n.erasure_quarantine =
-            [m IN coalesce(n.erasure_quarantine,[]) WHERE NOT m STARTS WITH t.event_id + ':'] + [t.event_id + ':exposed'])
+            [m IN coalesce(n.erasure_quarantine,[]) WHERE NOT m IN [t.event_id + ':pure', t.event_id + ':mixed', t.event_id + ':exposed', t.event_id + ':derived']] + [t.event_id + ':exposed'])
           FOREACH (r IN rels | SET r.erasure_quarantine =
-            [m IN coalesce(r.erasure_quarantine,[]) WHERE NOT m STARTS WITH t.event_id + ':'] + [t.event_id + ':exposed'])
+            [m IN coalesce(r.erasure_quarantine,[]) WHERE NOT m IN [t.event_id + ':pure', t.event_id + ':mixed', t.event_id + ':exposed', t.event_id + ':derived']] + [t.event_id + ':exposed'])
           FOREACH (cm IN communities | SET cm.erasure_quarantine =
-            [m IN coalesce(cm.erasure_quarantine,[]) WHERE NOT m STARTS WITH t.event_id + ':'] + [t.event_id + ':exposed'])
+            [m IN coalesce(cm.erasure_quarantine,[]) WHERE NOT m IN [t.event_id + ':pure', t.event_id + ':mixed', t.event_id + ':exposed', t.event_id + ':derived']] + [t.event_id + ':exposed'])
           SET t.blocked_groups = [x IN coalesce(t.blocked_groups,[]) WHERE x <> coalesce($g, '')]
                                  + CASE WHEN $g IS NULL THEN [] ELSE [$g] END,
               t.status = CASE WHEN t.status = 'PENDING_SCOPE' THEN 'PENDING_SCOPE' ELSE 'SCOPED' END,
