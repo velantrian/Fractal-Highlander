@@ -19,6 +19,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _api_client import (  # noqa: E402
+    safe_type_name,
     auth_headers, bounded_int, inert, owner_id, reply_len,
     require_real_memory_ack, validated_base,
 )
@@ -67,7 +68,7 @@ async def run(size: int, chats: int, deadline_s: int) -> int:
                       f"reply={reply_len(r.json() if r.status_code == 200 else {})} chars")
                 return r.status_code == 200
             except Exception as exc:  # noqa: BLE001
-                print(f"  ❌ chat {i}: {type(exc).__name__}")
+                print(f"  ❌ chat {i}: {safe_type_name(exc)}")
                 return False
 
         chat_ok = await asyncio.gather(*(chat(i) for i in range(1, chats + 1)))
@@ -107,7 +108,7 @@ def main() -> int:
     try:
         return asyncio.run(run(args.size, args.chats, args.deadline))
     except Exception as exc:  # noqa: BLE001
-        print(f"❌ {type(exc).__name__}: {inert(str(exc))}", file=sys.stderr)
+        print(f"❌ {safe_type_name(exc)}: {inert(str(exc))}", file=sys.stderr)
         return 1
 
 

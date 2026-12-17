@@ -20,12 +20,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from neo4j import AsyncGraphDatabase, RoutingControl  # noqa: E402
 
+from core.driver_bounds import bounded_await  # noqa: E402
 from core.erasure_dry_run import dry_run  # noqa: E402
 
 
 class _Result:
     def __init__(self, records):
         self.records = records
+
+
+_TIMEOUT_S = 180.0
+_CLOSE_TIMEOUT_S = 30.0
 
 
 class ReadOnlyGraph:
@@ -36,51 +41,127 @@ class ReadOnlyGraph:
         self.driver = self
 
     async def execute_query(self, query, **params):
-        records, _, _ = await self._driver.execute_query(
-            query, parameters_=params, database_=self._database, routing_=RoutingControl.READ)
+        # Bounded (2026-12-16 probe): raw adapter hung unbounded and a
+        # cancel-swallowing driver attested forged rows. Caller _rows
+        # also bounds; this is defence in depth at the adapter.
+        records, _, _ = await bounded_await(self._driver.execute_query(
+            query, parameters_=params, database_=self._database,
+            routing_=RoutingControl.READ), _TIMEOUT_S)
         return _Result(records)
 
 
+_BLANK_GLYPHS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159")
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+def _safe_jsonable(value, depth: int = 0):
+    """Exact-plain JSON copy; anything else becomes a type placeholder.
+
+    json.dumps(default=str) once leaked whatever a hostile object's
+    __str__ chose to print, and subclass containers/strings forged
+    their content through __getitem__/items hooks. Only exact
+    str/int/float/bool/None/list/tuple/dict survive, read through
+    the base class; a str subclass is rebuilt from stored chars,
+    every other non-plain value attests only its type name.
+    """
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, str):
+        return str.__getitem__(value, slice(0, 100_000))
+    if type(value) is int:
+        return value if abs(value) <= 10**18 else f"<{safe_type_name(value)}>"
+    if type(value) is float:
+        return value if value == value and abs(value) != float("inf") else None
+    if depth >= 8:
+        return f"<{safe_type_name(value)}>"
+    if isinstance(value, dict):
+        out = {}
+        for key, item in list(dict.items(value))[:1000]:
+            if isinstance(key, str):
+                out[str.__getitem__(key, slice(0, 512))] = \
+                    _safe_jsonable(item, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        base = list if isinstance(value, list) else tuple
+        return [_safe_jsonable(item, depth + 1)
+                for item in base.__getitem__(value, slice(0, 1000))]
+    return f"<{safe_type_name(value)}>"
+
+
 def _inert(value, cap: int = 200) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+    if isinstance(value, str):
+        # Plain rebuild: a str subclass __getitem__ once returned a
+        # forged payload instead of the stored characters.
+        text = str.__getitem__(value, slice(0, cap * 4))
+    elif type(value) in (list, tuple, dict):
+        text = json.dumps(_safe_jsonable(value), sort_keys=True)
+    else:
+        # Non-strings attest only their type, never a __str__ story.
+        return f"<{safe_type_name(value)}>"
     cleaned = "".join(
         ch for ch in text[: cap * 4]
-        if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp", "Me", "Co", "Cn"}
+        and ch not in _MC_VIRAMAS and ch not in _BLANK_GLYPHS and ch not in _FORMAT_MN
+        and not "\ufe00" <= ch <= "\ufe0f"
+        and not "\U000e0100" <= ch <= "\U000e01ef"
     )
     return cleaned[:cap] + ("…" if len(cleaned) > cap else "")
 
 
 def _count(value) -> str:
-    return str(value) if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10**12 else "UNKNOWN"
+    # Exact int only: an int subclass with a lying __str__ once
+    # printed its forged payload as the attested count.
+    return int.__str__(value) if type(value) is int and 0 <= value <= 10**12 else "UNKNOWN"
+
+
+def _get(mapping, key):
+    """Base-class dict read; a dict subclass .get/__getitem__ once
+    forged every report field it was asked for."""
+    return dict.get(mapping, key) if isinstance(mapping, dict) else None
 
 
 def render(report: dict) -> str:
-    r = report["reasons"]
-    objects = report["legacy_flagged_objects"]
-    shown = objects[:100] if isinstance(objects, list) else []
+    if not isinstance(report, dict):
+        raise TypeError("report must be a dict")
+    r = _get(report, "reasons")
+    objects = _get(report, "legacy_flagged_objects")
+    if isinstance(objects, list):
+        # Base-class snapshot: a list subclass __getitem__/__len__
+        # must not invent or hide flagged objects.
+        total_objects = list.__len__(objects)
+        shown = list.__getitem__(objects, slice(0, 100))
+    else:
+        total_objects, shown = 0, []
     summary = ", ".join(
-        f"{_inert(x.get('label'))}/{_inert(x.get('grp'))}={_count(x.get('n'))}"
+        f"{_inert(_get(x, 'label'))}/{_inert(_get(x, 'grp'))}={_count(_get(x, 'n'))}"
         for x in shown if isinstance(x, dict)
     ) or "none"
-    if isinstance(objects, list) and len(objects) > len(shown):
-        summary += f", … (+{len(objects) - len(shown)} more)"
+    if total_objects > len(shown):
+        summary += f", … (+{total_objects - len(shown)} more)"
+    legacy = _get(r, "LEGACY_FLAG_NOT_MIGRATED")
+    unknown_kind = _get(r, "UNKNOWN_LINEAGE_DERIVED_KIND")
     lines = [
-        f"flagged episodes: {_count(report['flagged_episodes'])}; "
+        f"flagged episodes: {_count(_get(report, 'flagged_episodes'))}; "
         f"flagged objects by label/group: {summary}",
-        f"LEGACY_FLAG_NOT_MIGRATED: {_count(r['LEGACY_FLAG_NOT_MIGRATED']['objects_hidden_today'])} hidden today; "
-        f"{_count(r['LEGACY_FLAG_NOT_MIGRATED']['derived_objects_visible_today_that_migration_would_restrict'])} derived objects "
+        f"LEGACY_FLAG_NOT_MIGRATED: {_count(_get(legacy, 'objects_hidden_today'))} hidden today; "
+        f"{_count(_get(legacy, 'derived_objects_visible_today_that_migration_would_restrict'))} derived objects "
         "still visible that migration would restrict",
-        f"AREA_AFTER_MIGRATION: {_inert(r['AREA_AFTER_MIGRATION'], 1000)}",
-        f"GROUP_WRITE_PAUSE: {_inert(r['GROUP_WRITE_PAUSE'])}",
-        f"UNKNOWN_LINEAGE_DERIVED_KIND: {_count(r['UNKNOWN_LINEAGE_DERIVED_KIND']['total'])} "
-        f"({_inert(r['UNKNOWN_LINEAGE_DERIVED_KIND']['by_group_and_kind'], 1000)})",
-        f"LINEAGE_GAP: {_count(r['LINEAGE_GAP']['total'])} objects, content UNKNOWN (not read; not restricted; an erasure cannot reach them)",
-        f"TOMBSTONE_WITHOUT_SEED: {_count(r['TOMBSTONE_WITHOUT_SEED']['total'])}",
-        f"groups touched after migration: {_inert(report['groups_touched_after_migration'], 1000)}; "
-        f"untouched: {_inert(report['groups_untouched_after_migration'], 1000)}",
-        _inert(report["migration"], 1000),
+        f"AREA_AFTER_MIGRATION: {_inert(_get(r, 'AREA_AFTER_MIGRATION'), 1000)}",
+        f"GROUP_WRITE_PAUSE: {_inert(_get(r, 'GROUP_WRITE_PAUSE'))}",
+        f"UNKNOWN_LINEAGE_DERIVED_KIND: {_count(_get(unknown_kind, 'total'))} "
+        f"({_inert(_get(unknown_kind, 'by_group_and_kind'), 1000)})",
+        f"LINEAGE_GAP: {_count(_get(_get(r, 'LINEAGE_GAP'), 'total'))} objects, content UNKNOWN (not read; not restricted; an erasure cannot reach them)",
+        f"TOMBSTONE_WITHOUT_SEED: {_count(_get(_get(r, 'TOMBSTONE_WITHOUT_SEED'), 'total'))}",
+        f"groups touched after migration: {_inert(_get(report, 'groups_touched_after_migration'), 1000)}; "
+        f"untouched: {_inert(_get(report, 'groups_untouched_after_migration'), 1000)}",
+        _inert(_get(report, "migration"), 1000),
     ]
     return "\n".join(lines)
+
 
 async def main(as_json: bool, details: bool) -> int:
     uri, user, password = os.environ.get("NEO4J_URI"), os.environ.get("NEO4J_USER"), os.environ.get("NEO4J_PASSWORD")
@@ -91,8 +172,12 @@ async def main(as_json: bool, details: bool) -> int:
     try:
         report = await dry_run(ReadOnlyGraph(driver, os.environ.get("NEO4J_DATABASE") or "neo4j"), details=details)
     finally:
-        await driver.close()
-    print(json.dumps(report, indent=2, sort_keys=True, default=str) if as_json else render(report))
+        # Bounded close: a hung close must not hang report/exit.
+        try:
+            await bounded_await(driver.close(), _CLOSE_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - close failure attests nothing
+            pass
+    print(json.dumps(_safe_jsonable(report), indent=2, sort_keys=True) if as_json else render(report))
     return 0
 
 

@@ -7,9 +7,52 @@
 import asyncio
 import os
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from _diagnostics import inert  # noqa: E402
+
+# A hung provider/driver must not hang diagnostics forever (fast answer
+# first, bounded check after). A timed-out add_episode may still land
+# server-side, but only inside its isolated diagnostic group.
+_TIMEOUT_S = 30.0
+_BLANK = frozenset("\u2800\u303f\u3164\u115f\u1160\u17b4\u17b5\u034f\uffa0\ufffc\U00013441\U00013442\U0001d159")
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+# Mc viramas / musical stems: "sk-abc"+U+A9C0 was a twin credential.
+from core.driver_bounds import bounded_await
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _clean_env(value):
+    """Visible env value or None: an invisible-only key is not set, and
+    an invisible suffix must not silently mint a different credential."""
+    if type(value) is not str:
+        return None
+    cleaned = value.strip()
+    if not cleaned or inert(cleaned) == "?":
+        return None
+    if any(char in _BLANK or char in _MC_VIRAMAS or char in _FORMAT_MN
+           or "\ufe00" <= char <= "\ufe0f"
+           or "\U000e0100" <= char <= "\U000e01ef"
+           or unicodedata.category(char) in {"Co", "Cn", "Cf", "Cc", "Me"}
+           # Non-ASCII space separators render as a plain space yet
+           # mint a twin credential (same rule as _diagnostics).
+           or (char != " "
+               and unicodedata.category(char) in {"Zs", "Zl", "Zp"})
+           for char in cleaned):
+        return None
+    if not any(unicodedata.category(char)[0] in "LN"
+               or unicodedata.category(char) == "So"
+               for char in cleaned):
+        return None  # bare "$"/"+" attested a phantom credential
+    return cleaned
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -17,7 +60,7 @@ load_dotenv()
 async def check_openai():
     """Проверка OpenAI API"""
     print("\n=== Проверка OpenAI API ===")
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = _clean_env(os.getenv("OPENAI_API_KEY"))
     if not api_key:
         print("❌ OPENAI_API_KEY не установлен!")
         return False
@@ -27,40 +70,52 @@ async def check_openai():
     try:
         from openai import AsyncOpenAI
         client = AsyncOpenAI(api_key=api_key)
-        resp = await client.embeddings.create(
-            input=["test"],
-            model="text-embedding-3-small"
-        )
-        print(f"✓ OpenAI embeddings работают! Размерность: {len(resp.data[0].embedding)}")
+        # bounded_await, not wait_for (2026-12-16 probe): a provider
+        # swallowing CancelledError attested a forged success / hung
+        # past the budget; the abandoned call is discarded.
+        resp = await bounded_await(
+            client.embeddings.create(
+                input=["test"], model="text-embedding-3-small"),
+            _TIMEOUT_S)
+        embedding = resp.data[0].embedding
+        if (not isinstance(embedding, (list, tuple))
+                or not 1 <= len(embedding) <= 100_000):
+            raise RuntimeError("unexpected embedding shape")
+        print(f"✓ OpenAI embeddings работают! Размерность: {len(embedding)}")
         return True
     except Exception as e:
-        print(f"❌ Ошибка OpenAI: {type(e).__name__}")
+        print(f"❌ Ошибка OpenAI: {safe_type_name(e)}")
         return False
 
 async def check_neo4j():
     """Проверка Neo4j"""
     print("\n=== Проверка Neo4j ===")
-    uri = os.getenv("NEO4J_URI")
-    user = os.getenv("NEO4J_USER")
-    password = os.getenv("NEO4J_PASSWORD")
+    uri = _clean_env(os.getenv("NEO4J_URI"))
+    user = _clean_env(os.getenv("NEO4J_USER"))
+    password = _clean_env(os.getenv("NEO4J_PASSWORD"))
     
     if not all([uri, user, password]):
         print("❌ NEO4J_URI/USER/PASSWORD не установлены!")
         return False
     
-    print(f"✓ Neo4j настройки заданы (user={user})")  # URI may embed credentials; never print it
+    print(f"✓ Neo4j настройки заданы (user={inert(user)})")  # URI may embed credentials; never print it
     
     try:
         from neo4j import AsyncGraphDatabase
         driver = AsyncGraphDatabase.driver(uri, auth=(user, password))
-        async with driver.session() as session:
-            result = await session.run("RETURN 1 AS test")
-            record = await result.single()
-            print(f"✓ Neo4j подключение работает! Тест: {record['test']}")
-        await driver.close()
+        try:
+            async def _probe():
+                async with driver.session() as session:
+                    result = await session.run("RETURN 1 AS test")
+                    return await result.single()
+
+            record = await bounded_await(_probe(), _TIMEOUT_S)
+            print(f"✓ Neo4j подключение работает! Тест: {inert(record['test'])}")
+        finally:
+            await bounded_await(driver.close(), _TIMEOUT_S)
         return True
     except Exception as e:
-        print(f"❌ Ошибка Neo4j: {type(e).__name__}")
+        print(f"❌ Ошибка Neo4j: {safe_type_name(e)}")
         return False
 
 async def check_graphiti():
@@ -72,7 +127,8 @@ async def check_graphiti():
         from datetime import datetime, timezone
         
         client = get_graphiti_client()
-        graphiti = await client.ensure_ready()
+        graphiti = await bounded_await(
+            client.ensure_ready(), _TIMEOUT_S)
         print("✓ Graphiti клиент инициализирован")
         
         # Пробуем добавить тестовый эпизод
@@ -81,29 +137,32 @@ async def check_graphiti():
         # memory scope, even if cleanup below fails (2026-12-15).
         import uuid as _uuid
         diag_group = f"diagnostic-{_uuid.uuid4().hex[:12]}"
-        episode_result = await graphiti.add_episode(
-            name="Diagnostic Test",
-            episode_body="This is a diagnostic test episode",
-            source_description="diagnostic",
-            reference_time=datetime.now(timezone.utc),
-            group_id=diag_group,
-        )
+        episode_result = await bounded_await(
+            graphiti.add_episode(
+                name="Diagnostic Test",
+                episode_body="This is a diagnostic test episode",
+                source_description="diagnostic",
+                reference_time=datetime.now(timezone.utc),
+                group_id=diag_group,
+            ), _TIMEOUT_S)
         print("✓ add_episode работает!")
         
         # Удаляем тестовый эпизод
         driver = graphiti.driver
-        episode_uuid = getattr(getattr(episode_result, "episode", None), "uuid", None)
-        if not episode_uuid:
+        episode_uuid = _clean_env(
+            getattr(getattr(episode_result, "episode", None), "uuid", None))
+        if not episode_uuid or any(c.isspace() for c in episode_uuid):
             raise RuntimeError("Cannot safely clean diagnostic episode without exact UUID")
-        await driver.execute_query(
-            "MATCH (e:Episodic {uuid: $uuid, group_id: $gid}) DETACH DELETE e",
-            uuid=episode_uuid, gid=diag_group,
-        )
+        await bounded_await(
+            driver.execute_query(
+                "MATCH (e:Episodic {uuid: $uuid, group_id: $gid}) DETACH DELETE e",
+                uuid=episode_uuid, gid=diag_group,
+            ), _TIMEOUT_S)
         print("✓ Тестовый эпизод удалён")
         return True
         
     except Exception as e:
-        print(f"❌ Ошибка Graphiti: {type(e).__name__}")  # no traceback: may embed credentials
+        print(f"❌ Ошибка Graphiti: {safe_type_name(e)}")  # no traceback: may embed credentials
         return False
 
 async def main():

@@ -17,6 +17,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from _api_client import (  # noqa: E402
+    safe_type_name,
     auth_headers, bounded_int, inert, owner_id, reply_len,
     require_real_memory_ack, validated_base,
 )
@@ -39,7 +40,7 @@ async def run(turns: int) -> int:
             if not isinstance(payload, dict):
                 payload, ok = {}, False
         except Exception as exc:  # noqa: BLE001 - type only, no URL/token leak
-            print(f"  ❌ {label}: {type(exc).__name__}")
+            print(f"  ❌ {label}: {safe_type_name(exc)}")
             results.append((label, False, 0))
             return {}
         ms = round((time.perf_counter() - started) * 1000)
@@ -57,7 +58,7 @@ async def run(turns: int) -> int:
             health = await client.get("/health")
             print(f"🏥 health status={health.status_code}")
         except Exception as exc:  # noqa: BLE001
-            print(f"❌ health: {type(exc).__name__}")
+            print(f"❌ health: {safe_type_name(exc)}")
             return 1
 
         print(f"🧪 marker={inert(marker)} owner={inert(owner)} turns={turns}")

@@ -8,6 +8,8 @@ import logging
 # Import filters for robust temporal retrieval
 from graphiti_core.search.search_filters import SearchFilters, DateFilter, ComparisonOperator
 from graphiti_core.search.search_config_recipes import COMBINED_HYBRID_SEARCH_RRF
+from core.access_gate import _SKELETON, _SKELETON_UPPER, _identity_key
+from core.driver_bounds import bounded_await
 from core.erasure_guard import visible_node
 
 logger = logging.getLogger(__name__)
@@ -28,8 +30,63 @@ _MAX_TEXT_SCAN_CHARS = 65_536
 _MAX_ENTITY_INPUT_CHARS = 10_000
 # Clock skew allowance for valid_at; a fact valid next year is not current.
 _VALID_AT_SKEW = timedelta(days=1)
+# Fast context path must degrade honestly, never hang on a stuck driver:
+# a hung search/fetch returns None (no context) within this budget.
+_SEARCH_TIMEOUT_SECONDS = 10.0
+_FETCH_TIMEOUT_SECONDS = 10.0
 
 _REL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ -]*")
+
+# Case-preserving same-script folds for rendered-fact dedupe (mirror of
+# queries/dedupe_entities._group_key): l/I/i read as 1, O/o as 0, while
+# honest case still separates ("Polish"/"polish" are different facts).
+_FACT_SAME_SCRIPT = str.maketrans({"l": "1", "I": "1", "i": "1",
+                                   "O": "0", "o": "0"})
+
+
+# Reserved placeholder text, compared by visual-twin identity key:
+# exact lower() let "unkn0wn" and Cyrillic/Greek-o twins render as a
+# real fact instead of the unknown placeholder (2026-12-16 probe).
+_UNKNOWN_KEY = _identity_key("unknown")
+
+
+def _fact_key(fact: str) -> str:
+    """Visual identity of a rendered fact line, case preserved.
+
+    Exact-string dedupe printed "Hub RELATES_TO Ada" beside its
+    Cyrillic-А twin as two facts (2026-12-16 probe); the skeleton
+    folds homoglyph/same-script twins onto the first spelling.
+    """
+    return fact.translate(_SKELETON_UPPER) \
+        .translate(_SKELETON).translate(_FACT_SAME_SCRIPT)
+
+# Blank-rendering glyphs that are neither Cf nor Zs: braille blank,
+# Hangul fillers, object replacement, halfwidth filler, combining
+# grapheme joiner, Khmer inherent vowels. They render as nothing (or
+# plain space) yet survive strip()/split(), so "Ada\u2800" would mint a
+# visually identical twin of "Ada" and a lone glyph would attest as a
+# real fact line. Private-use (Co) and unassigned (Cn) code points are
+# the same trick in other planes.
+_BLANK_GLYPHS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159")
+# Invisible format-Mn (same set as core/types): Mongolian FVS, Egyptian
+# mirror/damaged modifiers, Khitan filler. Category Mn, so category-C
+# refusal missed them; explicit here, not via mixed-script heuristic.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+
+# Mc viramas render as nothing after a base letter: "Ada" + U+A9C0 printed
+# as a second fact/entity beside honest "Ada", and as an id it minted a
+# twin node. Dropped from rendered text, refused in ids; visible Mc
+# vowel signs stay legitimate.
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _is_variation_selector(ch: str) -> bool:
+    return "\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef"
 
 
 def _one_line(val: Any, cap: int) -> Optional[str]:
@@ -43,10 +100,13 @@ def _one_line(val: Any, cap: int) -> Optional[str]:
         # str() of it would render invented structure as a memory fact.
         return None
     if type(val) is not str:
-        # A hostile str subclass can lie about len/iteration; rebuild a
-        # plain str through the unbound encoder before trusting either.
+        # A hostile str subclass can lie about len/iteration; take a
+        # bounded head of the *stored* characters via the base class
+        # first (encoding a 100M-char shell whole would defeat the cap),
+        # then rebuild a plain str through the unbound encoder.
         try:
-            val = str.encode(val, "utf-8", "surrogatepass").decode(
+            head = str.__getitem__(val, slice(0, _MAX_TEXT_SCAN_CHARS))
+            val = str.encode(head, "utf-8", "surrogatepass").decode(
                 "utf-8", "surrogatepass"
             )
         except Exception:
@@ -55,14 +115,64 @@ def _one_line(val: Any, cap: int) -> Optional[str]:
     # so stored text cannot visually spoof the rendered fact or header.
     # Bounded head only: text hiding behind >64k of whitespace/invisibles
     # is corrupt data, honestly dropped instead of scanned whole.
-    cleaned = "".join(
-        ch
-        for ch in val[:_MAX_TEXT_SCAN_CHARS]
-        if unicodedata.category(ch) not in {"Cf", "Cc", "Cs", "Zl", "Zp"}
-        or ch in "\t\n\r"
-    )
-    s = " ".join(cleaned.split())
-    if not s or s.lower() == "unknown":
+    # Early stop: once far more non-space text is kept than the cap can
+    # render, scanning the rest of a 64k summary only to truncate it to
+    # 240 chars is wasted work on the fast path (a hub node re-cleaned
+    # per edge cost ~525 ms/build, 2026-12-16 probe). The margin keeps
+    # NFC composition at the cut local to the discarded tail; if the
+    # kept prefix still collapses to near the cap (combining-mark
+    # floods), fall back to the full bounded scan below.
+    kept = []
+    non_space = 0
+    early = False
+    for ch in val[:_MAX_TEXT_SCAN_CHARS]:
+        if (
+            ch in _BLANK_GLYPHS
+            or ch in _FORMAT_MN
+            or ch in _MC_VIRAMAS
+            or (
+                unicodedata.category(ch) in {"Cf", "Cc", "Cs", "Zl", "Zp", "Co", "Cn"}
+                and ch not in "\t\n\r"
+            )
+        ):
+            continue
+        kept.append(ch)
+        if not ch.isspace():
+            non_space += 1
+            if non_space > cap + 64:
+                early = True
+                break
+    cleaned = "".join(kept)
+    if early:
+        probe = " ".join(unicodedata.normalize("NFC", cleaned).split())
+        if len(probe) <= cap + 32:
+            # Exotic prefix: composition ate the margin, so the cut is
+            # not provably local. Rescan the whole bounded head.
+            cleaned = "".join(
+                ch
+                for ch in val[:_MAX_TEXT_SCAN_CHARS]
+                if ch not in _BLANK_GLYPHS
+                and ch not in _FORMAT_MN
+                and ch not in _MC_VIRAMAS
+                and (
+                    unicodedata.category(ch)
+                    not in {"Cf", "Cc", "Cs", "Zl", "Zp", "Co", "Cn"}
+                    or ch in "\t\n\r"
+                )
+            )
+    # NFC fold: an NFD spelling renders identically to the NFC one, so
+    # without folding the same fact would print twice as two "facts".
+    s = " ".join(unicodedata.normalize("NFC", cleaned).split())
+    if not s or _identity_key(s) == _UNKNOWN_KEY:
+        return None
+    # A visible base is required: combining marks / variation selectors
+    # alone render as nothing yet would attest as a real entity/fact.
+    # This is free text, not an identity: punctuation prose ("...") and
+    # emoji stay legal here; phantom refusal lives in _clean_id.
+    if not any(
+        unicodedata.category(ch)[0] in "LNPS" and not _is_variation_selector(ch)
+        for ch in s
+    ):
         return None
     if len(s) > cap:
         s = s[:cap].rstrip() + "..."
@@ -77,12 +187,14 @@ def _is_deleted(val: Any) -> bool:
     """
     if val is None or val is False:
         return False
-    if isinstance(val, bool):
+    if type(val) is bool:
         return True
-    if isinstance(val, (int, float)):
+    if type(val) in (int, float):
         return val != 0
-    if isinstance(val, str):
+    if type(val) is str:
         return val.strip().lower() not in {"", "false", "0", "no"}
+    # Subclasses can lie in strip()/__eq__/__len__ ("true" reporting
+    # itself "false"); a non-exact flag is corrupt, so fail closed.
     return True
 
 
@@ -90,10 +202,11 @@ def _quarantine_blocks(val: Any) -> bool:
     """Any non-empty quarantine marker blocks, whatever its shape."""
     if val is None or val is False:
         return False
-    if isinstance(val, (list, tuple, set, frozenset, dict, str, bytes)):
+    if type(val) in (list, tuple, set, frozenset, dict, str, bytes):
         return len(val) > 0
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if type(val) in (int, float):
         return val != 0
+    # A list subclass lying in __len__ must not hide a quarantine marker.
     return True
 
 
@@ -134,32 +247,113 @@ def _valid_at_is_current(val: Any) -> bool:
             val = native()
         except Exception:
             return False
-    if isinstance(val, str):
+    if type(val) is str:
         text = val.strip()
         if not text or len(text) > 64:
             return False
-        try:
-            val = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
+        # Central contract, not bare fromisoformat: twin spellings
+        # (arbitrary separator, "+00:60" carried an hour, overprecise
+        # fraction, week without weekday, "-00:00" unknown offset)
+        # attested a current fact here while normalize_dt refused the
+        # same stored string (2026-12-17 probe). Naive/bare-date still
+        # mean UTC, as before.
+        from core.datetime_utils import normalize_dt
+
+        val = normalize_dt(text)
+        if val is None:
             return False
-    if isinstance(val, datetime):
+    if type(val) is datetime:
         moment = val if val.tzinfo else val.replace(tzinfo=timezone.utc)
-    elif isinstance(val, date):
+    elif type(val) is date:
         moment = datetime(val.year, val.month, val.day, tzinfo=timezone.utc)
     else:
+        # str/datetime subclasses can lie in strip()/tzinfo; not current.
         return False
-    return moment <= datetime.now(timezone.utc) + _VALID_AT_SKEW
+    try:
+        return moment <= datetime.now(timezone.utc) + _VALID_AT_SKEW
+    except Exception:
+        return False
 
 
 def _clean_id(val: Any) -> Optional[str]:
     """Exact identifier only: padded/look-alike uuids are a different id."""
-    if not isinstance(val, str) or not val or len(val) > 256:
+    if type(val) is not str or not val or len(val) > 256:
         return None
-    if val != val.strip() or any(
-        unicodedata.category(ch) in {"Cf", "Cc", "Cs", "Zl", "Zp", "Zs"} for ch in val
+    # NFKC too: fullwidth/math-bold/circled/ligature/superscript twins
+    # render as the plain uuid/group_id yet are a parallel identity.
+    if val != val.strip() or val != unicodedata.normalize("NFKC", val):
+        return None
+    if any(
+        ch in _BLANK_GLYPHS
+        or ch in _FORMAT_MN
+        or ch in _MC_VIRAMAS
+        or _is_variation_selector(ch)
+        or unicodedata.category(ch) in {"Cf", "Cc", "Cs", "Zl", "Zp", "Zs", "Co", "Cn"}
+        for ch in val
+    ):
+        return None
+    # Combining-only ids render as nothing; an identifier needs a
+    # visible letter/number/other-symbol base (emoji/Cyrillic kept,
+    # currency-only "$" refused).
+    if not any(
+        unicodedata.category(ch)[0] in "LN"
+        or unicodedata.category(ch) == "So"
+        for ch in val
     ):
         return None
     return val
+
+
+_UNREADABLE = object()
+
+
+def _has_attr_slot(obj: Any, name: str) -> bool:
+    """True if `name` exists without invoking its getter."""
+    try:
+        if name in vars(obj):
+            return True
+    except Exception:
+        pass
+    for klass in type(obj).__mro__:
+        if name in vars(klass):
+            return True
+    return False
+
+
+def _edge_field(edge: Any, name: str) -> Any:
+    """Field value, or _UNREADABLE when missing/raising.
+
+    Missing is not None: an edge that does not carry its currency /
+    deletion fields at all cannot prove it is current and visible
+    (same fail-closed rule as search_strategies._currency_attr).
+    Extra stored properties may live in the ``attributes`` dict.
+    """
+    try:
+        value = getattr(edge, name)
+        present = True
+    except Exception:
+        if _has_attr_slot(edge, name):
+            return _UNREADABLE
+        value, present = None, False
+    try:
+        attributes = getattr(edge, "attributes")
+    except Exception:
+        if _has_attr_slot(edge, "attributes"):
+            return _UNREADABLE
+        return value if present else _UNREADABLE
+    if isinstance(attributes, dict) and dict.__contains__(attributes, name):
+        stored = dict.get(attributes, name)
+        if not present:
+            return stored
+        # Direct attribute and stored property disagree (deleted=None
+        # over attributes.deleted=True): unreadable, hence not current.
+        try:
+            agree = value is stored or (type(value) is type(stored)
+                                        and value == stored)
+        except Exception:
+            agree = False
+        return value if agree else _UNREADABLE
+    return value if present else _UNREADABLE
 
 
 def _edge_is_current(edge: Any, group_ids: Tuple[str, ...]) -> bool:
@@ -170,19 +364,79 @@ def _edge_is_current(edge: Any, group_ids: Tuple[str, ...]) -> bool:
     an expired, deleted, quarantined or foreign-namespace relation.
     A missing group_id is not canonical either: scoped search results
     always carry one, so its absence means corrupt/foreign data.
+    Missing currency/deletion fields are unreadable, not "current":
+    only a present None/False proves the edge was never invalidated,
+    deleted or quarantined.
     """
-    if getattr(edge, "group_id", None) not in group_ids:
+    group_id = _edge_field(edge, "group_id")
+    # Exact plain str only: an EqStr subclass whose __eq__ always answers
+    # True would otherwise attest a foreign namespace as canonical.
+    if type(group_id) is not str or group_id not in group_ids:
         return False
-    if _is_deleted(getattr(edge, "deleted", None)):
+    deleted = _edge_field(edge, "deleted")
+    if deleted is _UNREADABLE or _is_deleted(deleted):
         return False
-    if _is_deleted(getattr(edge, "erasure_quarantined", None)):
+    quarantined = _edge_field(edge, "erasure_quarantined")
+    if quarantined is _UNREADABLE or _is_deleted(quarantined):
         return False
-    if _quarantine_blocks(getattr(edge, "erasure_quarantine", None)):
+    quarantine = _edge_field(edge, "erasure_quarantine")
+    if quarantine is _UNREADABLE or _quarantine_blocks(quarantine):
         return False
     for attr in ("invalid_at", "expired_at"):
-        if getattr(edge, attr, None) is not None:
+        value = _edge_field(edge, attr)
+        if value is _UNREADABLE or value is not None:
             return False
-    return _valid_at_is_current(getattr(edge, "valid_at", None))
+    valid_at = _edge_field(edge, "valid_at")
+    if valid_at is _UNREADABLE:
+        return False
+    return _valid_at_is_current(valid_at)
+
+
+def _record_get(record: Any, key: str) -> Any:
+    """Read one field without trusting a subclass's __getitem__/get.
+
+    Dict records are read through the base class (a dict subclass can
+    forge group_id/deleted while storing foreign/deleted values); a real
+    driver Record keeps its own get(), and every value is exact-type
+    validated by the caller before it can attest anything.
+    """
+    if isinstance(record, dict):
+        return dict.get(record, key)
+    getter = getattr(record, "get", None)
+    if callable(getter):
+        return getter(key)
+    return record[key]
+
+
+def _record_field_or_unreadable(record: Any, key: str) -> Any:
+    """Record field, or _UNREADABLE when the key is absent/raising.
+
+    The fetch query always returns deleted/erasure_* keys (None when
+    the property is absent in the graph); a row without the key at
+    all is malformed and must not render as a visible node.
+    """
+    if isinstance(record, dict):
+        if not dict.__contains__(record, key):
+            return _UNREADABLE
+        return dict.get(record, key)
+    try:
+        return record[key]
+    except Exception:
+        return _UNREADABLE
+
+
+def _bounded_iterable(val: Any) -> bool:
+    """Exact list/tuple, or a plain iterator (generator) as established.
+
+    Container *subclasses* are refused: their __iter__/__len__ can invent
+    edges/records that were never stored. Generators stay trusted as
+    iterators and are capped by islice before materialising.
+    """
+    if type(val) in (list, tuple):
+        return True
+    if isinstance(val, (list, tuple, set, frozenset, dict, str, bytes)):
+        return False
+    return hasattr(val, "__next__") and hasattr(val, "__iter__")
 
 
 async def build_agent_context(graphiti, entity_name: str, context_size: str = "full") -> Optional[str]:
@@ -197,10 +451,12 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
     instead of crashing or searching for a coerced garbage query.
     """
 
-    if not isinstance(entity_name, str) or not entity_name.strip():
+    if not isinstance(entity_name, str):
         logger.error("build_agent_context: entity_name must be a non-empty string")
         return None
-    if type(entity_name) is str and len(entity_name) > _MAX_ENTITY_INPUT_CHARS:
+    # Stored length via the base class: a subclass lying in __len__/strip
+    # must not smuggle an unbounded query past the input cap.
+    if str.__len__(entity_name) > _MAX_ENTITY_INPUT_CHARS:
         logger.error("build_agent_context: entity_name too long")
         return None
     entity = _one_line(entity_name, _MAX_ENTITY_CHARS)
@@ -217,27 +473,35 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
         "medium": 15,
         "full": 50,
     }
-    size_key = context_size.strip().lower() if isinstance(context_size, str) else ""
+    size_key = context_size.strip().lower() if type(context_size) is str else ""
     limit = size_map.get(size_key, 15)
 
     try:
         search_filter = SearchFilters(
             invalid_at=[[DateFilter(date=None, comparison_operator=ComparisonOperator.is_null)]]
         )
-        search_result = await graphiti.search_(
-            query=entity,
-            config=COMBINED_HYBRID_SEARCH_RRF,
-            search_filter=search_filter,
-            group_ids=list(group_ids),
+        # bounded_await, not wait_for (2026-12-16 probe): a search
+        # swallowing CancelledError attested forged edges at the budget
+        # and late edges at 7x it as trusted context; a self-cancel
+        # escaped as outer cancellation. Abandoned reply is discarded;
+        # expiry/self-cancel degrade to honest no-context below.
+        search_result = await bounded_await(
+            graphiti.search_(
+                query=entity,
+                config=COMBINED_HYBRID_SEARCH_RRF,
+                search_filter=search_filter,
+                group_ids=list(group_ids),
+            ),
+            _SEARCH_TIMEOUT_SECONDS,
         )
         raw_edges = getattr(search_result, "edges", None) if search_result else None
-        if raw_edges is None or isinstance(raw_edges, (str, bytes, dict)):
+        # Exact container only: a list subclass can invent edges in
+        # __iter__ that were never in storage.
+        if not _bounded_iterable(raw_edges):
             return None
-        # islice, not list()[:n]: a corrupt/huge iterable must not be
-        # materialised whole before the cap applies.
         edges = list(itertools.islice(iter(raw_edges), _MAX_EDGES_SCANNED))
     except Exception as e:
-        logger.error("Error searching graphiti for context: %s", type(e).__name__)
+        logger.error("Error searching graphiti for context: %s", safe_type_name(e))
         return None
 
     if not edges:
@@ -250,25 +514,50 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
     uuids = set()
     valid_edges = []
     seen_edge_keys = set()
+    # Twin uuids are one identity named twice: ep1->epl rendered as a
+    # self-fact, and epO="Ada" beside ep0="Eve" both spoke conflicting
+    # facts for the same node (2026-12-16 probe). A twin pair is an
+    # identity conflict, never folded: neither spelling may speak,
+    # mirroring the duplicate-row conflict below.
+    uuid_by_identity: Dict[str, str] = {}
+    twin_conflicted = set()
     for edge in edges:
-        if len(valid_edges) >= limit:
-            break
+        # No limit cap here: edges whose endpoint nodes turn out dead,
+        # missing or conflicted must not eat the context budget and
+        # starve a later valid fact. The scan itself is bounded
+        # (_MAX_EDGES_SCANNED); the limit applies to rendered facts.
         src_uuid = _clean_id(getattr(edge, "source_node_uuid", None))
         tgt_uuid = _clean_id(getattr(edge, "target_node_uuid", None))
-        if not (src_uuid and tgt_uuid and src_uuid != tgt_uuid):
+        if not (src_uuid and tgt_uuid):
             continue
+        if _identity_key(src_uuid) == _identity_key(tgt_uuid):
+            continue
+        for endpoint in (src_uuid, tgt_uuid):
+            identity = _identity_key(endpoint)
+            first = uuid_by_identity.setdefault(identity, endpoint)
+            if first != endpoint:
+                twin_conflicted.add(first)
+                twin_conflicted.add(endpoint)
         if not _edge_is_current(edge, group_ids):
             continue
         rel_raw = getattr(edge, "relationship_type", "RELATES_TO")
-        rel_key = rel_raw if isinstance(rel_raw, str) else ""
-        edge_key = (src_uuid, tgt_uuid, rel_key[:_MAX_REL_CHARS])
+        rel = _one_line(rel_raw, _MAX_REL_CHARS) if isinstance(rel_raw, str) else None
+        if not rel or not _REL_RE.fullmatch(rel):
+            rel = "RELATES_TO"
+        edge_key = (src_uuid, tgt_uuid, rel)
         if edge_key in seen_edge_keys:
             continue
         seen_edge_keys.add(edge_key)
         uuids.add(src_uuid)
         uuids.add(tgt_uuid)
-        valid_edges.append(edge)
+        # Snapshot plain values now: re-reading attributes at render time
+        # would let a flipping property swap in a different node pair
+        # than the one that passed the trust checks (TOCTOU).
+        valid_edges.append((src_uuid, tgt_uuid, rel))
 
+    # Conflicted twin spellings are not even fetched: their edges find
+    # no node at render time and drop, while honest facts still speak.
+    uuids -= twin_conflicted
     if not uuids:
         return None
 
@@ -298,73 +587,97 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
 
     try:
         if hasattr(driver, "execute_query"):
-            res = await driver.execute_query(
-                fetch_query, uuids=sorted(uuids), group_ids=list(group_ids)
+            res = await bounded_await(
+                driver.execute_query(
+                    fetch_query, uuids=sorted(uuids), group_ids=list(group_ids)
+                ),
+                _FETCH_TIMEOUT_SECONDS,
             )
             records = res.records
         else:
-            async with driver.session() as session:
-                res = await session.run(
-                    fetch_query,
-                    uuids=sorted(uuids),
-                    group_ids=list(group_ids),
-                )
-                records = await res.list()
+            async def _fetch_via_session():
+                async with driver.session() as session:
+                    res = await session.run(
+                        fetch_query,
+                        uuids=sorted(uuids),
+                        group_ids=list(group_ids),
+                    )
+                    return await res.list()
 
-        if records is None or isinstance(records, (str, bytes, dict)):
+            records = await bounded_await(
+                _fetch_via_session(), _FETCH_TIMEOUT_SECONDS
+            )
+
+        if not _bounded_iterable(records):
             return None
         conflicted = set()
         for record in itertools.islice(iter(records), _MAX_RECORDS_SCANNED):
             try:
-                uuid = _clean_id(record["uuid"])
+                uuid = _clean_id(_record_get(record, "uuid"))
                 if not uuid or uuid not in uuids:
                     continue
+                # Scope first: a foreign-namespace duplicate row must
+                # not displace or conflict-kill the canonical node;
+                # row order must not decide which copy speaks. The
+                # query filters by group; re-check in Python so a
+                # foreign row can never enter via a stale driver. A
+                # missing group is not canonical either.
+                try:
+                    group_id = _record_get(record, "group_id")
+                except Exception:
+                    group_id = None
+                if type(group_id) is not str or group_id not in group_ids:
+                    continue
+                # Visibility fields must be present keys (None = the
+                # property is absent in the graph, which visible_node
+                # already coalesced); a row without them is unreadable,
+                # not a visible node.
+                visibility = {
+                    key: _record_field_or_unreadable(record, key)
+                    for key in ("deleted", "erasure_quarantined",
+                                "erasure_quarantine")
+                }
+                if any(value is _UNREADABLE for value in visibility.values()):
+                    continue
                 if uuid in node_map or uuid in conflicted:
-                    # Duplicate rows for one uuid are an identity conflict:
-                    # neither copy may speak for the node.
+                    # Duplicate canonical rows for one uuid are an
+                    # identity conflict: neither copy may speak.
                     conflicted.add(uuid)
                     node_map.pop(uuid, None)
                     continue
-                # The query filters by group; re-check in Python so a
-                # foreign-namespace row can never enter via a stale driver.
-                # A missing group is not canonical: the scoped query
-                # always returns one, so absence means corrupt data.
-                try:
-                    group_id = record["group_id"]
-                except Exception:
-                    group_id = None
-                if group_id not in group_ids:
-                    continue
-                labels = record["labels"]
-                if not isinstance(labels, (list, tuple)):
+                labels = _record_get(record, "labels")
+                if type(labels) not in (list, tuple):
                     labels = []
 
                 def _field(key: str) -> Any:
                     try:
-                        return record[key]
+                        return _record_get(record, key)
                     except Exception:
                         return None
 
                 node_map[uuid] = {
                     "uuid": uuid,
+                    # Only canonical labels: an invisible-twin or
+                    # invisible-only label must not shadow the real
+                    # first label ("Episodic") or attest as a type.
                     "labels": [
                         label
                         for label in itertools.islice(iter(labels), 32)
-                        if isinstance(label, str)
+                        if type(label) is str and _one_line(label, 256) == label
                     ],
-                    "name": record["name"],
-                    "summary": record["summary"],
-                    "content": record["content"],
-                    "episode_body": record["episode_body"],
-                    "deleted": record["deleted"],
-                    "erasure_quarantined": _field("erasure_quarantined"),
-                    "erasure_quarantine": _field("erasure_quarantine"),
+                    "name": _field("name"),
+                    "summary": _field("summary"),
+                    "content": _field("content"),
+                    "episode_body": _field("episode_body"),
+                    "deleted": visibility["deleted"],
+                    "erasure_quarantined": visibility["erasure_quarantined"],
+                    "erasure_quarantine": visibility["erasure_quarantine"],
                 }
             except Exception:
                 # One corrupt record must not sink the whole context.
                 continue
     except Exception as e:
-        logger.error("Error bulk fetching nodes: %s", type(e).__name__)
+        logger.error("Error bulk fetching nodes: %s", safe_type_name(e))
         return None
 
     def is_hashy(val: str) -> bool:
@@ -391,15 +704,24 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
             return val
         return node_data.get("uuid", "unknown")
 
+    # Cache rendered node text per uuid: a hub node on 50 edges was
+    # re-cleaned 50 times (the 525 ms/build above). Node rows are
+    # already snapshotted plain dicts, so the cache cannot go stale
+    # within one build.
+    node_text_cache: Dict[str, str] = {}
+
+    def cached_node_text(uuid: str, node_data: Dict[str, Any]) -> str:
+        text = node_text_cache.get(uuid)
+        if text is None:
+            text = get_node_text(node_data)
+            node_text_cache[uuid] = text
+        return text
+
     facts = []
     seen_facts = set()
-    for edge in valid_edges[:limit]:
-        src_uuid = getattr(edge, "source_node_uuid", None)
-        tgt_uuid = getattr(edge, "target_node_uuid", None)
-        rel_raw = getattr(edge, "relationship_type", "RELATES_TO")
-        rel = _one_line(rel_raw, _MAX_REL_CHARS) if isinstance(rel_raw, str) else None
-        if not rel or not _REL_RE.fullmatch(rel):
-            rel = "RELATES_TO"
+    for src_uuid, tgt_uuid, rel in valid_edges:
+        if len(facts) >= limit:
+            break
 
         src_node = node_map.get(src_uuid)
         tgt_node = node_map.get(tgt_uuid)
@@ -416,15 +738,16 @@ async def build_agent_context(graphiti, entity_name: str, context_size: str = "f
         ):
             continue
 
-        src_txt = get_node_text(src_node)
-        tgt_txt = get_node_text(tgt_node)
+        src_txt = cached_node_text(src_uuid, src_node)
+        tgt_txt = cached_node_text(tgt_uuid, tgt_node)
         if is_hashy(src_txt) and is_hashy(tgt_txt):
             continue
 
         fact_str = f"- {src_txt} {rel} {tgt_txt}"
-        if fact_str not in seen_facts:
+        fact_key = _fact_key(fact_str)
+        if fact_key not in seen_facts:
             facts.append(fact_str)
-            seen_facts.add(fact_str)
+            seen_facts.add(fact_key)
 
     if not facts:
         return None

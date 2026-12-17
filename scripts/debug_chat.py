@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _diagnostics import inert, owner_id  # noqa: E402
 from core.graphiti_client import get_graphiti_client  # noqa: E402
 from core.memory_ops import MemoryOps  # noqa: E402
+from core.text_utils import safe_type_name
 
 
 async def debug_chat(query: str, *, show_context: bool, send_to_llm: bool) -> None:
@@ -81,5 +82,5 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001 - no traceback: may embed credentials
-        print(f"Error: {type(exc).__name__}", file=sys.stderr)
+        print(f"Error: {safe_type_name(exc)}", file=sys.stderr)
         raise SystemExit(1) from None

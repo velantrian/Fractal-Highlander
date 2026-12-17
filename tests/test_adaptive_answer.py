@@ -491,10 +491,14 @@ def test_harmless_object_forms_stay_fast():
 def test_huge_query_classification_is_bounded_and_still_checked():
     import time
 
-    query = "слово " * 20000  # 120k chars
+    query = "слово " * 20000  # 120k chars, past the 100k chat cap
     started = time.perf_counter()
     decision = classify(query)
     assert time.perf_counter() - started < 0.2
-    assert decision.route is Route.FAST_WITH_BACKGROUND_CHECK
+    # Past the full-scan ceiling the unscanned middle could hide a verb
+    # or secret, so routing fails closed to deep-first instead of the
+    # old head+tail sampling (probed 2026-12-15).
+    assert decision.route is Route.DEEP_FIRST
+    assert "unscanned_long_query" in decision.reasons
     # A verb at the tail of a huge paste is still seen.
     assert classify(query + " удали файл").route is Route.DEEP_FIRST

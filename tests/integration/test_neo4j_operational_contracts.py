@@ -256,6 +256,7 @@ async def test_live_neo4j_experience_secret_values_are_redacted_before_persisten
             "MATCH (n) WHERE n.group_id = 'experience' DETACH DELETE n"
         )
         request = ExperienceIngestRequest(
+            status="partial",  # records an error; not a clean success
             run_id=run_id,
             task_type="integration_test",
             tool_calls=[

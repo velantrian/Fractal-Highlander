@@ -9,7 +9,10 @@ from typing import Any, Callable, TypeVar
 
 import ladybug as lb
 
-from fractal_lab.backends.base import BackendInfo, ValidationStatus
+from fractal_lab.backends.base import (
+    BackendInfo, ValidationStatus, has_mixed_latin_token, safe_type_name,
+    skeleton_key,
+)
 
 T = TypeVar("T")
 
@@ -24,7 +27,7 @@ class TombstonedNodeError(PermissionError):
     survives reopening the same file, including through a symlink/hardlink.
     Raw ``execute()`` is read-only, so it cannot resurrect an erased node;
     only the explicitly named ``unsafe_execute()`` bypasses that gate.
-    Identity is the stripped, case-folded name: erasing ``Ada`` also blocks
+    Identity is the stripped, skeleton-folded name: erasing ``Ada`` also blocks
     recreating ``ada`` or ``" Ada "``.
     """
 
@@ -86,43 +89,129 @@ def _is_missing_table(exc: BaseException) -> bool:
     )
 
 
+# Blank-rendering glyphs whose category looks ordinary (So/Lo/Mn), plus
+# private-use (Co), noncharacter (Cn) and variation selectors: "Ada\u2800"
+# renders exactly as "Ada" while minting a parallel primary key, so an
+# erased identity could be resurrected under its invisible twin.
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159")
+
+# Format-Mn (Mongolian FVS, Egyptian mirror/damaged, Khitan filler)
+# render as nothing yet are category Mn, so they twin an identity.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+
+# Mc viramas / musical stems render as nothing on a Latin base, and Me
+# enclosing marks only decorate it: "Ada\ua9c0" resurrected an erased
+# identity past its tombstone. Visible Mc (e.g. U+093E) stays legal.
+# Mirror of core.text_utils.MC_VIRAMA_GLYPHS (16): this module is
+# standalone (no core import), so the set is copied in full and
+# pinned by tests/test_mc_virama_outer_layers_hardening.py.
+_MC_VIRAMAS = frozenset(
+    "\ua953\ua9c0\u1b44\U000111c0\U00011235\U0001134d\U000116b6\U0001193d"
+    "\U0001d165\U0001d16d\u1715\u1734\u1baa\u1bf2\u1bf3\U00011f41"
+)
+
+
+def _is_invisible(ch: str) -> bool:
+    return (ch in _BLANK_GLYPHS
+            or ch in _FORMAT_MN
+            or ch in _MC_VIRAMAS
+            or unicodedata.category(ch) in ("Co", "Cn", "Me")
+            or "\ufe00" <= ch <= "\ufe0f"
+            or "\U000e0100" <= ch <= "\U000e01ef")
+
+
+def _plain(value: str) -> str:
+    # A str subclass can lie in strip()/len() and forge a clean identity
+    # over different stored characters; rebuild from storage.
+    return str.__str__(value)
+
+
 def clean_person_name(name: object) -> str:
     """Validate a lab person name; return its stripped stored form.
 
     Names are identity here (primary key + tombstone), so non-strings are
     never coerced (``123`` must not silently become ``"123"``) and blank,
-    control/format-bearing or oversized names are refused before any query.
+    control/format/invisible-bearing or oversized names are refused
+    before any query.
     """
     if not isinstance(name, str):
-        raise ValueError(f"person name must be a string, got {type(name).__name__}")
-    cleaned = name.strip()
+        raise ValueError(f"person name must be a string, got {safe_type_name(name)}")
+    cleaned = _plain(name).strip()
     if not cleaned:
         raise ValueError("person name must not be empty or blank")
     if len(cleaned) > MAX_PERSON_NAME_CHARS:
         raise ValueError(f"person name exceeds {MAX_PERSON_NAME_CHARS} characters")
     if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+           or (ch != " " and unicodedata.category(ch) == "Zs")
            for ch in cleaned):
+        # Non-ASCII Zs (NBSP, U+1680 Ogham space, ...) renders as the
+        # plain space: "Ada\u1680Lovelace" was stored beside
+        # "Ada Lovelace" as a second spelling of one identity
+        # (probed 2026-12-17). _identity_key already folded it for
+        # tombstones; the stored form must not twin either.
         raise ValueError("person name must not contain control/format characters")
-    for token in cleaned.replace("-", " ").split():
-        # Identity is the name: a Cyrillic look-alike inside a Latin token
-        # would bypass the tombstone of the visually identical name.
-        # Separate tokens may legitimately use different scripts.
-        if (any("\u0400" <= ch <= "\u04ff" for ch in token)
-                and any(ch.isascii() and ch.isalpha() for ch in token)):
-            raise ValueError("person name must not mix Cyrillic and Latin in one token")
+    if any(_is_invisible(ch) for ch in cleaned) or not any(
+            (unicodedata.category(ch)[0] in "LN"
+             or unicodedata.category(ch) == "So")
+            and not _is_invisible(ch)
+            for ch in cleaned):
+        # Visible base is L/N/So only: "$"/"€" (Sc) attested a phantom
+        # person; "$100" and "☀" stay legal.
+        raise ValueError("person name must not contain invisible characters")
+    if has_mixed_latin_token(cleaned):
+        # Identity is the name: any non-Latin look-alike inside a Latin
+        # token (Greek/Cherokee/Coptic, not only Cyrillic) would bypass
+        # the tombstone of the visually identical name (probed
+        # 2026-12-16: Greek/Cherokee/Coptic "Ada" twins created beside
+        # the honest node). Separate tokens may use different scripts.
+        raise ValueError("person name must not mix Latin and non-Latin letters in one token")
     return cleaned
 
 
 def _identity_key(name: str) -> str:
-    """Canonical identity for tombstone/duplicate checks (lab scale scan)."""
-    return name.strip().casefold()
+    """Canonical identity for tombstone/duplicate checks (lab scale scan).
+
+    NFKC + invisible-drop + casefold + whitespace collapse, so visually
+    identical spellings share one identity: NFD ``cafe\\u0301`` vs NFC
+    ``café``, fullwidth ``Ａｄａ``, NBSP/double-space variants, and legacy
+    rows stored with an invisible suffix before clean_person_name refused
+    them. Erasing the honest spelling therefore also deletes its twins.
+    """
+    # Skeleton-fold visual twins too: erasing "Al"/"Bo" must tombstone
+    # "A1"/"B0" (l/1, O/0), and a legacy Greek/Cyrillic twin row must
+    # die with the honest spelling. Skeleton runs before and after
+    # NFKC (NFKC can both rewrite and produce twin glyphs).
+    folded = unicodedata.normalize("NFKC", skeleton_key(_plain(name)))
+    visible = "".join(ch for ch in folded if not _is_invisible(ch))
+    return " ".join(skeleton_key(visible).split())
+
+
+def _lookup_person_name(name: object) -> str:
+    """Cleaned spelling for lookup/erasure surfaces.
+
+    Writing a space-twin spelling is refused (clean_person_name), but
+    asking "was this erased?" or erasing by a respelled name must
+    still find the honest identity -- erasure is not evadable by
+    respelling the space (NBSP/Ogham variants folded here, then the
+    usual validation runs; the tombstone is stored in the folded,
+    honest spelling).
+    """
+    if isinstance(name, str) and str.__len__(name) <= MAX_PERSON_NAME_CHARS + 64:
+        name = "".join(
+            " " if ch != " " and unicodedata.category(ch) == "Zs" else ch
+            for ch in _plain(name))
+    return clean_person_name(name)
 
 
 def _clean_age(age: object) -> int:
     # bool is an int subclass; float 36.9 used to round to 37 and "36" to
     # coerce silently in the driver. Age is stored data: refuse, don't guess.
-    if isinstance(age, bool) or not isinstance(age, int):
-        raise ValueError(f"person age must be an integer, got {type(age).__name__}")
+    if type(age) is not int:
+        raise ValueError(f"person age must be an integer, got {safe_type_name(age)}")
     if not 0 <= age <= MAX_PERSON_AGE:
         raise ValueError(f"person age must be within 0..{MAX_PERSON_AGE}")
     return age
@@ -149,10 +238,22 @@ class LadybugAdapter:
         """
         if not isinstance(disposable, bool):
             raise ValueError("disposable must be a boolean")
+        if isinstance(path, str):
+            path = _plain(path)
         if not isinstance(path, (str, Path)) or not str(path).strip():
             raise ValueError("database path must be a non-empty string or Path")
         if any(unicodedata.category(ch) == "Cs" for ch in str(path)):
             raise ValueError("database path must not contain lone surrogates")
+        if any(_is_invisible(ch)
+               or unicodedata.category(ch) == "Cc"
+               or (ch != " " and unicodedata.category(ch) == "Zs")
+               for ch in str(path)):
+            # "graph\u2800.db" is a second database rendering as the
+            # honest one; erasures/tombstones there never meet. Same
+            # for "graph\u1680.db" (Ogham space, NFKC-stable), and a
+            # newline in the path forges log lines (probed 2026-12-17).
+            # A plain ASCII space in the path stays legal.
+            raise ValueError("database path must not contain invisible characters")
         self.path = Path(path)
         self.disposable = disposable
         self._owns_file = False
@@ -254,28 +355,52 @@ class LadybugAdapter:
         return self.conn.execute(query, parameters=parameters)
 
     @staticmethod
-    def _validate_query(query: object, parameters: object) -> None:
-        if not isinstance(query, str) or not query.strip():
+    def _validate_query(
+        query: object, parameters: object
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Validate and return plain copies the driver will actually see.
+
+        A str/dict subclass can lie in strip()/len()/items(), so validation
+        over the caller's object could attest different text than the
+        driver binds; rebuild query and parameters from storage first.
+        """
+        if not isinstance(query, str):
             raise ValueError("query must be a non-empty string")
-        if len(query) > 100_000 or any(
-            unicodedata.category(ch) == "Cs" for ch in query
+        plain_query = _plain(query)
+        if not plain_query.strip():
+            raise ValueError("query must be a non-empty string")
+        if len(plain_query) > 100_000 or any(
+            unicodedata.category(ch) == "Cs" for ch in plain_query
         ):
             raise ValueError("query is too long or contains lone surrogates")
-        if parameters is not None:
-            if not isinstance(parameters, dict):
-                raise ValueError("parameters must be a dict or None")
-            if len(parameters) > 1000:
-                raise ValueError("too many parameters")
-            for key, value in parameters.items():
-                if not isinstance(key, str) or not key.strip() or len(key) > 200 or any(
-                    unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
-                    for ch in key
-                ):
-                    raise ValueError("parameter names must be clean short strings")
-                if isinstance(value, str) and any(
-                    unicodedata.category(ch) == "Cs" for ch in value
-                ):
-                    raise ValueError("parameter values must not contain lone surrogates")
+        if parameters is None:
+            return plain_query, None
+        if not isinstance(parameters, dict):
+            raise ValueError("parameters must be a dict or None")
+        pairs = list(dict.items(parameters))
+        if len(pairs) > 1000:
+            raise ValueError("too many parameters")
+        plain_parameters: dict[str, Any] = {}
+        for key, value in pairs:
+            if not isinstance(key, str):
+                raise ValueError("parameter names must be clean short strings")
+            plain_key = _plain(key)
+            if (not plain_key.strip() or len(plain_key) > 200
+                    or any(unicodedata.category(ch)
+                           in ("Cc", "Cf", "Cs", "Zl", "Zp")
+                           or _is_invisible(ch) for ch in plain_key)
+                    or not any(unicodedata.category(ch)[0] in "LN"
+                               for ch in plain_key)):
+                raise ValueError("parameter names must be clean short strings")
+            if plain_key in plain_parameters:
+                raise ValueError("duplicate parameter name")
+            if isinstance(value, str):
+                value = _plain(value)
+                if any(unicodedata.category(ch) == "Cs" for ch in value):
+                    raise ValueError(
+                        "parameter values must not contain lone surrogates")
+            plain_parameters[plain_key] = value
+        return plain_query, plain_parameters
 
     def execute(self, query: str, parameters: dict[str, Any] | None = None) -> Any:
         """Read-only Cypher. Write/DDL/transaction-control keywords are
@@ -283,7 +408,7 @@ class LadybugAdapter:
         cannot resurrect an erased node or drop its tombstone (AB/AD).
         Use ``create_person`` / ``erase_person`` for guarded lab writes.
         """
-        self._validate_query(query, parameters)
+        query, parameters = self._validate_query(query, parameters)
         keyword = _raw_write_keyword(query)
         if keyword is not None:
             raise UnsafeRawWriteError(
@@ -298,7 +423,7 @@ class LadybugAdapter:
         the tombstone guard. For test seeding/fixtures only; never for
         erasure-sensitive or user-data writes.
         """
-        self._validate_query(query, parameters)
+        query, parameters = self._validate_query(query, parameters)
         return self._execute_raw(query, parameters=parameters)
 
     def _create_tables(self, queries: tuple[str, ...]) -> None:
@@ -352,7 +477,7 @@ class LadybugAdapter:
         Identity is stripped + case-folded, so legacy exact-case tombstones
         and new canonical ones both match any spelling variant.
         """
-        key = _identity_key(clean_person_name(name))
+        key = _identity_key(_lookup_person_name(name))
         return self._guarded(lambda: self._tombstoned_key(key))
 
     def create_person(self, name: str, age: int) -> None:
@@ -388,7 +513,7 @@ class LadybugAdapter:
         erasing an absent or already-tombstoned name keeps a single
         tombstone and does not raise.
         """
-        cleaned = clean_person_name(name)
+        cleaned = _lookup_person_name(name)
         key = _identity_key(cleaned)
 
         def _erase() -> None:

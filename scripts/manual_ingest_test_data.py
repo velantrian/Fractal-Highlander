@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _diagnostics import inert, owner_id  # noqa: E402
+from _diagnostics import inert, owner_id, safe_type_name  # noqa: E402
 
 TEST_DATA = [
     ("knowledge", "company_profile", "Лена — дизайнер с опытом создания контент-стратегий."),
@@ -54,5 +54,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except Exception as exc:  # noqa: BLE001 - no traceback: may embed credentials
-        print(f"Error: {type(exc).__name__}", file=sys.stderr)
+        print(f"Error: {safe_type_name(exc)}", file=sys.stderr)
         raise SystemExit(1) from None

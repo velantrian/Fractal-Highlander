@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from itertools import islice
 from hashlib import sha256
 import json
 import math
 import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 from core.config import get_config
-from .models import ExperienceIngestRequest
+from core.driver_bounds import bounded_await
+from core.text_utils import (
+    IDENTIFIER_SEPARATOR_LOOKALIKES,
+    is_mixed_script_identifier,
+    MC_VIRAMA_GLYPHS,
+    safe_type_name,
+)
+from .models import ExperienceIngestRequest, _tag_identity_key
 from .redaction import redact_text, redact_value
 
 
@@ -35,7 +44,43 @@ _MAX_RAW_TEXT = 262_144
 _MAX_CHILD_SCAN = 10_000
 _STATUSES = ("success", "failure", "partial", "timeout", "aborted")
 _PROVENANCE_STATES = ("unknown", "partial", "complete")
-_INVISIBLE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
+_INVISIBLE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp", "Cn", "Co")
+# Blank glyphs render as nothing but are not Cf (braille blank, Hangul
+# fillers, object replacement): same set the models refuse, re-checked
+# here because model_construct bypasses them and the writer is the last
+# boundary before durable graph writes.
+# Egyptian full/half blank (U+13441/U+13442, Lo) and musical null
+# notehead (U+1D159, So) included: a blank alone attested a project and
+# "shell"+blank hashed as a parallel context in _norm.
+_BLANK_GLYPHS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159")
+# Invisible format-Mn (same set as core/types): Mongolian FVS, Egyptian
+# mirror/damaged modifiers, Khitan filler. Category Mn, so the Cc/Cf
+# refusal missed them; twins were refused only incidentally by the
+# mixed-script check, which is a heuristic, not this guarantee.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+# Mc viramas render as nothing after a base letter: "proj" + U+A9C0
+# minted an invisible twin Project/Repo/File past the blank-glyph
+# refusal (same nine the models refuse; visible Mc vowel signs such
+# as Devanagari stay legitimate). The writer lagged the models here,
+# so model_construct bypassed the refusal entirely.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+_DRIVER_TIMEOUT_S = 180.0
+
+
+def _has_visible_base(value: str) -> bool:
+    # Letter/digit/other-symbol only: "..."/"$" attested a phantom
+    # project/repo/tag no reader can name (same rule as the models).
+    return any(
+        ch not in _BLANK_GLYPHS
+        and (
+            unicodedata.category(ch)[0] in "LN"
+            or unicodedata.category(ch) == "So"
+        )
+        for ch in value
+    )
 
 
 def _plain_str(value, field: str, max_raw: int = _MAX_RAW_TEXT) -> str:
@@ -54,6 +99,32 @@ def _checked_choice(value, allowed: tuple[str, ...], field: str) -> str:
     if plain not in allowed:
         raise ValueError(f"{field} must be one of {allowed}")
     return plain
+
+
+def _refuse_invisible(value: str, field: str, *, identifier: bool = False) -> str:
+    previous = ""
+    for ch in value:
+        category = unicodedata.category(ch)
+        if (
+            category in _INVISIBLE_CATEGORIES or category == "Me"
+            or ch in _BLANK_GLYPHS or ch in _MC_VIRAMAS or ch in _FORMAT_MN
+            # Variation selector after a letter/digit is an invisible
+            # twin suffix; after a symbol it is emoji presentation.
+            or (
+                ("\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef")
+                and previous
+                and unicodedata.category(previous)[0] in "LN"
+            )
+        ):
+            raise ValueError(f"{field} must not contain control or invisible characters")
+        if identifier and category == "Zs" and ch != " ":
+            raise ValueError(f"{field} must not contain control or invisible characters")
+        previous = ch
+    # L/N/So only: bare "$"/"€"/"+" (Sc/Sm) attested a phantom
+    # run/tool identity no reader can name ("$100"/"☀" kept).
+    if identifier and value and not _has_visible_base(value):
+        raise ValueError(f"{field} must contain a visible character")
+    return value
 
 
 def _snapshot_list(values, field: str, max_scan: int = _MAX_CHILD_SCAN) -> list:
@@ -75,13 +146,29 @@ def _snapshot_list(values, field: str, max_scan: int = _MAX_CHILD_SCAN) -> list:
 
 
 def _norm(value: str) -> str:
-    return " ".join((value or "").strip().lower().split())
+    # NFC first: an NFD spelling is the same context/tool as its NFC twin,
+    # not a parallel partition. Invisible/blank glyphs are dropped so a
+    # twin hashes as the honest spelling instead of minting a new context.
+    # __bool__-lying str subclass must not hash as the empty context.
+    text = unicodedata.normalize("NFC", value if isinstance(value, str) else "")
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
+        and unicodedata.category(ch) != "Me"
+        and ch not in _BLANK_GLYPHS
+        and ch not in _MC_VIRAMAS
+        and ch not in _FORMAT_MN
+        and not ("\ufe00" <= ch <= "\ufe0f"
+                 or "\U000e0100" <= ch <= "\U000e01ef")
+    )
+    return " ".join(text.strip().lower().split())
 
 
 def _truncate(text: str | None, limit: int = 4000) -> str | None:
-    if not text:
+    if text is None:
         return None
-    cleaned = text.strip()
+    # Plain rebuild: __bool__/strip hooks must not erase stored text.
+    cleaned = _plain_str(text, "text").strip()
     if not cleaned:
         return None
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "..."
@@ -95,14 +182,46 @@ def _safe_text(text: str | None, limit: int) -> str | None:
     return _truncate(redact_text(_plain_str(text, "text")), limit)
 
 
-def _clean_optional(value: str | None, limit: int = 512) -> str | None:
+def _clean_optional(
+    value: str | None, limit: int = 512, *, identifier: bool = False
+) -> str | None:
     """Redact + bound a scalar identity field before persistence or hashing.
 
     Goal/project/repo/tool names used to be stored verbatim, so a secret
     embedded in any of them (``API_KEY=...`` in a goal, a tokenised repo
     URL) landed in the graph in plaintext.
     """
-    return _safe_text(value, limit)
+    cleaned = _safe_text(value, limit)
+    if cleaned is None:
+        return None
+    # Identity-shaped fields (project/repo/tool/trace/provider/...):
+    # NFC so NFD is the same node, invisible/blank refused so a twin
+    # cannot MERGE beside the honest spelling (models refuse these;
+    # model_construct bypasses them).
+    cleaned = _refuse_invisible(
+        unicodedata.normalize("NFC", cleaned), "identity field"
+    )
+    # Non-blank but no visible base ("...", "$", combining-only)
+    # attests a phantom identity the reader cannot inspect.
+    if not _has_visible_base(cleaned):
+        raise ValueError("identity field must contain a visible character")
+    # Identifier fields (tool/branch/commit/framework/trace/provenance
+    # ids) mirror the models' _clean_identifier: a Cyrillic look-alike
+    # inside "shеll" minted a parallel tool/branch twin beside the
+    # honest spelling under model_construct. Human-readable names
+    # (project/repo) stay free, as in the models.
+    if identifier and is_mixed_script_identifier(cleaned):
+        raise ValueError("identity field must not mix confusable scripts")
+    # Separator twins (central registry), identifier fields only:
+    # "velan\u2034x" beside honest "velan'''x" persisted as a parallel
+    # tool/trace identity under model_construct while every
+    # registry-consuming guard refuses it (probed 2026-12-16).
+    # Human-readable names (project/repo) keep typographic text.
+    if identifier and any(
+            ch in IDENTIFIER_SEPARATOR_LOOKALIKES for ch in cleaned):
+        raise ValueError(
+            "identity field must not contain separator look-alikes")
+    return cleaned
 
 
 def _canonical_string_list(values) -> list[str]:
@@ -110,22 +229,60 @@ def _canonical_string_list(values) -> list[str]:
     # the envelope builder, and str(value) coerced arbitrary objects
     # through their __str__ into persisted tags.
     cleaned = set()
+    seen_keys: dict[str, str] = {}
     for value in _snapshot_list(values, "tags", max_scan=256):
         if not isinstance(value, str):
             raise TypeError("tags must be strings")
         item = _safe_text(value, 256)
         if item:
+            # Capability/permission tags are provenance identities:
+            # NFC twin is the same tag, invisible/phantom tag refused
+            # (models clean these; model_construct bypasses them).
+            item = _refuse_invisible(
+                unicodedata.normalize("NFC", item), "tags")
+            if not _has_visible_base(item):
+                raise ValueError("tags must contain a visible character")
+            if is_mixed_script_identifier(item):
+                raise ValueError("tags must not mix confusable scripts")
+            # Separator twins (central registry), mirroring the
+            # models' _clean_identifier: "read\u2034only" alone was
+            # refused by the model but persisted here under
+            # model_construct as a parallel permission identity.
+            if any(ch in IDENTIFIER_SEPARATOR_LOOKALIKES for ch in item):
+                raise ValueError(
+                    "tags must not contain separator look-alikes")
+            # Exact repeat dedupes; a differently-spelled visual twin
+            # ("she11" beside "shell", "Shell"/"shell", Nd/box
+            # respellings) is refused instead of attesting a second
+            # capability/permission in the provenance envelope.
+            if item not in cleaned:
+                key = _tag_identity_key(item)
+                if key in seen_keys:
+                    raise ValueError(
+                        "tags must not contain visual-twin tags")
+                seen_keys[key] = item
             cleaned.add(item)
-    return sorted(cleaned)[:64]
+    # Past the model cap the tail was silently dropped from the
+    # envelope: attested capabilities were not the recorded ones.
+    # Fail closed like the model (max_length=64) instead.
+    if len(cleaned) > 64:
+        raise ValueError("tags must have at most 64 entries")
+    return sorted(cleaned)
 
 
 def _canonical_json(value) -> str:
+    # allow_nan=False (probe 2026-12-17): bare dumps emitted NaN/Infinity
+    # tokens that are not JSON and that this project's own strict parsers
+    # refuse on readback, yet _json_digest attested them. Redaction maps
+    # non-finite floats to None upstream; the emitter itself must still
+    # fail closed instead of minting invalid JSON for any future caller.
     return json.dumps(
         value,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
         default=str,
+        allow_nan=False,
     )
 
 
@@ -162,6 +319,19 @@ def _hashable_stack_value(value):
     return _norm(str(value))
 
 
+def _plain_stack(stack) -> dict:
+    """Bounded base-class snapshot of the stack mapping.
+
+    A dict subclass with lying items() invented stack entries for the
+    context hash over empty storage; scanning a hostile mapping whole
+    before the 256-entry cap was an unbounded copy. First 4096 stored
+    pairs only; downstream caps/sorts unchanged for honest stacks.
+    """
+    if not isinstance(stack, dict):
+        return {}
+    return dict(islice(dict.items(stack), 4096))
+
+
 def compute_context_hash(req: ExperienceIngestRequest) -> str:
     """Hash the experience context (repo/project/task/stack), v3 encoding.
 
@@ -173,7 +343,13 @@ def compute_context_hash(req: ExperienceIngestRequest) -> str:
     again after re-ingest, and retrieval by a freshly computed hash will
     not see them until then.
     """
-    stack = redact_value(req.stack) if req.stack else {}
+    # Past the model cap (256 entries) the hash silently covered only
+    # the first-inserted 256 while ingest stored the first-sorted 256:
+    # the same context hashed differently by insertion order and the
+    # attested hash did not describe the stored stack. Fail closed.
+    if isinstance(req.stack, dict) and dict.__len__(req.stack) > MAX_STACK_ENTRIES:
+        raise ValueError("stack must have at most 256 entries")
+    stack = redact_value(_plain_stack(req.stack)) if isinstance(req.stack, dict) else {}
     if not isinstance(stack, dict):
         stack = {}
     # v3: stack is a sorted list of [norm_key, value] pairs, not a dict.
@@ -187,9 +363,9 @@ def compute_context_hash(req: ExperienceIngestRequest) -> str:
     pairs.sort(key=lambda pair: (pair[0], _canonical_json(pair[1])))
     payload = {
         "v": 3,
-        "repo": _norm(redact_text(_plain_str(req.repo, "repo")) or "") if req.repo else "",
-        "project": _norm(redact_text(_plain_str(req.project, "project")) or "") if req.project else "",
-        "task_type": _norm(redact_text(_plain_str(req.task_type, "task_type")) or "") if req.task_type else "",
+        "repo": _norm(redact_text(_plain_str(req.repo, "repo")) or "") if req.repo is not None else "",
+        "project": _norm(redact_text(_plain_str(req.project, "project")) or "") if req.project is not None else "",
+        "task_type": _norm(redact_text(_plain_str(req.task_type, "task_type")) or "") if req.task_type is not None else "",
         "stack": pairs,
     }
     return _json_digest(payload)
@@ -225,7 +401,7 @@ def canonical_tool_args(args: dict | None) -> tuple[str | None, str | None]:
     if args is None:
         return None, None
     safe_args = _redact_value(args)
-    encoded = json.dumps(safe_args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    encoded = json.dumps(safe_args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     digest = sha256(_utf8(encoded, "tool args")).hexdigest()
     if len(encoded) > MAX_ARGS_JSON_CHARS:
         marker = json.dumps(
@@ -260,7 +436,7 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
         tool_entries.append(
             {
                 "index": index,
-                "tool": _clean_optional(call.tool),
+                "tool": _clean_optional(call.tool, identifier=True),
                 # Version/state are Literal fields in the model; stored
                 # verbatim they carried secrets/control chars into the
                 # provenance JSON under model_construct. Re-check here.
@@ -283,15 +459,15 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                     else "unknown"
                 ),
                 "canonical_tool_id": (
-                    _clean_optional(tool_provenance.canonical_tool_id)
+                    _clean_optional(tool_provenance.canonical_tool_id, identifier=True)
                     if tool_provenance
                     else None
                 ),
                 "tool_version": (
-                    _clean_optional(tool_provenance.tool_version) if tool_provenance else None
+                    _clean_optional(tool_provenance.tool_version, identifier=True) if tool_provenance else None
                 ),
                 "tool_schema_digest": (
-                    _clean_optional(tool_provenance.tool_schema_digest)
+                    _clean_optional(tool_provenance.tool_schema_digest, identifier=True)
                     if tool_provenance
                     else None
                 ),
@@ -302,10 +478,10 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
                     tool_provenance.permission_scope if tool_provenance else []
                 ),
                 "trace_id": (
-                    _clean_optional(tool_provenance.trace_id) if tool_provenance else None
+                    _clean_optional(tool_provenance.trace_id, identifier=True) if tool_provenance else None
                 ),
                 "parent_span_id": (
-                    _clean_optional(tool_provenance.parent_span_id)
+                    _clean_optional(tool_provenance.parent_span_id, identifier=True)
                     if tool_provenance
                     else None
                 ),
@@ -314,7 +490,19 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
             }
         )
 
-    return {
+    # "complete" attesting fields that are all absent recorded
+    # nothing (models refuse it; model_construct bypassed them).
+    for entry in tool_entries:
+        if entry["provenance_state"] == "complete":
+            missing = [name for name in (
+                "canonical_tool_id", "tool_version", "tool_schema_digest")
+                if entry[name] is None]
+            if missing:
+                raise ValueError(
+                    "complete tool provenance requires "
+                    + ", ".join(missing))
+
+    envelope = {
         "version": (
             _checked_choice(
                 run_provenance.version,
@@ -333,29 +521,37 @@ def build_experience_provenance_envelope(req: ExperienceIngestRequest) -> dict:
             if run_provenance
             else "unknown"
         ),
-        "provider": _clean_optional(run_provenance.provider) if run_provenance else None,
-        "model": _clean_optional(run_provenance.model) if run_provenance else None,
-        "runtime_id": _clean_optional(run_provenance.runtime_id) if run_provenance else None,
-        "os_name": _clean_optional(run_provenance.os_name) if run_provenance else None,
+        "provider": _clean_optional(run_provenance.provider, identifier=True) if run_provenance else None,
+        "model": _clean_optional(run_provenance.model, identifier=True) if run_provenance else None,
+        "runtime_id": _clean_optional(run_provenance.runtime_id, identifier=True) if run_provenance else None,
+        "os_name": _clean_optional(run_provenance.os_name, identifier=True) if run_provenance else None,
         "environment_id": (
-            _clean_optional(run_provenance.environment_id) if run_provenance else None
+            _clean_optional(run_provenance.environment_id, identifier=True) if run_provenance else None
         ),
         "capability_profile_hash": (
-            _clean_optional(run_provenance.capability_profile_hash)
+            _clean_optional(run_provenance.capability_profile_hash, identifier=True)
             if run_provenance
             else None
         ),
-        "trace_id": _clean_optional(run_provenance.trace_id) if run_provenance else None,
+        "trace_id": _clean_optional(run_provenance.trace_id, identifier=True) if run_provenance else None,
         "parent_span_id": (
-            _clean_optional(run_provenance.parent_span_id) if run_provenance else None
+            _clean_optional(run_provenance.parent_span_id, identifier=True) if run_provenance else None
         ),
         "repo": _clean_optional(req.repo, 2048),
-        "branch": _clean_optional(req.branch),
-        "commit": _clean_optional(req.commit),
+        "branch": _clean_optional(req.branch, identifier=True),
+        "commit": _clean_optional(req.commit, identifier=True),
         "tool_calls": tool_entries,
         "tool_calls_truncated": max(0, len(all_tool_calls) - MAX_TOOL_CALLS),
         "authoritative": False,
     }
+    if envelope["provenance_state"] == "complete":
+        missing = [name for name in (
+            "provider", "model", "runtime_id", "environment_id")
+            if envelope[name] is None]
+        if missing:
+            raise ValueError(
+                "complete provenance requires " + ", ".join(missing))
+    return envelope
 
 
 def provenance_envelope_digest(req: ExperienceIngestRequest) -> str:
@@ -365,8 +561,15 @@ def provenance_envelope_digest(req: ExperienceIngestRequest) -> str:
 def _aware(value: datetime | None) -> datetime | None:
     if value is None:
         return None
-    if not isinstance(value, datetime):
-        raise TypeError(f"expected datetime or None, got {type(value).__name__}")
+    # Exact type + standard tz only (models enforce the tz half;
+    # model_construct bypassed both): a datetime subclass or foreign
+    # tzinfo can lie in isoformat()/utcoffset() and forge the stored
+    # ordering the run is later retrieved by.
+    if type(value) is not datetime:
+        raise TypeError(f"expected datetime or None, got {safe_type_name(value)}")
+    if value.tzinfo is not None and type(value.tzinfo) not in (
+            timezone, ZoneInfo):
+        raise ValueError("timestamps must use a standard timezone")
     # A naive timestamp was stored without an offset, making ordering against
     # aware rows meaningless. Treat naive as UTC, as the model validator does.
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
@@ -415,9 +618,13 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     # Identity is never silently rewritten: truncation collided distinct
     # run_ids sharing a 200-char prefix (one replaced the other), and
     # control/secret material rode into the uuid and logs verbatim.
-    run_uuid = _plain_str(req.run_id, "run_id", max_raw=200).strip() if req.run_id else ""
-    if any(unicodedata.category(ch) in _INVISIBLE_CATEGORIES for ch in run_uuid):
-        raise ValueError("run_id must not contain control or invisible characters")
+    run_uuid = _plain_str(req.run_id, "run_id", max_raw=200).strip() if req.run_id is not None else ""
+    # NFC: NFD run_id is the same run as its NFC twin (model normalises;
+    # model_construct does not), never a parallel TaskRun partition.
+    run_uuid = unicodedata.normalize("NFC", run_uuid)
+    _refuse_invisible(run_uuid, "run_id", identifier=True)
+    if run_uuid and is_mixed_script_identifier(run_uuid):
+        raise ValueError("run_id must not mix confusable scripts")
     if run_uuid and redact_text(run_uuid) != run_uuid:
         raise ValueError("run_id must not contain secret material")
     run_uuid = run_uuid or str(uuid4())
@@ -446,6 +653,15 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     seen_files: set[str] = set()
     for raw_path in all_files:
         path = _safe_text(raw_path, 4096)
+        if path:
+            # File path is a MERGE identity: NFC twin is the same file,
+            # invisible/blank twin must not mint a parallel File node.
+            path = _refuse_invisible(
+                unicodedata.normalize("NFC", path), "affected_files"
+            )
+            if not _has_visible_base(path):
+                raise ValueError(
+                    "affected_files must contain a visible character")
         if path and path not in seen_files:
             seen_files.add(path)
             affected_files.append(path)
@@ -458,14 +674,14 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         "errors": max(0, len(all_errors) - len(errors)),
     }
 
-    task_type = _clean_optional(req.task_type, 200) or "generic"
+    task_type = _clean_optional(req.task_type, 200, identifier=True) or "generic"
     project = _clean_optional(req.project, 2048)
     repo = _clean_optional(req.repo, 2048)
     context_hash = compute_context_hash(req)
     tool_chain = _tool_chain(tool_calls)
     tool_chain_hash = _json_digest(tool_chain) if tool_chain else None
 
-    stack = redact_value(req.stack) if req.stack else {}
+    stack = redact_value(_plain_stack(req.stack)) if isinstance(req.stack, dict) else {}
     if not isinstance(stack, dict):
         stack = {}
     stack_items = sorted(stack.items(), key=lambda item: str(item[0]))[:MAX_STACK_ENTRIES]
@@ -477,7 +693,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         if clean_key not in bounded_stack:
             bounded_stack[clean_key] = value
     # Fail closed on non-JSON stack values before any durable write.
-    stack_json = json.dumps(bounded_stack, ensure_ascii=False, sort_keys=True)
+    stack_json = json.dumps(bounded_stack, ensure_ascii=False, sort_keys=True, allow_nan=False)
     _utf8(stack_json, "stack")
     if len(stack_json) > MAX_ARGS_JSON_CHARS:
         stack_json = json.dumps(
@@ -490,7 +706,11 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         # stack_kv is line-shaped search/log material: a key or value
         # carrying newline/NUL/ESC or "=" forged extra kv entries.
         return "".join(
-            "_" if ch == "=" or unicodedata.category(ch) in _INVISIBLE_CATEGORIES else ch
+            "_" if ch == "=" or ch in _BLANK_GLYPHS or ch in _MC_VIRAMAS or ch in _FORMAT_MN
+            or unicodedata.category(ch) in _INVISIBLE_CATEGORIES
+            or unicodedata.category(ch) == "Me"
+            or "\ufe00" <= ch <= "\ufe0f"
+            or "\U000e0100" <= ch <= "\U000e01ef" else ch
             for ch in text
         )
 
@@ -510,19 +730,47 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     # Validate child numbers before the first durable write, so a malformed
     # child (e.g. via model_construct) cannot leave a half-written run.
     for call in tool_calls:
+        if _clean_optional(call.tool, identifier=True) is None:
+            raise ValueError("tool must not be blank")
         _checked_int(call.exit_code, "exit_code", minimum=-2_147_483_648, maximum=2_147_483_647)
         _checked_int(call.duration_ms, "duration_ms", minimum=0, maximum=315_576_000_000)
     for test_run in test_runs:
+        _clean_optional(test_run.framework, identifier=True)  # refuse invisible before writes
+        # A verdict for an empty command attests a test run nobody
+        # can identify (model refuses; model_construct bypassed it),
+        # and a non-bool verdict was silently stored as None.
+        if test_run.passed is not None and type(test_run.passed) is not bool:
+            raise ValueError("passed must be a boolean")
+        command_text = _safe_text(test_run.command, 4000)
+        if test_run.passed is not None and (
+                command_text is None
+                or not _has_visible_base(command_text)):
+            raise ValueError(
+                "test run with a passed verdict requires a command")
         _checked_int(test_run.duration_ms, "duration_ms", minimum=0, maximum=315_576_000_000)
     for error in errors:
+        _clean_optional(error.error_type, identifier=True)  # refuse invisible before writes
         _checked_int(error.line, "line", minimum=0, maximum=2_147_483_647)
 
     driver = graphiti.driver
 
+    async def _execute(query, **kwargs):
+        # A hung driver hung ingest forever; bound every query.
+        # bounded_await (2026-12-16 probe): the previous shield +
+        # wait_for already discarded late replies, but a driver-raised
+        # TimeoutError leaked its raw message masquerading as budget
+        # expiry, a self-cancel masqueraded as outer cancellation, and
+        # a Future subclass from execute_query kept its forged
+        # cancel/callback surface. Only a real expiry is TimeoutError;
+        # the abandoned reply is never attested (a timed-out write is
+        # unknown, reconcile by re-read).
+        return await bounded_await(
+            driver.execute_query(query, **kwargs), _DRIVER_TIMEOUT_S)
+
     # Erasure guard: a soft-erased TaskRun keeps deleted=true (re-ingest used
     # to refill its content invisibly) and a hard-erased one leaves a
     # FractalErasure tombstone (re-ingest used to recreate the node).
-    guard = await driver.execute_query(
+    guard = await _execute(
         """
         OPTIONAL MATCH (tr:TaskRun {uuid:$uuid})
         OPTIONAL MATCH (t:FractalErasure {target_uuid:$uuid})
@@ -532,15 +780,30 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         """,
         uuid=run_uuid,
     )
-    records = getattr(guard, "records", None) or []
-    if records:
-        row = records[0]
-        if row["deleted"] or row["quarantined"] or row["tombstoned"]:
+    records = getattr(guard, "records", None)
+    # Base-class reads: a list/dict subclass lying in __getitem__ hid a
+    # deleted/quarantined/tombstoned row and resurrected the run.
+    # Base-class __len__ too: a lying __len__ returning 0 (or raising)
+    # hid the erased row above the base-class __getitem__ guard.
+    if isinstance(records, (list, tuple)) and (
+        list.__len__(records) if isinstance(records, list)
+        else tuple.__len__(records)
+    ) > 0:
+        row = (list.__getitem__ if isinstance(records, list)
+               else tuple.__getitem__)(records, 0)
+        def _flag(name):
+            if isinstance(row, dict):
+                return dict.get(row, name)
+            try:
+                return row[name]
+            except Exception:
+                return None
+        if _flag("deleted") or _flag("quarantined") or _flag("tombstoned"):
             raise ValueError(
                 "run_id was erased or quarantined; refusing to resurrect it"
             )
 
-    await driver.execute_query(
+    await _execute(
         """
         MERGE (tr:TaskRun {uuid:$uuid})
         ON CREATE SET tr.created_at=$now
@@ -583,15 +846,15 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         goal=_safe_text(req.goal, 4000),
         project=project,
         repo=repo,
-        branch=_clean_optional(req.branch),
-        commit=_clean_optional(req.commit),
+        branch=_clean_optional(req.branch, identifier=True),
+        commit=_clean_optional(req.commit, identifier=True),
         stack_json=stack_json,
         stack_kv=stack_kv,
         affected_files=affected_files,
         started_at=started.isoformat(),
         ended_at=ended.isoformat(),
         status=status,
-        error_type=_clean_optional(req.error_type),
+        error_type=_clean_optional(req.error_type, identifier=True),
         quality_score=quality_score,
         duration_ms=duration_ms,
         context_hash=context_hash,
@@ -612,7 +875,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     )
 
     if project:
-        await driver.execute_query(
+        await _execute(
             """
             MERGE (p:Project {name:$name})
             ON CREATE SET p.created_at=$now
@@ -628,7 +891,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         )
 
     if repo:
-        await driver.execute_query(
+        await _execute(
             """
             MERGE (r:Repo {name:$name})
             ON CREATE SET r.created_at=$now
@@ -644,7 +907,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         )
 
     if affected_files:
-        await driver.execute_query(
+        await _execute(
             """
             MATCH (tr:TaskRun {uuid:$uuid})
             UNWIND $rows AS row
@@ -665,7 +928,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         tool_rows.append({
             "uuid": _child_uuid(run_uuid, "tool", index),
             "index": index,
-            "tool": _clean_optional(call.tool) or "unknown",
+            "tool": _clean_optional(call.tool, identifier=True) or "unknown",
             "command": _safe_text(call.command, 4000),
             "args_json": args_json,
             "exit_code": _checked_int(call.exit_code, "exit_code", minimum=-2_147_483_648, maximum=2_147_483_647),
@@ -684,7 +947,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
             "parent_span_id": tool_entry["parent_span_id"],
         })
     if tool_rows:
-        await driver.execute_query(
+        await _execute(
             """
             MATCH (tr:TaskRun {uuid:$uuid})
             UNWIND $rows AS row
@@ -715,14 +978,14 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     test_rows = [{
         "uuid": _child_uuid(run_uuid, "test", index),
         "index": index,
-        "framework": _clean_optional(test_run.framework),
+        "framework": _clean_optional(test_run.framework, identifier=True),
         "command": _safe_text(test_run.command, 4000),
         "passed": test_run.passed if isinstance(test_run.passed, bool) else None,
         "duration_ms": _checked_int(test_run.duration_ms, "duration_ms", minimum=0, maximum=315_576_000_000),
         "summary": _safe_text(test_run.summary, 2000),
     } for index, test_run in enumerate(test_runs)]
     if test_rows:
-        await driver.execute_query(
+        await _execute(
             """
             MATCH (tr:TaskRun {uuid:$uuid})
             UNWIND $rows AS row
@@ -742,14 +1005,14 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
     error_rows = [{
         "uuid": _child_uuid(run_uuid, "error", index),
         "index": index,
-        "error_type": _clean_optional(error.error_type) or "unknown",
+        "error_type": _clean_optional(error.error_type, identifier=True) or "unknown",
         "message": _safe_text(error.message, 2000),
         "stack": _safe_text(error.stack, 8000),
         "file": _safe_text(error.file, 4096),
         "line": _checked_int(error.line, "line", minimum=0, maximum=2_147_483_647),
     } for index, error in enumerate(errors)]
     if error_rows:
-        await driver.execute_query(
+        await _execute(
             """
             MATCH (tr:TaskRun {uuid:$uuid})
             UNWIND $rows AS row
@@ -774,7 +1037,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         + [row["uuid"] for row in test_rows]
         + [row["uuid"] for row in error_rows]
     )
-    await driver.execute_query(
+    await _execute(
         """
         MATCH (tr:TaskRun {uuid:$uuid})-[:HAS_TOOLCALL|HAS_TESTRUN|FAILED_WITH]->(child)
         WHERE NOT child.uuid IN $keep
@@ -783,7 +1046,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         uuid=run_uuid,
         keep=keep_child_uuids,
     )
-    await driver.execute_query(
+    await _execute(
         """
         MATCH (tr:TaskRun {uuid:$uuid})-[r:AFFECTED_FILE]->(f:File)
         WHERE NOT f.path IN $keep
@@ -792,7 +1055,7 @@ async def ingest_experience(graphiti, req: ExperienceIngestRequest) -> dict:
         uuid=run_uuid,
         keep=affected_files,
     )
-    await driver.execute_query(
+    await _execute(
         """
         MATCH (tr:TaskRun {uuid:$uuid})-[r:IN_PROJECT|IN_REPO]->(n)
         WHERE NOT ((type(r) = 'IN_PROJECT' AND n.name = $project)

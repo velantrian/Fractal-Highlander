@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,9 +26,49 @@ _UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f"
 
 
 def _cap(value, field: str, ceiling: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= ceiling:
+    # Exact plain int: an int subclass overriding __le__/__ge__ attested
+    # 10**9 as within the ceiling, defeating every bounded scan below
+    # (endless driver iterator + evil cap = hang / memory blow-up).
+    if type(value) is not int or not 1 <= value <= ceiling:
         raise ValueError(f"{field} must be an int within 1..{ceiling}")
     return value
+
+
+# Blank glyphs with no visible identity (braille blank, Hangul fillers,
+# Khmer inherent, combining grapheme joiner, object replacement): a
+# diagnostic line made of them renders as empty yet is a distinct
+# stored identity.
+_BLANK = frozenset("\u2800\u303f\u3164\u115f\u1160\u17b4\u17b5\u034f\uffa0\ufffc\U00013441\U00013442\U0001d159")
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+# Mc viramas / musical stems render as nothing after a base letter,
+# unlike visible Mc vowel signs: "personal"+U+A9C0 minted a twin
+# report line and a twin env credential beside the honest spelling.
+from core.text_utils import MC_VIRAMA_GLYPHS, safe_type_name
+
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _is_invisible(char: str) -> bool:
+    # All Cf, not only the _UNSAFE ranges: tag characters
+    # (U+E0000..U+E007F) and interlinear annotation (U+FFF9..U+FFFB)
+    # slipped past the regex and minted report twins rendering as the
+    # honest label. Me enclosing marks and variation selectors
+    # (incl. Mongolian U+180B..U+180D) are likewise invisible identity.
+    if char in _BLANK or char in _MC_VIRAMAS or char in _FORMAT_MN:
+        return True
+    code = ord(char)
+    if (0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
+            or 0x180B <= code <= 0x180D):
+        return True
+    return unicodedata.category(char) in {"Co", "Cn", "Cf", "Me"}
+
+
+def _plain_str(value: str) -> str:
+    # Read stored characters through the base class: a str subclass
+    # overriding __len__/__getitem__ masked a forged line as "SAFE".
+    return str.__getitem__(value, slice(None))
 
 
 def inert(value, *, max_len: int = 200) -> str:
@@ -35,17 +76,38 @@ def inert(value, *, max_len: int = 200) -> str:
     max_len = _cap(max_len, "max_len", 10_000)
     if value is None:
         return "?"
-    if isinstance(value, bool) or isinstance(value, (int, float)):
-        if isinstance(value, float) and not math.isfinite(value):
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, int):
+        # Base-class rendering: an int subclass __str__ forged log lines;
+        # a huge int must not be digit-expanded whole either.
+        if int.bit_length(value) > 4096:
             return "?"
-        return str(value)
+        return int.__str__(value)
+    if isinstance(value, float):
+        if not math.isfinite(float.__float__(value)):
+            return "?"
+        return float.__str__(value)
     if not isinstance(value, str):
-        value = type(value).__name__
+        value = safe_type_name(value)
+    else:
+        value = _plain_str(value)
     # Cap before regex/split: a huge stored string must not be scanned
     # whole just to render its first line.
     truncated = len(value) > 10_000
-    cleaned = " ".join(_UNSAFE.sub(" ", value[:10_000]).split())
-    if not cleaned:
+    raw = value[:10_000]
+    # Invisible glyphs are twins in a report line: blank them so the
+    # rendered line differs visibly from the honest label.
+    raw = "".join(" " if _is_invisible(char) else char for char in raw)
+    # NFC: an NFD spelling must render (and dedupe as a bounded() key)
+    # as the same line as its NFC twin, not a second identity.
+    cleaned = unicodedata.normalize(
+        "NFC", " ".join(_UNSAFE.sub(" ", raw).split()))
+    # Combining/variation-only text renders as nothing: attest "?"
+    # unless some visible letter/number/symbol/punctuation base exists
+    # (café, Cyrillic, emoji, "!!!" keep their honest rendering).
+    if not any(unicodedata.category(char)[0] in "LNPS"
+               for char in cleaned):
         return "?"
     if len(cleaned) > max_len or truncated:
         return cleaned[:max_len] + "…"
@@ -55,7 +117,7 @@ def inert(value, *, max_len: int = 200) -> str:
 def bounded(value, *, max_items: int = 20, depth: int = 0):
     """Recursively cap a record for printing: items, nesting, string size."""
     max_items = _cap(max_items, "max_items", 10_000)
-    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+    if type(depth) is not int or depth < 0:
         raise ValueError("depth must be a non-negative int")
     if depth > 4:
         return "…"
@@ -64,7 +126,9 @@ def bounded(value, *, max_items: int = 20, depth: int = 0):
         # items defeats the cap. Duplicate inert keys are disambiguated
         # instead of silently overwriting an earlier field.
         out = {}
-        for k, v in itertools.islice(value.items(), max_items):
+        # Base-class items/len: a dict subclass __len__ lie hid the
+        # truncation marker, attesting a capped record as complete.
+        for k, v in itertools.islice(dict.items(value), max_items):
             key = inert(k, max_len=80)
             if key in out:
                 suffix = 2
@@ -72,21 +136,29 @@ def bounded(value, *, max_items: int = 20, depth: int = 0):
                     suffix += 1
                 key = f"{key}#{suffix}"
             out[key] = bounded(v, max_items=max_items, depth=depth + 1)
-        if len(value) > max_items:
-            out["…"] = f"+{len(value) - max_items} more"
+        if dict.__len__(value) > max_items:
+            out["…"] = f"+{dict.__len__(value) - max_items} more"
         return out
     if isinstance(value, (list, tuple, set, frozenset)):
+        # Base-class iteration/len for the same subclass-lie reason.
+        base = next(b for b in (list, tuple, set, frozenset)
+                    if isinstance(value, b))
         out = [bounded(v, max_items=max_items, depth=depth + 1)
-               for v in itertools.islice(value, max_items)]
-        if len(value) > max_items:
-            out.append(f"+{len(value) - max_items} more")
+               for v in itertools.islice(base.__iter__(value), max_items)]
+        if base.__len__(value) > max_items:
+            out.append(f"+{base.__len__(value) - max_items} more")
         return out
     if isinstance(value, str):
         return inert(value)
-    if value is None or isinstance(value, (bool, int)):
+    if value is None or type(value) is bool:
         return value
+    if isinstance(value, int):
+        if int.bit_length(value) > 4096:
+            return "?"
+        return int.__int__(value)
     if isinstance(value, float):
-        return value if math.isfinite(value) else "?"
+        plain = float.__float__(value)
+        return plain if math.isfinite(plain) else "?"
     return inert(value)
 
 
@@ -98,19 +170,110 @@ def print_records(records, *, max_rows: int = 100) -> None:
         raise TypeError("records must be an iterable of records")
     else:
         # Bounded scan: list(records) on an endless driver iterator hangs.
-        rows = list(itertools.islice(records, max_rows + 1))
+        try:
+            rows = list(itertools.islice(records, max_rows + 1))
+        except Exception:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - driver-raised
+            # Mirror bounded_await: a driver KeyboardInterrupt/SystemExit
+            # (subclass or exact) must not kill the diagnostic, bypass
+            # callers' except Exception, or leak its message in a
+            # traceback; partial rows are not attested as a report.
+            raise RuntimeError(
+                f"record stream raised {safe_type_name(exc)}") from None
     if not rows:
         print("(no records)")
         return
     for rec in rows[:max_rows]:
         try:
-            data = rec.data() if hasattr(rec, "data") else dict(rec)
-        except Exception:  # noqa: BLE001 - dirty row must not kill the report
+            # dict(rec) materialises an endless mapping whole; bounded()
+            # already caps dicts, so hand it the record itself.
+            data = rec.data() if hasattr(rec, "data") else rec
+            rendered = bounded(data)
+        except BaseException:  # noqa: BLE001 - dirty row must not kill
+            # the report, and a forged interrupt from driver row code
+            # must not escape with its message (bounded_await rule).
             print("(unreadable record)")
             continue
-        print(bounded(data))
+        print(rendered)
     if len(rows) > max_rows:
         print(f"… more rows (not printed, showing first {max_rows})")
+
+
+def clean_env_value(value, *, strip: bool = True):
+    """Visible env credential or None.
+
+    An invisible-only value is not set, and an invisible suffix must not
+    silently mint a different URI/user/password than the one the operator
+    sees in .env (same rule diagnose.py applies to its own env reads;
+    core.config already rejects invisible NEO4J_USER, but these scripts
+    read env directly and bypassed that layer). Emoji and a combining
+    mark after a visible base stay legitimate; a password keeps its
+    leading/trailing spaces (strip=False) but no invisible glyphs.
+    """
+    if type(value) is not str:
+        return None
+    cleaned = value.strip() if strip else value
+    if not cleaned or inert(cleaned) == "?":
+        return None
+    if any(_is_invisible(char)
+           or unicodedata.category(char) in {"Cc", "Cs"}
+           # Non-ASCII space separators (Ogham U+1680, NBSP, en quad,
+           # ideographic space, Zl/Zp) render as a plain space in
+           # inert() yet mint a different URI/user/password than the
+           # operator sees; only the ASCII space stays legal.
+           or (char != " "
+               and unicodedata.category(char) in {"Zs", "Zl", "Zp"})
+           for char in cleaned):
+        return None
+    # Letters/numbers/other-symbols only: a bare "$"/"+" (Sc/Sm)
+    # attested a phantom credential nobody can read as an identity.
+    if not any(unicodedata.category(char)[0] in "LN"
+               or unicodedata.category(char) == "So"
+               for char in cleaned):
+        return None
+    return cleaned
+
+
+def safe_count(value):
+    """Exact non-negative count or None: bool/float/str/negative/huge
+    driver values must not attest a graph size (True->1, 1.9->1, -5 and
+    10**30 all printed as honest counts before)."""
+    if type(value) is int and 0 <= value <= 10 ** 15:
+        return value
+    return None
+
+
+def count_text(value) -> str:
+    count = safe_count(value)
+    return "?" if count is None else str(count)
+
+
+def bounded_rows(records, cap: int):
+    """(rows, truncated): at most ``cap`` rows from a driver result.
+
+    The Cypher LIMIT is the first bound; a forged/hung driver returning
+    an endless record stream must not flood the report or hang the
+    script, and truncation is said out loud, never silent.
+    """
+    cap = _cap(cap, "cap", 10_000)
+    if records is None or isinstance(records, (str, bytes, dict)):
+        return [], False
+    if isinstance(records, (list, tuple)):
+        base = list if isinstance(records, list) else tuple
+        rows = list(base.__getitem__(records, slice(cap + 1)))
+    else:
+        try:
+            rows = list(itertools.islice(records, cap + 1))
+        except Exception:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - driver-raised
+            # Same bounded_await mirror as print_records: no forged
+            # interrupt/exit escape, no secret-bearing traceback, and
+            # partial rows are never attested as the audit result.
+            raise RuntimeError(
+                f"record stream raised {safe_type_name(exc)}") from None
+    return rows[:cap], len(rows) > cap
 
 
 def neo4j_driver_from_env():
@@ -123,18 +286,67 @@ def neo4j_driver_from_env():
         from dotenv import load_dotenv
 
         load_dotenv(ROOT / ".env")
-    except Exception:  # noqa: BLE001 - dotenv is optional for diagnostics
+    except BaseException:  # noqa: BLE001 - dotenv is optional; a forged
+        # interrupt from env-file parsing must not kill diagnostics.
         pass
-    uri = (os.getenv("NEO4J_URI") or "").strip()
-    user = (os.getenv("NEO4J_USER") or "").strip()
-    password = os.getenv("NEO4J_PASSWORD") or ""
+    uri = clean_env_value(os.getenv("NEO4J_URI"))
+    user = clean_env_value(os.getenv("NEO4J_USER"))
+    password = clean_env_value(os.getenv("NEO4J_PASSWORD"), strip=False)
     if not uri or not user or not password:
         raise SystemExit(
             "NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD must be set "
             "(diagnostics never use a default password)")
     from neo4j import GraphDatabase
 
-    return GraphDatabase.driver(uri, auth=(user, password))
+    # Bounded acquisition: a hung endpoint must not hang diagnostics.
+    try:
+        return GraphDatabase.driver(
+            uri, auth=(user, password), connection_acquisition_timeout=30.0)
+    except Exception:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - driver-raised
+        # The message may embed the URI/credentials; attest type only.
+        raise RuntimeError(
+            f"driver creation raised {safe_type_name(exc)}") from None
+
+
+QUERY_TIMEOUT_S = 30.0
+
+
+def read_session(driver):
+    """Sync session in server-enforced READ access mode.
+
+    Diagnostics only read the owner's graph; a write clause that ever
+    slipped into a diagnostic query must be rejected by Neo4j itself,
+    not merely absent by convention (same rule erasure_dry_run applies
+    with RoutingControl.READ on the async path).
+    """
+    from neo4j import READ_ACCESS
+
+    try:
+        return driver.session(default_access_mode=READ_ACCESS)
+    except Exception:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - driver-raised
+        raise RuntimeError(
+            f"session creation raised {safe_type_name(exc)}") from None
+
+
+def run_read_query(session, cypher: str):
+    """Bounded sync query: connection acquisition was already capped in
+    neo4j_driver_from_env, but session.run itself had no per-query
+    timeout, so one hung statement hung the whole diagnostic."""
+    from neo4j import Query
+
+    try:
+        return session.run(Query(cypher, timeout=QUERY_TIMEOUT_S))
+    except Exception:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - driver-raised
+        # Mirror bounded_await: no forged interrupt/exit escape past
+        # callers' except Exception, no secret-bearing traceback.
+        raise RuntimeError(
+            f"query raised {safe_type_name(exc)}") from None
 
 
 def owner_id() -> str:

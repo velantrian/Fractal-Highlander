@@ -11,6 +11,7 @@ required before any request.
 import argparse
 import asyncio
 import json
+import os
 import statistics
 import sys
 import time
@@ -20,6 +21,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from _api_client import (  # noqa: E402
+    safe_type_name,
     auth_headers, bounded_int, inert, owner_id, reply_len,
     require_real_memory_ack, validated_base,
 )
@@ -47,7 +49,7 @@ async def one(client, owner: str, marker: str, index: int) -> dict:
         return {"index": index, "status": None, "ok": False,
                 "ms": round((time.perf_counter() - started) * 1000, 1),
                 "reply_chars": 0, "degraded": False, "fallback": False,
-                "error_type": type(exc).__name__}
+                "error_type": safe_type_name(exc)}
 
 
 def summarise(label: str, rows: list[dict]) -> dict:
@@ -101,6 +103,20 @@ async def run(sequential: int, parallel: int, concurrent: int) -> tuple[int, dic
     return (1 if failed else 0), report
 
 
+def _write_report(path: Path, report: dict) -> None:
+    """Write the report without following a symlink at --output.
+
+    write_text() followed a planted link and overwrote its target;
+    O_NOFOLLOW makes the final component refuse instead (the parent
+    directory is the operator's own choice)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--allow-real-memory", action="store_true",
@@ -115,15 +131,25 @@ def main() -> int:
                         help="optional JSON report path (no reply text inside)")
     args = parser.parse_args()
     require_real_memory_ack(args.allow_real_memory, "chat_stability")
+    if args.output is not None and args.output.is_symlink():
+        # Refuse before any request: the run writes to real memory,
+        # so discovering an unwritable report afterwards is too late.
+        print("❌ --output is a symlink; refusing to follow it",
+              file=sys.stderr)
+        return 2
     try:
         code, report = asyncio.run(
             run(args.sequential, args.parallel, args.concurrent))
     except Exception as exc:  # noqa: BLE001
-        print(f"❌ {type(exc).__name__}: {inert(str(exc))}", file=sys.stderr)
+        print(f"❌ {safe_type_name(exc)}: {inert(str(exc))}", file=sys.stderr)
         return 1
     if args.output is not None:
-        args.output.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            _write_report(args.output, report)
+        except OSError as exc:
+            print(f"❌ report not written: {safe_type_name(exc)}",
+                  file=sys.stderr)
+            return 1
         print(f"📄 report: {inert(str(args.output))}")
     return code
 

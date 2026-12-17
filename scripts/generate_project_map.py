@@ -6,6 +6,7 @@ skipped and counted honestly, and docstrings/item lists are capped so a
 single module cannot blow up the manifest that consumes this map.
 """
 import argparse
+import re
 import ast
 import json
 import logging
@@ -13,6 +14,20 @@ import os
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict
+
+# Mirror of core.text_utils.safe_type_name: standalone script (no core
+# import), pinned by tests/test_outer_type_name_log_forging_hardening.py.
+_SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
+
+
+def safe_type_name(value) -> str:
+    try:
+        name = value.__name__ if isinstance(value, type) else type(value).__name__
+    except Exception:
+        return "object"
+    if type(name) is not str or not _SAFE_TYPE_NAME.fullmatch(name):
+        return "object"
+    return name
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -33,10 +48,93 @@ MAX_DOC_CHARS = 2000
 MAX_ITEMS = 500
 
 
-def _clean_doc(text: str) -> str:
+# Glyphs that render blank or as nothing yet carry visible categories
+# (U+2800 is So, U+3164 is Lo): category checks alone attest them.
+_BLANK_GLYPHS = frozenset(
+    "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200c"
+    "\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061"
+    "\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u303f"
+    "\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07"
+    "\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff"
+    "\uffa0\ufff9\ufffa\ufffb\ufffc\U00013441\U00013442\U0001d159")
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+
+# Mirror of core.text_utils.MC_VIRAMA_GLYPHS (16): this module is
+# standalone (no core import), so the set is copied in full and
+# pinned by tests/test_mc_virama_outer_layers_hardening.py.
+_MC_VIRAMAS = frozenset(
+    "\ua953\ua9c0\u1b44\U000111c0\U00011235\U0001134d\U000116b6\U0001193d"
+    "\U0001d165\U0001d16d\u1715\u1734\u1baa\u1bf2\u1bf3\U00011f41"
+)
+
+
+def _is_invisible(ch: str) -> bool:
+    if ch in _BLANK_GLYPHS or ch in _MC_VIRAMAS or ch in _FORMAT_MN:
+        return True
+    code = ord(ch)
+    if 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF:
+        return True  # variation selectors
+    return unicodedata.category(ch) in ("Cc", "Cf", "Co", "Cn", "Cs", "Me")
+
+
+def _has_visible(text: str) -> bool:
+    return any(not _is_invisible(ch)
+               and unicodedata.category(ch)[0] in "LNSP" for ch in text)
+
+
+def _clean_doc(text: str, truncated: list = None) -> str:
     kept = [ch for ch in text
-            if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf")]
-    return "".join(kept).strip()[:MAX_DOC_CHARS]
+            if ch in "\n\t" or not _is_invisible(ch)]
+    cleaned = "".join(kept).strip()
+    if not _has_visible(cleaned):
+        return ""
+    if len(cleaned) > MAX_DOC_CHARS and truncated is not None:
+        truncated[0] += 1
+    return cleaned[:MAX_DOC_CHARS]
+
+
+def _dirty_path_part(part: str) -> bool:
+    """A path component that would mint a twin module identity: invisible
+    glyphs render as the honest name, compatibility spellings fold to it."""
+    if any(_is_invisible(ch) for ch in part):
+        return True
+    return unicodedata.normalize("NFKC", part) != part
+
+
+# Visual-twin skeleton: mirror of core.access_gate._identity_key's
+# Cyrillic/Greek + same-script tables (standalone script, no core
+# import), plus NFKC. The central rare-glyph registry is deliberately
+# not copied, so exotic-script twins may pass here — a named residual.
+# A lone homoglyph name is honest (a Cyrillic module may be real);
+# only a collision — two distinct spellings of one visual identity in
+# the same tree — is ambiguous, and then neither spelling is attested.
+_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "у": "y", "х": "x", "ѕ": "s",
+    "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t",
+    "υ": "u", "χ": "x", "ι": "i", "κ": "k",
+    "ν": "v", "ω": "w", "ε": "e", "η": "n",
+})
+_SKELETON_UPPER = str.maketrans({
+    "А": "A", "В": "B", "Е": "E", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
+    "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z",
+})
+_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
+
+
+def _twin_key(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).translate(_SKELETON_UPPER) \
+        .casefold().translate(_SKELETON).translate(_SAME_SCRIPT)
 
 
 class ProjectAnalyzer(ast.NodeVisitor):
@@ -54,28 +152,38 @@ class ProjectAnalyzer(ast.NodeVisitor):
             "dependencies": [],
         }
         self._deps = set()
+        self.truncated = [0]
 
     def visit_Module(self, node):
-        self.summary["description"] = _clean_doc(ast.get_docstring(node) or "")
+        self.summary["description"] = _clean_doc(
+            ast.get_docstring(node) or "", self.truncated)
         self.generic_visit(node)
 
     def visit_ClassDef(self, node):
-        if len(self.summary["classes"]) < MAX_ITEMS:
+        if len(self.summary["classes"]) >= MAX_ITEMS:
+            self.truncated[0] += 1
+        else:
             methods = [n.name for n in node.body
                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            if len(methods) > MAX_ITEMS:
+                self.truncated[0] += len(methods) - MAX_ITEMS
             self.summary["classes"].append({
                 "name": node.name,
                 "methods": methods[:MAX_ITEMS],
-                "description": _clean_doc(ast.get_docstring(node) or ""),
+                "description": _clean_doc(ast.get_docstring(node) or "",
+                                          self.truncated),
             })
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node):
         if isinstance(getattr(node, "parent", None), ast.Module):
-            if len(self.summary["functions"]) < MAX_ITEMS:
+            if len(self.summary["functions"]) >= MAX_ITEMS:
+                self.truncated[0] += 1
+            else:
                 self.summary["functions"].append({
                     "name": node.name,
-                    "description": _clean_doc(ast.get_docstring(node) or ""),
+                    "description": _clean_doc(ast.get_docstring(node) or "",
+                                          self.truncated),
                 })
         self.generic_visit(node)
 
@@ -106,15 +214,23 @@ class ProjectAnalyzer(ast.NodeVisitor):
         if name == self.module_name or name in self._deps:
             return
         if len(self.summary["dependencies"]) >= MAX_ITEMS:
+            self.truncated[0] += 1
             return
         self._deps.add(name)
         self.summary["dependencies"].append(name)
 
 
-def _collect_py_files(root_path: Path):
+def _collect_py_files(root_path: Path, limit=None):
     """Sorted .py files; ignore dirs match relative parts only, so a root
-    that itself lives under e.g. ``tests/`` still maps fully."""
+    that itself lives under e.g. ``tests/`` still maps fully.
+
+    With ``limit``, at most that many paths are stored (a huge tree
+    must not blow up memory before the cap applies); the rest are
+    counted, not stored, and returned as the overflow count. Walk
+    order is unchanged, so the stored prefix is the same one an
+    uncapped collect-then-slice would have kept."""
     found = []
+    overflow = 0
     for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
         dirnames[:] = sorted(
             d for d in dirnames
@@ -122,26 +238,51 @@ def _collect_py_files(root_path: Path):
             and not os.path.islink(os.path.join(dirpath, d)))
         for name in sorted(filenames):
             if name.endswith(".py"):
-                found.append(Path(dirpath) / name)
-    return found
+                if limit is None or len(found) < limit:
+                    found.append(Path(dirpath) / name)
+                else:
+                    overflow += 1
+    return found, overflow
 
 
 def analyze_project(root_path: Path) -> Dict[str, Any]:
     root_path = Path(root_path)
+    if not root_path.is_dir():
+        # An empty map for a missing/file root would attest completeness
+        # of a tree that was never read.
+        raise ValueError(f"project root is not a directory: {root_path}")
     project_map: Dict[str, Any] = {
         "project_name": "Graphiti Fractal (Mark)",
         "version": "2.0.0",
         "structure": [],
         "skipped_files": 0,
+        "truncated_items": 0,
     }
-    py_files = _collect_py_files(root_path)
-    if len(py_files) > MAX_FILES:
-        project_map["skipped_files"] += len(py_files) - MAX_FILES
-        py_files = py_files[:MAX_FILES]
+    py_files, overflow = _collect_py_files(root_path, limit=MAX_FILES)
+    project_map["skipped_files"] += overflow
+
+    # Skeleton-twin collisions: distinct spellings of one visual module
+    # identity (сore/access_gate.py beside core/access_gate.py,
+    # too1.py beside tool.py) must not both be attested — a reader
+    # cannot tell which is the honest module, so neither is mapped
+    # and both are counted as skipped. A lone homoglyph name with no
+    # twin in the tree stays mapped verbatim.
+    twin_groups = {}
+    for file_path in py_files:
+        rel = str(file_path.relative_to(root_path))
+        twin_groups.setdefault(_twin_key(rel), set()).add(rel)
+    twin_paths = {rel for rels in twin_groups.values() if len(rels) > 1
+                  for rel in rels}
 
     for file_path in py_files:
+        if str(file_path.relative_to(root_path)) in twin_paths:
+            project_map["skipped_files"] += 1
+            continue
         try:
-            if file_path.is_symlink() or file_path.stat().st_size > MAX_FILE_BYTES:
+            rel_parts = file_path.relative_to(root_path).parts
+            if (file_path.is_symlink()
+                    or file_path.stat().st_size > MAX_FILE_BYTES
+                    or any(_dirty_path_part(part) for part in rel_parts)):
                 project_map["skipped_files"] += 1
                 continue
             tree = ast.parse(file_path.read_text(encoding="utf-8"))
@@ -150,10 +291,11 @@ def analyze_project(root_path: Path) -> Dict[str, Any]:
                     child.parent = node
             analyzer = ProjectAnalyzer(file_path, root_path)
             analyzer.visit(tree)
+            project_map["truncated_items"] += analyzer.truncated[0]
             project_map["structure"].append(analyzer.summary)
         except Exception as e:  # one bad module must not lose the whole map
             project_map["skipped_files"] += 1
-            logger.error("Error analyzing %s: %s", file_path, type(e).__name__)
+            logger.error("Error analyzing %s: %s", file_path, safe_type_name(e))
     return project_map
 
 
@@ -167,6 +309,16 @@ def main() -> None:
     output_file = args.output or (args.root / "project_structure.json")
     if output_file.is_symlink():
         parser.error("refusing to write through a symlinked output path")
+    if output_file.suffix == ".py":
+        parser.error("refusing to overwrite a Python source file")
+    if output_file.exists() and args.root.is_dir():
+        for source in _collect_py_files(args.root)[0]:
+            try:
+                if os.path.samefile(output_file, source):
+                    parser.error(
+                        "refusing to overwrite a Python source file")
+            except OSError:
+                continue
     result = analyze_project(args.root)
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)

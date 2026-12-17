@@ -29,6 +29,7 @@ from core.chat_persistence import allocate_turn_index, fetch_persisted_turn_wind
 from core.config import get_config
 from core.context_guard import build_context_receipt, degraded_context, recall_guard_fields
 from core.conversation_buffer import clear_user_buffer, get_user_conversation_buffer
+from core.driver_bounds import bounded_await
 from core.erasure_guard import (
     ErasureFenceChanged, live_previous_episode_uuids, read_erasure_state, require_erasure_state,
     require_group_writable, quarantine_unconfirmed_episode,
@@ -44,7 +45,7 @@ from core.memory_ops import MemoryOps
 from core.prompt_boundary import MEMORY_DATA_POLICY, SUMMARY_DATA_POLICY, build_memory_user_content, build_summary_user_content
 from core.provenance import build_provenance_record
 from core.task_registry import spawn
-from core.text_utils import is_correction_text
+from core.text_utils import chat_user_segment, is_correction_text, MC_VIRAMA_GLYPHS, safe_type_name
 
 if TYPE_CHECKING:
     from core.types import ContextReceipt, ContextResult
@@ -85,16 +86,53 @@ PERSIST_UNKNOWN = "unknown"       # outcome not established (e.g. lost reply or 
 PERSIST_UNCONFIRMED = "unconfirmed"  # unresolved claim/identity/write or changed erasure fence
 
 
+# Glyphs that render as blank (or nothing) yet are not whitespace and not
+# Cc/Cf: braille blank, Hangul/Khmer fillers, CGJ, object replacement.
+# "uuid"+blank rendered as the honest uuid while minting a parallel episode
+# identity replayed into finalize/quarantine; invisible-only text attested
+# a phantom turn/reply/summary/warning.
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159"
+)
+
+# Format-Mn (Mongolian FVS, Egyptian mirror/damaged, Khitan filler)
+# render as nothing yet are category Mn, so they twin an identity.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+
+
+# Mc viramas / musical stems render as nothing on a Latin/Cyrillic base
+# yet are category Mc, so a virama suffix minted a twin episode uuid.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _is_invisible(ch: str) -> bool:
+    return ch in _BLANK_GLYPHS or ch in _FORMAT_MN or ch in _MC_VIRAMAS or unicodedata.category(ch) in (
+        "Cc", "Cf", "Cs", "Co", "Cn", "Me")
+
+
+def _has_visible(text: str) -> bool:
+    """True iff some character actually renders (letter/number/symbol/
+    punctuation base; emoji kept, blank glyphs and combining-only excluded)."""
+    return any(
+        ch not in _BLANK_GLYPHS and unicodedata.category(ch)[0] in "LNSP"
+        for ch in text
+    )
+
+
 def _inert_text(value: str, *, cap: int = 500) -> str:
     """One-line, log-safe rendering: no control/bidi/surrogate characters,
     secrets redacted, whitespace collapsed, length capped.  Persist outcomes
     are shown to operators and stored in a registry, so an exception message
     must not forge log lines or carry a provider secret into either."""
     cleaned = "".join(
-        " " if unicodedata.category(ch) in ("Cc", "Cf", "Cs") else ch
+        " " if _is_invisible(ch) else ch
         for ch in value
     )
-    return " ".join(redact_text(cleaned).split())[:cap]
+    rendered = " ".join(redact_text(cleaned).split())[:cap]
+    return rendered if _has_visible(rendered) else ""
 
 
 def _clean_episode_uuid(value) -> str | None:
@@ -110,14 +148,27 @@ def _clean_episode_uuid(value) -> str | None:
     cleaned = value.strip()
     if not cleaned or len(cleaned) > 256:
         return None
-    if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in cleaned):
+    if any(_is_invisible(ch) or ch.isspace()
+           or unicodedata.category(ch) == "Zs"
+           or "\ufe00" <= ch <= "\ufe0f" for ch in cleaned):
+        return None
+    # Fullwidth/compatibility spellings render as a different identity than
+    # they compare as; an identifier must be NFKC-stable with a visible base.
+    # A uuid is identity, not prose: "..."/"$" alone must not attest
+    # one (identity base L/N/So), though they stay visible as a reply.
+    if unicodedata.normalize("NFKC", cleaned) != cleaned or not any(
+        ch not in _BLANK_GLYPHS
+        and (unicodedata.category(ch)[0] in "LN"
+             or unicodedata.category(ch) == "So")
+        for ch in cleaned
+    ):
         return None
     return cleaned
 
 
 def _outcome(status: str, episode_uuid, exc) -> dict:
     return {"status": status, "episode_uuid": _clean_episode_uuid(episode_uuid),
-            "error": None if exc is None else _inert_text(f"{type(exc).__name__}: {exc}")}
+            "error": None if exc is None else _inert_text(f"{safe_type_name(exc)}: {exc}")}
 
 
 _DOC_COUNTERS = ("chunks", "added", "skipped_existing", "skipped_claim_held", "unconfirmed_existing", "unconfirmed_writes", "failed_chunks", "degraded_chunks")
@@ -134,19 +185,45 @@ def _document_outcome(result) -> dict:
         status = {"complete": PERSIST_PERSISTED, "partial": PERSIST_PARTIAL, "failed": PERSIST_FAILED,
                   "unconfirmed": PERSIST_UNCONFIRMED}.get(
             completeness, PERSIST_UNKNOWN)
-    outcome = _outcome(status, None, None)
-    warnings = result.get("warnings")
-    if status != PERSIST_PERSISTED and isinstance(warnings, (list, tuple)):
-        rendered = [_inert_text(w) for w in warnings if isinstance(w, str) and w.strip()]
-        if rendered:
-            outcome["error"] = "; ".join(rendered)[:500]
-    # Counters are evidence about what was stored: only real non-negative
-    # ints survive; bool/nan/str garbage is dropped, never reported as fact.
-    outcome["chunks"] = {
+    counters = {
         k: result[k] for k in _DOC_COUNTERS
         if isinstance(result.get(k), int) and not isinstance(result.get(k), bool)
         and result[k] >= 0
     }
+    # A claimed "complete" is not evidence: recompute it from the counters
+    # (same rule as knowledge.ingest._completeness).  complete beside
+    # failed/degraded/unconfirmed chunks, zero chunks, missing counters or
+    # impossible counts (added > chunks) must not attest persisted.
+    chunks_total = counters.get("chunks")
+    if chunks_total is not None and any(
+            v > chunks_total for k, v in counters.items() if k != "chunks"):
+        status = PERSIST_UNKNOWN
+    elif status == PERSIST_PERSISTED:
+        if result.get("status") == "error" or len(counters) != len(_DOC_COUNTERS):
+            status = PERSIST_UNKNOWN
+        else:
+            confirmed = counters["added"] + counters["skipped_existing"]
+            uncertain = (counters["skipped_claim_held"]
+                         + counters["unconfirmed_existing"]
+                         + counters["unconfirmed_writes"])
+            bad = counters["failed_chunks"] + counters["degraded_chunks"]
+            if chunks_total == 0 or confirmed != chunks_total or bad or uncertain:
+                if uncertain and not bad:
+                    status = PERSIST_UNCONFIRMED
+                elif confirmed == 0 and not uncertain:
+                    status = PERSIST_FAILED
+                else:
+                    status = PERSIST_PARTIAL
+    outcome = _outcome(status, None, None)
+    warnings = result.get("warnings")
+    if status != PERSIST_PERSISTED and isinstance(warnings, (list, tuple)):
+        rendered = [t for w in warnings if isinstance(w, str)
+                    for t in [_inert_text(w)] if t]
+        if rendered:
+            outcome["error"] = "; ".join(rendered)[:500]
+    # Counters are evidence about what was stored: only real non-negative
+    # ints survive; bool/nan/str garbage is dropped, never reported as fact.
+    outcome["chunks"] = counters
     return outcome
 
 
@@ -174,7 +251,7 @@ class SimpleChatAgent:
         # no recall, no provider call, no buffer entry, no persistence.
         # (The HTTP boundary already rejects these; the agent must not rely
         # on every caller remembering to.)
-        if not isinstance(user_message, str) or not user_message.strip():
+        if not isinstance(user_message, str) or not _has_visible(user_message):
             fallback = "Пустое сообщение. Напишите, пожалуйста, текст запроса."
             return fallback, f"User: [empty]\nAssistant: {fallback}", None
         # Lone surrogates (broken decode upstream) would make the stored
@@ -215,7 +292,16 @@ class SimpleChatAgent:
 
             if recall_enabled:
                 try:
-                    context_result = await asyncio.wait_for(
+                    # bounded_await, not wait_for (2026-12-16 probe):
+                    # recall swallowing CancelledError attested forged
+                    # memory as OK after the budget and a looping one
+                    # held the turn past it; a driver TimeoutError /
+                    # self-cancel masqueraded as budget expiry / outer
+                    # cancel. bounded_await's TimeoutError is only real
+                    # expiry (DEGRADED_TIMEOUT); driver failure is
+                    # RuntimeError (honest DEGRADED_ERROR); outer
+                    # cancellation propagates, never degraded.
+                    context_result = await bounded_await(
                         self.memory.build_context_for_query(
                             user_message,
                             scopes=["personal", "project", "knowledge", "experience"],
@@ -223,11 +309,11 @@ class SimpleChatAgent:
                             include_episodes=True,
                             include_entities=True,
                             # Same budget inside recall: a slow scope degrades
-                            # to partial memory instead of the outer wait_for
+                            # to partial memory instead of the outer bound
                             # cancelling scopes that already answered.
                             timeout_seconds=recall_timeout,
                         ),
-                        timeout=recall_timeout,
+                        recall_timeout,
                     )
                     retrieval_plan = plan_retrieval(user_message, "auto")
                     context_result.receipt = build_context_receipt(
@@ -254,12 +340,12 @@ class SimpleChatAgent:
                     context_result = degraded_context(
                         query=user_message,
                         status="DEGRADED_ERROR",
-                        reason=type(exc).__name__,
+                        reason=safe_type_name(exc),
                         max_tokens=context_tokens,
                     )
                     logger.warning(
                         "Memory recall failed; continuing without memory: %s",
-                        type(exc).__name__,
+                        safe_type_name(exc),
                         extra={"user_id": self.memory.user_id, "conversation_id": conversation_id},
                     )
 
@@ -305,7 +391,7 @@ class SimpleChatAgent:
                     messages, context="chat", client=self.llm_client, **llm_kwargs
                 )
             ).strip()
-            if not response:
+            if not _has_visible(response):
                 raise RuntimeError("LLM returned an empty response")
             # A provider call already in flight cannot be recalled. Its output
             # must not reach the client, RAM or a persistence task after a fence change.
@@ -344,7 +430,7 @@ class SimpleChatAgent:
             fallback = "Память изменилась во время обработки. Повторите запрос."
             return fallback, f"User: {user_message}\nAssistant: {fallback}", None
         except Exception as exc:
-            logger.error("Chat agent core error: %s", type(exc).__name__)
+            logger.error("Chat agent core error: %s", safe_type_name(exc))
             fallback = "Извините, произошла ошибка при обработке запроса. Попробуйте ещё раз."
             return fallback, f"User: {user_message}\nAssistant: {fallback}", None
 
@@ -374,7 +460,9 @@ class SimpleChatAgent:
                 graphiti, episode_uuid=turn_uuid, user_id=self.memory.user_id,
                 group_id=get_config().memory.personal_group_id, expected_state=expected_state,
                 metadata={"conversation_id": conversation_id, "turn_index": turn_index,
-                          "episode_kind": "chat_turn", "is_correction": is_correction_text(conversation_text),
+                          "episode_kind": "chat_turn",
+                          "is_correction": bool(chat_user_segment(conversation_text))
+                          and is_correction_text(chat_user_segment(conversation_text)),
                           "summarized": False, **recall_guard_fields(context_receipt)},
             )
             # A summary is admitted only if every source turn is still visible (finalize checks
@@ -535,7 +623,7 @@ class SimpleChatAgent:
             except ErasureFenceChanged as exc:
                 outcome = _outcome(PERSIST_UNCONFIRMED, None, exc)
             except Exception as exc:
-                logger.error("Long chat document persistence failed: %s", type(exc).__name__)
+                logger.error("Long chat document persistence failed: %s", safe_type_name(exc))
                 outcome = _outcome(PERSIST_FAILED, None, exc)
             self._record_persist_outcome(doc_persist_id, outcome)
         spawn(store_document(), name=f"chat-document:{self.memory.user_id}")
@@ -552,7 +640,7 @@ async def _generate_chat_summary(turns: list[dict]) -> str:
         if not isinstance(turn, dict):
             continue
         content = turn.get("content")
-        if isinstance(content, str) and content.strip():
+        if isinstance(content, str) and _has_visible(content):
             parts.append(content[:20_000])
     if not parts:
         raise ValueError("summary turns carry no text")
@@ -563,6 +651,6 @@ async def _generate_chat_summary(turns: list[dict]) -> str:
         {"role": "user", "content": prompt},
     ]
     response = (await llm_chat_response(messages, context="summary")).strip()
-    if not response:
+    if not _has_visible(response):
         raise RuntimeError("summary LLM returned an empty response")
     return response

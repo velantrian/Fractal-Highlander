@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import decimal
 import json
 import math
 import os
 import sys
 import unicodedata
+import uuid as _uuid
 from dataclasses import dataclass
 from typing import Any
 
 from core import get_graphiti_client
+from core.driver_bounds import bounded_await
 from core.instance import get_instance_user_id
 from core.memory_ops import MemoryOps, clear_recent_memories
 from core.conversation_buffer import clear_user_buffer
@@ -17,6 +21,7 @@ from core.erasure_guard import erase_node
 from experience.retrieval import get_antipatterns, get_success_patterns
 from knowledge.ingest import ingest_text_document, resolve_group_id
 from core.read_receipts import ReadReceiptRejected, VerifiedReceipt, verify_read_receipt
+from core.text_utils import safe_type_name, strict_json_float
 from knowledge.retrieval import search_knowledge_with_receipt
 
 
@@ -33,6 +38,7 @@ TOOLS: list[Tool] = [
         description="Поиск по shared Knowledge Memory.",
         input_schema={
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "query": {"type": "string", "maxLength": 10000},
                 "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
@@ -46,6 +52,7 @@ TOOLS: list[Tool] = [
         description="Поиск success patterns или antipatterns в Experience Memory.",
         input_schema={
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "mode": {"type": "string", "enum": ["success", "antipatterns"], "default": "success"},
                 "task_type": {"type": ["string", "null"], "default": None},
@@ -73,6 +80,7 @@ TOOLS: list[Tool] = [
         description="Добавить неавторитетный текст AI-агента в память экземпляра FRACTAL_USER_ID.",
         input_schema={
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "text": {"type": "string", "maxLength": 1000000},
                 "source_description": {"type": "string", "maxLength": 200, "default": "mcp_remember"},
@@ -90,6 +98,7 @@ TOOLS: list[Tool] = [
                         "source_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50},
                     },
                     "required": ["receipt_id", "source_ids"],
+                    "additionalProperties": False,
                     "description": "The server-issued read receipt and the delivered source uuids this text is derived from.",
                 },
                 "memory_type": {
@@ -106,6 +115,7 @@ TOOLS: list[Tool] = [
         description="Загрузить документ AI-агента в память экземпляра FRACTAL_USER_ID.",
         input_schema={
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "text": {"type": "string", "maxLength": 1000000},
                 "source_description": {"type": "string", "maxLength": 200, "default": "mcp_upload"},
@@ -123,6 +133,7 @@ TOOLS: list[Tool] = [
                         "source_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50},
                     },
                     "required": ["receipt_id", "source_ids"],
+                    "additionalProperties": False,
                     "description": "The server-issued read receipt and the delivered source uuids this text is derived from.",
                 },
                 "memory_type": {
@@ -139,6 +150,7 @@ TOOLS: list[Tool] = [
         description="Soft-delete узла по uuid. Hard delete требует FRACTAL_ALLOW_HARD_DELETE=1.",
         input_schema={
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "uuid": {"type": "string", "maxLength": 512},
                 "hard": {"type": "boolean", "default": False},
@@ -150,7 +162,20 @@ TOOLS: list[Tool] = [
 
 _framing_mode: str | None = None
 _should_exit = False
+# Lifecycle state: tools/call is fail-closed until initialize, and
+# again after shutdown (a fresh initialize starts a new session).
+# Before this, a call before initialize / after shutdown / sent as a
+# notification (no id) executed anyway (probed 2026-12-16).
+_initialized = False
+_shutdown = False
 _graphiti = None
+# The wrapper that produced _graphiti. _graphiti alone is only a mirror:
+# a raw Graphiti cached forever bypassed get_graphiti_client()'s identity
+# refusal, so after NEO4J_*/OPENAI_*/GRAPHITI_* rotation, reset/force_new
+# or close, MCP kept reading/writing through the previous database and
+# credential (probed 2026-12-16). None with _graphiti set means an
+# explicitly injected instance (integration tests), never production.
+_graphiti_client = None
 
 # Boundary bounds: an MCP client is an AI agent, i.e. untrusted input with a
 # valid schema in front of it. Everything below is validated BEFORE the
@@ -175,14 +200,145 @@ _TOOL_TIMEOUT_SECONDS = {
 }
 
 
+_BLANK_GLYPHS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159")
+# Invisible format-Mn (same set as core/types): Mongolian FVS, Egyptian
+# mirror/damaged modifiers, Khitan filler. Category Mn, so category-C
+# refusal missed them; explicit here, not via mixed-script heuristic.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+# Mc-class viramas/stems render as nothing after a base letter, so
+# "uuid"+U+A9C0 minted an invisible twin identity past the blank/category
+# checks; the other (visible) Mc vowel signs stay legitimate.
+from core.text_utils import MC_VIRAMA_GLYPHS
+
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _invisible(ch: str) -> bool:
+    return (ch in _BLANK_GLYPHS or ch in _FORMAT_MN
+            or unicodedata.category(ch) in {"Cn", "Co"})
+
+
+def _is_variation_selector(ch: str) -> bool:
+    return "\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef"
+
+
+def _dirty_label(value: str) -> bool:
+    """Echoed/identity label carrying invisible twins or an unstable spelling."""
+    if unicodedata.normalize("NFKC", value) != value:
+        return True
+    for index, ch in enumerate(value):
+        category = unicodedata.category(ch)
+        if (_invisible(ch) or ch in _MC_VIRAMAS
+                or category in {"Cc", "Cf", "Cs", "Me", "Zl", "Zp"}
+                or (category == "Zs" and ch != " ")):
+            return True
+        # A variation selector after a letter/digit changes nothing the
+        # reader sees ("abc"+VS16 twin); after a symbol it is honest
+        # emoji presentation ("☀️") and stays legal.
+        if (_is_variation_selector(ch) and index
+                and unicodedata.category(value[index - 1])[0] in "LN"):
+            return True
+    return False
+
+
+def _has_visible_base(value: str) -> bool:
+    """A base a reader can inspect: letter, number or pictograph (So).
+    Punctuation/symbol-only "..." / "$" attested a phantom query, text or
+    identity; blank glyphs are excluded despite their Lo/So categories."""
+    return any(ch not in _BLANK_GLYPHS
+               and (unicodedata.category(ch)[0] in "LN"
+                    or unicodedata.category(ch) == "So")
+               for ch in value)
+
+
+def _loads(raw: bytes) -> Any:
+    """Strict JSON: duplicate keys last-wins would let one frame carry two
+    different calls ({"hard":false,"hard":true}); NaN/Infinity are not JSON."""
+    def pairs(items):
+        obj = {}
+        for key, value in items:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+    def constant(name):
+        raise ValueError("non-JSON constant")
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs,
+                      parse_constant=constant, parse_float=strict_json_float)
+
+
 class _BadRequest(ValueError):
     """A client error whose message is safe to return verbatim."""
 
 
+def _json_safe(value: Any, _depth: int = 0, _seen: frozenset = frozenset()) -> Any:
+    """A JSON-serialisable copy of a tool result, whatever the store returned.
+
+    ``json.dumps`` without ``allow_nan=False`` emitted bare ``NaN`` /
+    ``Infinity`` — invalid JSON a strict client rejects. And a result
+    containing a ``datetime`` raised TypeError *after* a successful write,
+    surfacing as an internal error: the client retries and duplicates the
+    write. Sanitising first means the answer describes the operation that
+    actually happened. Non-finite floats become their string spelling
+    (visible, valid), datetimes/UUIDs/Decimals their text form, cycles and
+    absurd nesting explicit markers instead of a crash.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        # Beyond the int-to-string digit limit dumps() raises; keep the
+        # exact value as text instead of losing the whole response.
+        return value if abs(value) < 10**18 else str(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return str.__getitem__(value, slice(None)) if type(value) is not str else value
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, (_uuid.UUID, decimal.Decimal)):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if _depth > 50:
+        return "<nested too deeply>"
+    if id(value) in _seen:
+        return "<cycle>"
+    seen = _seen | {id(value)}
+    if isinstance(value, dict):
+        return {
+            (key if isinstance(key, str) else str(key)):
+                _json_safe(item, _depth + 1, seen)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(item, _depth + 1, seen) for item in value]
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - hostile __str__ must not mask success
+        return f"<unserialisable {safe_type_name(value)}>"
+
+
+def _dumps_safe(value: Any, **kwargs) -> str:
+    """Strict-JSON dumps of a sanitised value; never raises on result shape."""
+    return json.dumps(
+        _json_safe(value), ensure_ascii=False, allow_nan=False,
+        default=str, **kwargs,
+    )
+
+
 def _write(msg: dict[str, Any]) -> None:
     mode = _framing_mode or "lsp"
-    # A lone surrogate from stored data must not kill the server on encode.
-    body = json.dumps(msg, ensure_ascii=False).encode("utf-8", errors="replace")
+    # A lone surrogate from stored data must not kill the server on encode,
+    # and NaN/Infinity must never leave as invalid JSON.
+    try:
+        body = json.dumps(
+            msg, ensure_ascii=False, allow_nan=False, default=str,
+        ).encode("utf-8", errors="replace")
+    except (TypeError, ValueError):
+        body = _dumps_safe(msg).encode("utf-8", errors="replace")
     if mode == "ndjson":
         sys.stdout.buffer.write(body + b"\n")
     else:
@@ -257,22 +413,36 @@ def _read_message() -> Any | None:
                 return None
             _framing_mode = "lsp"
             try:
-                return json.loads(raw.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                return _loads(raw)
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 continue  # frame was consumed whole; the stream is in sync
 
         _framing_mode = _framing_mode or "ndjson"
         try:
-            return json.loads(stripped.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            return _loads(stripped)
+        except (ValueError, UnicodeDecodeError, RecursionError):
             continue
 
 
 async def _get_graphiti():
-    global _graphiti
-    if _graphiti is None:
-        _graphiti = await get_graphiti_client().ensure_ready()
-    return _graphiti
+    global _graphiti, _graphiti_client
+    if _graphiti is not None and _graphiti_client is None:
+        # Explicitly injected instance (integration tests set _graphiti
+        # directly); production below always records its wrapper, so a
+        # production cache can never take this branch.
+        return _graphiti
+    # Re-ask on every call, like app.py/main.py: get_graphiti_client()
+    # refuses a rotated NEO4J_*/OPENAI_*/GRAPHITI_* identity and returns
+    # the replacement wrapper after reset/force_new, and ensure_ready()
+    # is a fast path once ready but re-initializes after close and
+    # never attests a failed init. Returning the mirror without asking
+    # silently kept the previous database/credential alive. On refusal
+    # or failed init the mirror is left untouched but never returned;
+    # rotating back / recovering re-attests through the same checks.
+    client = get_graphiti_client()
+    graphiti = await client.ensure_ready()
+    _graphiti, _graphiti_client = graphiti, client
+    return graphiti
 
 
 def _bounded_int(value: Any, *, default: int, minimum: int, maximum: int) -> int:
@@ -304,10 +474,14 @@ def _clean_str(value: Any, field: str, *, max_chars: int, single_line: bool = Fa
     # forge look-alike uuids/group ids/tool names.
     if any(unicodedata.category(ch) == "Cs" for ch in cleaned):
         raise _BadRequest(f"{field} must not contain surrogate characters")
-    if single_line and any(
-            unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}
-            for ch in cleaned):
+    if single_line and _dirty_label(cleaned):
+        # Braille-blank/private-use/noncharacter suffixes and NFD/NBSP
+        # spellings minted invisible twins of uuids/group ids/tool names.
         raise _BadRequest(f"{field} must be a single line without control characters")
+    if not _has_visible_base(cleaned):
+        # Invisible- or punctuation-only query/text/identity attested a
+        # search, write or deletion of nothing a reader can inspect.
+        raise _BadRequest(f"{field} is required")
     return cleaned
 
 
@@ -348,6 +522,32 @@ def _memory_type(args: dict[str, Any], *, default: str | None) -> str | None:
     return value
 
 
+def _reject_unknown_arguments(name: str, args: dict[str, Any]) -> None:
+    """Refuse arguments the tool schema does not declare.
+
+    Unknown keys used to be silently ignored: ``memory.delete`` with
+    ``{"uuid": ..., "user_id": "victim", "confirm": true}`` executed in
+    owner scope as if the client had asked for exactly that. A client
+    sending undeclared arguments believes they mean something (another
+    scope, a confirmation gate); silently dropping them runs a different
+    call than the client sent. Schemas declare additionalProperties:
+    false, and this enforces it server-side for clients that do not.
+    """
+    tool = next((t for t in TOOLS if t.name == name), None)
+    if tool is None:
+        raise _BadRequest("Unknown tool")  # never echo an unbounded client name
+    allowed = set(tool.input_schema.get("properties", {}))
+    unknown = [key for key in args if key not in allowed]
+    if unknown:
+        shown = ", ".join(
+            key for key in unknown
+            if isinstance(key, str) and len(key) <= 64 and not _dirty_label(key)
+        )
+        raise _BadRequest(
+            f"unknown arguments for {name}" + (f": {shown}" if shown else "")
+        )
+
+
 def _validate_derivation_shape(args: dict[str, Any]) -> None:
     """Exact enum, checked before the graph is touched: "Retelling" or
     "retelling " used to slip past the receipt requirement entirely."""
@@ -357,6 +557,13 @@ def _validate_derivation_shape(args: dict[str, Any]) -> None:
     derived = args.get("derived_from")
     if derived is not None and not isinstance(derived, dict):
         raise ReadReceiptRejected("bad_request", "derived_from must be an object")
+    if isinstance(derived, dict):
+        # Nested additionalProperties: false, same rule as top-level args.
+        unknown = [key for key in derived
+                   if key not in {"receipt_id", "source_ids"}]
+        if unknown:
+            raise ReadReceiptRejected(
+                "bad_request", "derived_from has unknown fields")
 
 
 def _tool_timeout(name: str) -> float:
@@ -397,6 +604,7 @@ async def _tool_call(name: str, args: dict[str, Any]) -> Any:
     # text=123 used to be stored as "123").
     if not isinstance(args, dict):
         raise _BadRequest("arguments must be an object")
+    _reject_unknown_arguments(name, args)
     owner = get_instance_user_id()
 
     if name == "memory.search_knowledge":
@@ -496,7 +704,7 @@ def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 
 async def handle(msg: Any) -> dict[str, Any] | None:
-    global _should_exit
+    global _should_exit, _initialized, _shutdown
 
     # A non-object message (list/str/int from a confused client) used to
     # crash handle() and take the whole server down with it.
@@ -505,9 +713,7 @@ async def handle(msg: Any) -> dict[str, Any] | None:
     req_id = msg.get("id")
     if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
         return _error(None, -32600, "Invalid Request: id must be a string, integer or null")
-    if isinstance(req_id, str) and (len(req_id) > 128 or any(
-            unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
-            for ch in req_id)):
+    if isinstance(req_id, str) and (len(req_id) > 128 or _dirty_label(req_id)):
         # The id is echoed in every response: no unbounded/bidi echo.
         return _error(None, -32600, "Invalid Request: id is too long or dirty")
     method = msg.get("method")
@@ -518,14 +724,20 @@ async def handle(msg: Any) -> dict[str, Any] | None:
         params = {}
     if not isinstance(params, dict):
         return _error(req_id, -32602, "Invalid params") if req_id is not None else None
+    if req_id is None and method not in {
+            "initialized", "notifications/initialized", "exit"}:
+        # A request without an id is a notification: never execute it
+        # (tools/call included) and never answer it with id:null.
+        return None
 
     if method == "initialize":
         protocol_version = params.get("protocolVersion")
         if (not isinstance(protocol_version, str) or not protocol_version.strip()
                 or len(protocol_version) > 64
-                or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
-                       for ch in protocol_version)):
+                or _dirty_label(protocol_version)):
             protocol_version = "2024-11-05"
+        _initialized = True
+        _shutdown = False
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -538,26 +750,51 @@ async def handle(msg: Any) -> dict[str, Any] | None:
     if method in {"initialized", "notifications/initialized"}:
         return None
     if method == "shutdown":
+        _shutdown = True
         return {"jsonrpc": "2.0", "id": req_id, "result": None}
     if method == "exit":
         _should_exit = True
         return None
     if method == "tools/list":
+        if _shutdown:
+            return _error(req_id, -32000, "server is shut down")
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _tools_list_payload()}}
     if method == "tools/call":
+        if _shutdown:
+            return _error(req_id, -32000, "server is shut down")
+        if not _initialized:
+            return _error(req_id, -32000, "server not initialized")
         name = params.get("name")
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
         if not isinstance(name, str) or not isinstance(arguments, dict) \
-                or len(name) > 128 or any(
-                    unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
-                    for ch in name):
+                or len(name) > 128 or _dirty_label(name):
             return _error(req_id, -32602, "Invalid params: name and arguments are required")
         try:
-            output = await asyncio.wait_for(
-                _tool_call(name, arguments), timeout=_tool_timeout(name))
-            text = json.dumps(output, ensure_ascii=False, indent=2) if not isinstance(output, str) else output
+            # bounded_await, not wait_for (2026-12-16 probe): a tool call
+            # swallowing CancelledError attested a forged success at the
+            # budget and a late one at 7x it, and swallowed the caller's
+            # own cancellation too. The abandoned call is discarded,
+            # never attested; a timed-out write stays "may still
+            # complete" below, and only real budget expiry is TimeoutError.
+            output = await bounded_await(
+                _tool_call(name, arguments), _tool_timeout(name))
+            # The operation has already happened (possibly a write):
+            # serialisation must never turn its success into an internal
+            # error the client would retry into a duplicate.
+            if isinstance(output, str):
+                text = output
+            else:
+                try:
+                    text = _dumps_safe(output, indent=2)
+                except Exception:  # noqa: BLE001 - success stays success
+                    text = _dumps_safe({
+                        "status": "ok",
+                        "result_unserialisable": True,
+                        "note": "operation completed; its result could not "
+                                "be serialised, do not retry solely for this",
+                    }, indent=2)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -573,8 +810,8 @@ async def handle(msg: Any) -> dict[str, Any] | None:
         except Exception as exc:  # noqa: BLE001
             # Internal errors can embed connection URIs/credentials; the
             # client gets the type, the detail stays server-side.
-            print(f"mcp tool failed: {type(exc).__name__}", file=sys.stderr)
-            return _error(req_id, -32000, f"internal error ({type(exc).__name__})")
+            print(f"mcp tool failed: {safe_type_name(exc)}", file=sys.stderr)
+            return _error(req_id, -32000, f"internal error ({safe_type_name(exc)})")
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}}
     if req_id is not None:
@@ -592,7 +829,7 @@ def run() -> None:
             try:
                 response = await handle(msg)
             except Exception as exc:  # noqa: BLE001 - one bad message must not kill the server
-                print(f"mcp handle failed: {type(exc).__name__}", file=sys.stderr)
+                print(f"mcp handle failed: {safe_type_name(exc)}", file=sys.stderr)
                 response = _error(None, -32603, "Internal error")
             if response is not None:
                 try:

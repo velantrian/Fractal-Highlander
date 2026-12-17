@@ -3,15 +3,20 @@
 
 The bearer token must never travel over plain HTTP to a non-loopback
 host, and the owner id comes from instance config, not a stale default.
+/remember and /chat write into the owner's real memory, so -- like the
+sibling manual clients -- running this needs --allow-real-memory.
 """
+import argparse
 import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _api_client import auth_headers, validated_base  # noqa: E402
-from _diagnostics import bounded, inert, owner_id  # noqa: E402
+from _api_client import (  # noqa: E402
+    auth_headers, require_real_memory_ack, validated_base,
+)
+from _diagnostics import bounded, inert, owner_id, safe_type_name  # noqa: E402
 
 # Kept as module globals for operator/test compatibility; the rules
 # themselves live in _api_client so every manual client shares them.
@@ -73,9 +78,18 @@ def interactive() -> None:
             print("Unknown command")
 
 
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--allow-real-memory", action="store_true",
+                        help="acknowledge writes into the owner's real memory")
+    args = parser.parse_args(argv)
+    require_real_memory_ack(args.allow_real_memory, "manual_chat_api")
+    interactive()
+
+
 if __name__ == "__main__":
     try:
-        interactive()
+        main()
     except Exception as exc:  # noqa: BLE001 - error text may embed the URL/token path
-        print(f"❌ {type(exc).__name__}", file=sys.stderr)
+        print(f"❌ {safe_type_name(exc)}", file=sys.stderr)
         raise SystemExit(1) from None

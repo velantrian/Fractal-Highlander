@@ -122,7 +122,7 @@ async def test_llm_reasoning_effort_only_for_reasoning_models(monkeypatch):
         async def create(self, **kwargs):
             seen.update(kwargs)
             return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")]
             )
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))

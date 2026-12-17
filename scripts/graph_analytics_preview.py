@@ -15,13 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.derived_graph import plan_gds_analysis  # noqa: E402
 
 
+# CLI names are bare algorithm labels; the planner allowlists only
+# gds.* read procedures, so each label maps to its procedure name.
 ALGORITHMS = {
-    "louvain": "community detection",
-    "leiden": "community detection",
-    "pagerank": "centrality",
-    "betweenness": "centrality",
-    "shortest-path": "pathfinding",
-    "link-prediction": "prediction/research",
+    "louvain": ("community detection", "gds.louvain"),
+    "leiden": ("community detection", "gds.leiden"),
+    "pagerank": ("centrality", "gds.pageRank"),
+    "betweenness": ("centrality", "gds.betweenness"),
+    "shortest-path": ("pathfinding", "gds.shortestPath"),
+    "link-prediction": ("prediction/research", "gds.linkPrediction"),
 }
 
 
@@ -36,11 +38,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     plan = plan_gds_analysis(
-        algorithm=args.algorithm,
+        algorithm=ALGORITHMS[args.algorithm][1],
         mode=args.mode,
         projection=args.projection,
     )
-    plan["role"] = ALGORITHMS[args.algorithm]
+    plan["role"] = ALGORITHMS[args.algorithm][0]
     plan["execution"] = "NOT_RUN"
     plan["predicted_links_are_facts"] = False
     print(json.dumps(plan, ensure_ascii=False, indent=2))

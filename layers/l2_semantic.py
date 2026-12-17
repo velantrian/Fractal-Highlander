@@ -7,7 +7,14 @@ import unicodedata
 from collections.abc import Sequence
 
 from core import get_graphiti_client
+from core.driver_bounds import bounded_await
 from core.erasure_guard import visible_node
+from core.text_utils import (
+    IDENTITY_RARE_GLYPH_SKELETON,
+    is_mixed_script_identifier,
+    MC_VIRAMA_GLYPHS,
+    safe_type_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -18,9 +25,133 @@ MAX_L2_SOURCES_PER_COMMUNITY = 6
 MAX_L2_SOURCE_CHARS = 600
 MAX_L2_ENTITY_CHARS = 200
 MAX_L2_COMMUNITIES = 5
+# Post-trust-gate fetch window: far past the render cap, so rows the
+# Python re-validation rejects cannot hide a trusted community behind
+# a single probe row. A full window means the query may have truncated
+# more communities, which the rendering must name as partial.
+MAX_L2_FETCH_COMMUNITIES = 51
 _build_lock = asyncio.Lock()
 # Cc/Cf controls (incl. bidi overrides and zero-width marks), regex-fast.
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]")
+_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029"
+    r"\u202a-\u202e\u2060-\u2064\u2066-\u206f\u20d0-\u20ff\ufe00-\ufe0f"
+    r"\ufeff\ufff9-\ufffb\U000e0100-\U000e01ef]"
+)
+_MAX_RAW_ID = 4096
+_MAX_CONTENT_SCAN = 65536
+_QUERY_TIMEOUT_SECONDS = 30.0
+
+
+def _plain_capped(value, cap: int) -> str | None:
+    """Plain str from stored characters; subclass hooks never speak.
+
+    A LyingStr("evil").strip() == "personal" must not expand the trust
+    allow-list, and a forged entity name must not query another identity.
+    Length is read via the base class before any copy.
+    """
+    if not isinstance(value, str) or str.__len__(value) > cap:
+        return None
+    return str.__getitem__(value, slice(None))
+
+
+# Invisible despite a letter/symbol category: Hangul fillers, braille
+# pattern blank, object replacement, combining grapheme joiner and Khmer
+# inherent vowels. Cn (unassigned, incl. noncharacters) and Co (private
+# use) render as nothing or as a local glyph.
+_INVISIBLE_BLANKS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159")
+# Invisible format-Mn (same set as core/types): Mongolian FVS, Egyptian
+# mirror/damaged modifiers, Khitan filler. Category Mn, so category-C
+# refusal missed them; explicit here, not via mixed-script heuristic.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+# Mc viramas / musical stems render as nothing alone: «personal»+U+A9C0
+# minted a twin group/origin label past _plain_exact trust equality.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
+def _has_invisible(text: str) -> bool:
+    return _CONTROL_RE.search(text) is not None or any(
+        unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp", "Cn", "Co"}
+        or ch in _INVISIBLE_BLANKS or ch in _FORMAT_MN or ch in _MC_VIRAMAS
+        for ch in text
+    )
+
+
+def _has_visible_base(text: str) -> bool:
+    """A letter/digit/symbol the reader can actually see.
+
+    Combining-only (Mn/Me) and punctuation-only spellings render as
+    nothing or as bare punctuation: as an entity name they query a
+    phantom, as an id they attest a phantom node, and as source
+    content they attest lineage the reader cannot inspect. Blank
+    glyphs carry visible categories (U+2800 So, U+3164 Lo), so they
+    are excluded explicitly; emoji (So) and Cyrillic/café stay.
+    """
+    # Letter/digit/other-symbol only: bare «$»/«€»/«+» (Sc/Sm) attested
+    # a phantom entity/id/source (same rule as the experience writer).
+    return any(
+        ch not in _INVISIBLE_BLANKS and ch not in _FORMAT_MN and ch not in _MC_VIRAMAS
+        and (unicodedata.category(ch)[0] in "LN"
+             or unicodedata.category(ch) == "So")
+        for ch in text
+    )
+
+
+def _consume_abandoned(task: "asyncio.Task") -> None:
+    try:
+        if not asyncio.Task.cancelled(task):
+            asyncio.Task.exception(task)
+    except BaseException:
+        pass
+
+
+async def _bounded_build(awaitable, timeout_seconds: float):
+    """Bound a community build, including budgets past bounded_await's cap.
+
+    bounded_await refuses budgets over 3600s, while maintenance may
+    legitimately allow up to 86400s. Long budgets run in <=3600s
+    bounded chunks over a shielded exact task of ours, so a build
+    swallowing CancelledError can neither attest a forged completion
+    after the budget nor hang the caller (and its single-flight lock)
+    past it; the abandoned build is cancelled and discarded.
+    """
+    if timeout_seconds <= 3600.0:
+        return await bounded_await(awaitable, timeout_seconds)
+    if isinstance(awaitable, asyncio.Future) and type(awaitable) not in (
+            asyncio.Future, asyncio.Task):
+        try:
+            if isinstance(awaitable, asyncio.Task):
+                asyncio.Task.cancel(awaitable)
+            else:
+                asyncio.Future.cancel(awaitable)
+        except BaseException:
+            pass
+        raise RuntimeError("driver call returned an untrusted future type")
+
+    async def _run():
+        return await awaitable
+
+    task = asyncio.ensure_future(_run())  # exact Task, ours
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    try:
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError("driver call timed out")
+            try:
+                return await bounded_await(
+                    asyncio.shield(task), min(3600.0, remaining))
+            except TimeoutError:
+                if loop.time() >= deadline:
+                    raise
+                continue  # chunk expired, budget has not
+    except BaseException:
+        task.cancel()
+        task.add_done_callback(_consume_abandoned)
+        raise
 
 
 async def trigger_community_build(graphiti, *, timeout_seconds: float = 1800.0):
@@ -30,8 +161,7 @@ async def trigger_community_build(graphiti, *, timeout_seconds: float = 1800.0):
     racing the first, and a hung build cannot block maintenance forever.
     """
     if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
+        type(timeout_seconds) not in (int, float)
         or not math.isfinite(timeout_seconds)
         or not 0 < timeout_seconds <= 86400
     ):
@@ -44,11 +174,16 @@ async def trigger_community_build(graphiti, *, timeout_seconds: float = 1800.0):
     async with _build_lock:
         try:
             logger.info("Starting L2 community build...")
-            await asyncio.wait_for(build(), timeout=float(timeout_seconds))
+            # bounded, not wait_for (2026-12-16 probe): a build
+            # swallowing CancelledError attested forged completion
+            # after the budget and held the single-flight lock.
+            await _bounded_build(build(), float(timeout_seconds))
             logger.info("L2 community build completed.")
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             # Type only: provider/driver errors can embed credentials or URIs.
-            logger.error("Failed to build communities: %s", type(exc).__name__)
+            logger.error("Failed to build communities: %s", safe_type_name(exc))
             raise
 
 
@@ -58,25 +193,95 @@ def _clean_entity_name(entity_name: str) -> str:
     Cypher ``CONTAINS ''`` matches every Entity, so an empty/blank name would
     pull trusted context for the whole graph instead of one entity.
     """
-    if not isinstance(entity_name, str):
+    plain = _plain_capped(entity_name, _MAX_RAW_ID)
+    if plain is None:
         raise ValueError("entity_name must be a string")
-    name = entity_name.strip()
+    name = plain.strip()
     if not name or len(name) > MAX_L2_ENTITY_CHARS:
         raise ValueError("entity_name must be 1..200 characters")
-    if any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in name):
+    if (
+        _has_invisible(name)
+        or not _has_visible_base(name)
+        # A non-plain space (NBSP, ideographic space) renders as the word
+        # gap yet queries a different substring: a twin spelling of the
+        # same visible entity name. NFKC-unstable spellings (NFD, fullwidth,
+        # ligatures) are the same twin; refuse, never canonicalise, so the
+        # rendered header attests exactly what was queried.
+        or any(unicodedata.category(ch) == "Zs" and ch != " " for ch in name)
+        or unicodedata.normalize("NFKC", name) != name
+        or any(is_mixed_script_identifier(word) for word in name.split())
+    ):
         raise ValueError("entity_name must not contain control characters")
     return name
 
 
 def _clean_id(value) -> str:
-    if not isinstance(value, str):
+    plain = _plain_capped(value, _MAX_RAW_ID)
+    if plain is None:
         return ""
-    cleaned = value.strip()
-    if not cleaned or len(cleaned) > 256:
+    # No silent canonicalisation: NFKC-folding an NFD/fullwidth stored uuid
+    # (or stripping padding) attests a provenance id that is not the stored
+    # id, so downstream lookup misses or binds a different node. Require
+    # the exact stored string to already be clean and NFKC-stable.
+    if (
+        not plain
+        or len(plain) > 256
+        or plain != plain.strip()
+        or any(ch.isspace() for ch in plain)
+        or _has_invisible(plain)
+        or not _has_visible_base(plain)
+        or unicodedata.normalize("NFKC", plain) != plain
+        or is_mixed_script_identifier(plain)
+    ):
         return ""
-    if any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in cleaned):
-        return ""
-    return cleaned
+    return plain
+
+
+# Visual-twin skeleton for community/source dedupe keys (same registries
+# as Observer/access_gate/provenance_persistence, probed 2026-12-16):
+# _clean_id refuses mixed-script ids, but pure-script twins passed it and
+# casefold keys counted them twice — all-Cyrillic "асе" beside Latin
+# "ace", "log1" beside "logl", "O0" beside "00" rendered as two
+# communities / two independent owner sources, and both ids entered
+# provenance. Upper twins fold before casefold so В/B, Н/H, Т/T survive;
+# same-script l/I/1 and O/0 fold too. S/5, Z/2, B/8 and multi-glyph
+# rn/m, cl/d stay distinct. Stored/rendered ids verbatim, first wins; a
+# single twin-shaped id alone stays valid.
+_IDENTITY_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "у": "y", "х": "x", "ѕ": "s",
+    "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t",
+    "υ": "u", "χ": "x", "ι": "i", "κ": "k",
+    "ν": "v", "ω": "w", "ε": "e", "η": "n",
+})
+_IDENTITY_SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
+    "А": "A", "В": "B", "Е": "E", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
+    "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z",
+})
+_IDENTITY_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
+
+
+def _identity_key(value: str) -> str:
+    # Upper/rare fold before NFKC (lunate sigma), as in provenance.
+    return unicodedata.normalize(
+        "NFKC", value.translate(_IDENTITY_SKELETON_UPPER)
+    ).translate(_IDENTITY_SKELETON_UPPER).casefold() \
+        .translate(_IDENTITY_SKELETON).translate(_IDENTITY_SAME_SCRIPT)
+
+
+def _plain_exact(value) -> str | None:
+    """Exact plain label (group/origin) or None; no stripping into trust."""
+    plain = _plain_capped(value, _MAX_RAW_ID)
+    if plain is None or plain != plain.strip() or _has_invisible(plain):
+        return None
+    return plain
 
 
 def _render_source(content: str) -> str:
@@ -84,9 +289,46 @@ def _render_source(content: str) -> str:
 
     Owner text is data, not structure: newlines/bidi controls inside it must
     not forge community headers or extra bullets in the rendered context.
+    Head-bounded via the base class: a multi-megabyte field (or a str
+    subclass with lying hooks) cannot stall rendering before the cap.
     """
-    flattened = " ".join(_CONTROL_RE.sub(" ", content).split())
-    return flattened[:MAX_L2_SOURCE_CHARS]
+    if not isinstance(content, str):
+        return ""
+    head = str.__getitem__(content, slice(0, _MAX_CONTENT_SCAN))
+    flattened = " ".join(_CONTROL_RE.sub(" ", head).split())
+    if _has_invisible(flattened):
+        # Private-use/noncharacter/blank glyphs survive the control regex:
+        # invisible-only content must render empty, never attest a source
+        # the reader cannot see (phantom lineage).
+        flattened = " ".join(
+            "".join(
+                " "
+                if unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp", "Cn", "Co"}
+                or ch in _INVISIBLE_BLANKS or ch in _FORMAT_MN or ch in _MC_VIRAMAS
+                else ch
+                for ch in flattened
+            ).split()
+        )
+    # Honest truncation: a source cut at the render cap (or with an
+    # unexamined tail beyond the scan bound) must not read as complete
+    # evidence — a negation past the cut would silently flip meaning
+    # while provenance attests the whole source (probed 2026-12-16).
+    truncated = len(flattened) > MAX_L2_SOURCE_CHARS
+    if not truncated and str.__len__(content) > _MAX_CONTENT_SCAN:
+        tail = str.__getitem__(
+            content, slice(_MAX_CONTENT_SCAN, 2 * _MAX_CONTENT_SCAN))
+        truncated = any(not ch.isspace() for ch in tail) or (
+            str.__len__(content) > 2 * _MAX_CONTENT_SCAN
+            and not tail.strip())
+    rendered = flattened[:MAX_L2_SOURCE_CHARS]
+    if truncated:
+        rendered = rendered[:MAX_L2_SOURCE_CHARS - 3] + "..."
+    if not _has_visible_base(rendered):
+        # Combining-only/punctuation-only content is phantom lineage:
+        # it must not enter provenance as a rendered source. Checked
+        # after truncation: a visible base beyond the cap is not shown.
+        return ""
+    return rendered
 
 
 def _normalize_allowed_groups(allowed_group_ids: Sequence[str] | None) -> list[str]:
@@ -100,15 +342,20 @@ def _normalize_allowed_groups(allowed_group_ids: Sequence[str] | None) -> list[s
 
     if isinstance(allowed_group_ids, (str, bytes, dict)):
         raise ValueError("allowed_group_ids must be a collection of group names")
+    if isinstance(allowed_group_ids, (list, tuple)) and type(
+        allowed_group_ids
+    ) not in (list, tuple):
+        raise ValueError("allowed_group_ids must be a collection of group names")
     groups = []
     # Bounded scan: an endless/huge iterable must not hang the caller.
     for index, group in enumerate(allowed_group_ids):
         if index >= 100:
             raise ValueError("allowed_group_ids has too many entries")
-        if not isinstance(group, str):
+        plain = _plain_capped(group, _MAX_RAW_ID)
+        if plain is None:
             raise ValueError("allowed_group_ids entries must be strings")
-        if group.strip():
-            groups.append(group.strip())
+        if plain.strip():
+            groups.append(plain.strip())
     groups = list(dict.fromkeys(groups))
     if not groups:
         raise ValueError("L2 semantic context requires at least one allowed group")
@@ -159,9 +406,6 @@ async def get_l2_semantic_context_with_sources(
       AND c.group_id IN $allowed_groups
       AND c.group_id = matched.group_id
     WITH DISTINCT c
-    ORDER BY coalesce(c.level, 0) ASC, c.uuid ASC
-    LIMIT 5
-
     MATCH (c)-[:HAS_MEMBER]->(member:Entity)
     WHERE """ + visible_node("member") + """
       AND member.group_id = c.group_id
@@ -176,6 +420,7 @@ async def get_l2_semantic_context_with_sources(
          }) WHERE p.uuid IS NOT NULL] AS provenance
     WITH c, collect({
         uuid: member.uuid,
+        group_id: member.group_id,
         tainted: coalesce(member.has_non_owner_source, false),
         provenance: provenance
     }) AS members
@@ -188,33 +433,48 @@ async def get_l2_semantic_context_with_sources(
         )
     )
     RETURN c.uuid AS uuid,
+           c.group_id AS group_id,
            c.level AS level,
            members AS members
     ORDER BY coalesce(c.level, 0) ASC, c.uuid ASC
-    LIMIT 5
+    LIMIT """ + str(MAX_L2_FETCH_COMMUNITIES) + """
     """
+    # No LIMIT before the trust gate above: a pre-gate limit lets
+    # untrusted communities crowd every trusted one out of the fetch,
+    # and the context then reads as complete (probed 2026-12-16).
 
-    try:
+    async def _fetch():
         if hasattr(driver, "execute_query"):
             res = await driver.execute_query(
                 query,
                 name=entity_name,
                 allowed_groups=allowed_groups,
             )
-            records = res.records
-        else:
-            async with driver.session() as session:
-                res = await session.run(
-                    query,
-                    name=entity_name,
-                    allowed_groups=allowed_groups,
-                )
-                records = await res.list()
+            return res.records
+        async with driver.session() as session:
+            res = await session.run(
+                query,
+                name=entity_name,
+                allowed_groups=allowed_groups,
+            )
+            return await res.list()
+
+    try:
+        # A hung driver must not hang the fast context route forever.
+        # bounded_await, not wait_for (2026-12-16 probe): a driver
+        # swallowing CancelledError returned forged records after the
+        # budget and they rendered as trusted L2 context with source
+        # ids attested; a swallowing loop hung wait_for past it.
+        records = await bounded_await(_fetch(), _QUERY_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        raise  # outer cancellation is not "context unavailable"
     except Exception as exc:
-        logger.warning("L2 community query failed: %s", type(exc).__name__)
+        logger.warning("L2 community query failed: %s", safe_type_name(exc))
         return "L2 Context: trusted community structure unavailable; rebuild/repair provenance and retry.", []
 
     if records is None or isinstance(records, (str, bytes, dict)):
+        return None, []
+    if isinstance(records, (list, tuple)) and type(records) not in (list, tuple):
         return None, []
     try:
         records = iter(records)
@@ -227,66 +487,128 @@ async def get_l2_semantic_context_with_sources(
     seen_communities: set[str] = set()
 
     def _get(obj, key):
+        # Dict subclasses can forge get(); read stored values via the base
+        # class. A real driver Record is not a dict and keeps its get(),
+        # with every value exact-validated below.
         try:
+            if isinstance(obj, dict):
+                return dict.get(obj, key)
             return obj.get(key) if hasattr(obj, "get") else obj[key]
         except Exception:
             return None
 
     # Bounded scans throughout: driver records/members/provenance are
     # provider-shaped data; an endless or huge container must not hang
-    # this synchronous rendering loop.
+    # this synchronous rendering loop. Trust is re-validated in Python,
+    # not only in Cypher: a row the query should have excluded (tainted
+    # member, non-owner or foreign-group source, missing origin) must
+    # never render as trusted context if the driver returns it anyway.
+    # Any trust failure excludes the whole community, mirroring the
+    # Cypher all(...) gate; only display-malformed items are skipped.
     rendered_communities = 0
+    communities_capped = False
+    records_seen = 0
     for record_index, record in enumerate(records):
-        if record_index >= 50 or rendered_communities >= MAX_L2_COMMUNITIES:
+        if record_index >= MAX_L2_FETCH_COMMUNITIES:
             break
+        records_seen = record_index + 1
         community_uuid = _clean_id(_get(record, "uuid"))
-        if not community_uuid or community_uuid in seen_communities:
+        community_key = _identity_key(community_uuid)
+        # Provenance is one flat id list, so a community twin of an
+        # already-attested source (or vice versa below) would attest two
+        # ids rendering as one; dedupe across both kinds.
+        if (
+            not community_uuid
+            or community_key in seen_communities
+            or community_key in seen_sources
+        ):
             continue
-        seen_communities.add(community_uuid)
+        community_group = _plain_exact(_get(record, "group_id"))
+        if community_group not in allowed_groups:
+            continue
+        # Not marked seen yet: a tainted/malformed first row must not poison
+        # the uuid and block an honest later row for the same community.
         raw_level = _get(record, "level")
         level = (
             raw_level
-            if isinstance(raw_level, int)
-            and not isinstance(raw_level, bool)
-            and 0 <= raw_level <= 100
+            if type(raw_level) is int and 0 <= raw_level <= 100
             else "?"
         )
         members = _get(record, "members")
-        if not isinstance(members, (list, tuple)):
+        if type(members) not in (list, tuple) or not 1 <= len(members) <= 2000:
             continue
         # Collect first: a community enters provenance only if at least one
         # of its sources is actually rendered (no phantom lineage).
         rendered: list[str] = []
+        sources_capped = False
         rendered_ids: list[str] = []
-        for member_index, member in enumerate(members):
-            if member_index >= 2000 or len(rendered) >= MAX_L2_SOURCES_PER_COMMUNITY:
-                break
+        rendered_keys: set[str] = set()
+        trusted = True
+        for member in members:
             if not isinstance(member, dict):
-                continue
-            provenance = member.get("provenance")
-            if not isinstance(provenance, (list, tuple)):
-                continue
-            for item_index, item in enumerate(provenance):
-                if item_index >= 2000:
-                    break
-                if len(rendered) >= MAX_L2_SOURCES_PER_COMMUNITY:
-                    break
+                trusted = False
+                break
+            if _get(member, "tainted") is not False:
+                trusted = False
+                break
+            if _plain_exact(_get(member, "group_id")) != community_group:
+                trusted = False
+                break
+            if not _clean_id(_get(member, "uuid")):
+                trusted = False
+                break
+            provenance = _get(member, "provenance")
+            if type(provenance) not in (list, tuple) or not 1 <= len(provenance) <= 2000:
+                trusted = False
+                break
+            for item in provenance:
                 if not isinstance(item, dict):
+                    trusted = False
+                    break
+                if _plain_exact(_get(item, "origin_class")) != "owner":
+                    trusted = False
+                    break
+                if _plain_exact(_get(item, "group_id")) != community_group:
+                    trusted = False
+                    break
+                source_uuid = _clean_id(_get(item, "uuid"))
+                source_key = _identity_key(source_uuid)
+                if (
+                    not source_uuid
+                    or source_key in seen_sources
+                    or source_key in seen_communities
+                    or source_key == community_key
+                    or source_key in rendered_keys
+                ):
                     continue
-                source_uuid = _clean_id(item.get("uuid"))
-                raw_content = item.get("content")
-                if not source_uuid or source_uuid in seen_sources:
+                if len(rendered) >= MAX_L2_SOURCES_PER_COMMUNITY:
+                    # Marker only when a distinct source with real
+                    # content is actually hidden; duplicates/blanks
+                    # past the cap hide nothing.
+                    if not sources_capped and _render_source(
+                        _get(item, "content")
+                    ):
+                        sources_capped = True
                     continue
-                if not isinstance(raw_content, str):
-                    continue
-                content = _render_source(raw_content)
+                content = _render_source(_get(item, "content"))
                 if not content:
                     continue
-                seen_sources.add(source_uuid)
+                rendered_keys.add(source_key)
                 rendered_ids.append(source_uuid)
                 rendered.append(f"- {content}")
-        if not rendered:
+            if not trusted:
+                break
+        if not trusted or not rendered:
             continue
+        if rendered_communities >= MAX_L2_COMMUNITIES:
+            # A further trusted, renderable community exists past the
+            # cap (query fetches one probe row): name it instead of
+            # letting the context read as complete. It is neither
+            # rendered nor attested in provenance.
+            communities_capped = True
+            break
+        seen_communities.add(community_key)
+        seen_sources.update(rendered_keys)
         rendered_communities += 1
         source_ids.append(community_uuid)
         source_ids.extend(rendered_ids)
@@ -294,10 +616,25 @@ async def get_l2_semantic_context_with_sources(
             f"=== Community {community_uuid[:8]} (Level {level}) ==="
         )
         lines.extend(rendered)
+        if sources_capped:
+            lines.append("- … (more sources not shown)")
         lines.append("")
 
+    # A full fetch window means the query may have truncated further
+    # communities past it: partial, never silently complete/absent.
+    window_full = records_seen >= MAX_L2_FETCH_COMMUNITIES
     if not seen_sources:
+        if window_full:
+            return (
+                "L2 Context: partial — no trusted community in the "
+                "searched window; more may exist past it.",
+                [],
+            )
         return None, []
+    if communities_capped:
+        lines.append("… (more communities not shown)")
+    elif window_full:
+        lines.append("… (more communities may exist past the search window)")
     return "\n".join(lines).rstrip(), list(dict.fromkeys(source_ids))
 
 

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from _diagnostics import bounded, owner_id  # noqa: E402
 from api import create_upload_job, delete_upload_job, get_upload_job  # noqa: E402
 from core.graphiti_client import get_graphiti_client  # noqa: E402
+from core.text_utils import safe_type_name
 from knowledge.ingest import ingest_text_document  # noqa: E402
 
 
@@ -42,5 +43,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(test_ingest())
     except Exception as exc:  # noqa: BLE001 - no traceback: may embed credentials
-        print(f"Error: {type(exc).__name__}", file=sys.stderr)
+        print(f"Error: {safe_type_name(exc)}", file=sys.stderr)
         raise SystemExit(1) from None

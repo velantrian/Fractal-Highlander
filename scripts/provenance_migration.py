@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import get_graphiti_client  # noqa: E402
 from core.provenance_migration import apply_ready_plan, scan_legacy_derived  # noqa: E402
+from core.text_utils import safe_type_name
 
 
 async def run(apply: bool) -> int:
@@ -30,7 +31,7 @@ async def run(apply: bool) -> int:
                 applied.append(await apply_ready_plan(graphiti, plan))
             except Exception as exc:  # stop: later plans were not attempted
                 applied.append({**plan, "status": "APPLY_FAILED",
-                                "error_type": type(exc).__name__})
+                                "error_type": safe_type_name(exc)})
                 print(json.dumps({"mode": "APPLY_PARTIAL", "plans": applied,
                                   "not_attempted": len(plans) - index - 1},
                                  ensure_ascii=False, indent=2, default=str))

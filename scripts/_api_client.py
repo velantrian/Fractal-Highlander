@@ -17,22 +17,63 @@ from __future__ import annotations
 
 import os
 import sys
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _diagnostics import inert, owner_id  # noqa: E402,F401  (re-exported)
+from _diagnostics import inert, owner_id, safe_type_name  # noqa: E402,F401  (re-exported)
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_BASE = "http://127.0.0.1:8000"
 
 
+def _plain(value, field: str) -> str:
+    # Read stored characters through the base class: a str subclass
+    # overriding strip() attested an evil stored value as loopback/clean.
+    if not isinstance(value, str):
+        raise RuntimeError(f"{field} must be a string")
+    return str.__getitem__(value, slice(None))
+
+
+# Mc viramas / blank glyphs mint a twin host ("exam"+U+A9C0+"ple.com")
+# that would receive the bearer token beside the honest spelling.
+_BLANK_GLYPHS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159")
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+# Mirror of core.text_utils.MC_VIRAMA_GLYPHS (16): this module is
+# standalone (no core import), so the set is copied in full and
+# pinned by tests/test_mc_virama_outer_layers_hardening.py.
+_MC_VIRAMAS = frozenset(
+    "\ua953\ua9c0\u1b44\U000111c0\U00011235\U0001134d\U000116b6\U0001193d"
+    "\U0001d165\U0001d16d\u1715\u1734\u1baa\u1bf2\u1bf3\U00011f41"
+)
+
 def validated_base(base: str | None = None) -> str:
     """Return a safe API base URL or raise before any request is made."""
-    raw = (base if base is not None
-           else os.getenv("FRACTAL_API_BASE") or DEFAULT_BASE).strip().rstrip("/")
+    raw = _plain(base if base is not None
+                 else os.getenv("FRACTAL_API_BASE") or DEFAULT_BASE,
+                 "FRACTAL_API_BASE").strip().rstrip("/")
+    if len(raw) > 2048 or any(
+            ord(ch) < 0x21 or ord(ch) == 0x7F or ch == "\\"
+            or 0x80 <= ord(ch) <= 0x9F or ord(ch) in
+            {0x00AD, 0x061C, 0x180E, 0x200B, 0x200E, 0x200F, 0x2028,
+             0x2029, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2060,
+             0xFEFF} or 0xE000 <= ord(ch) <= 0xF8FF
+            or ch in _MC_VIRAMAS or ch in _BLANK_GLYPHS or ch in _FORMAT_MN
+            or unicodedata.category(ch) in {"Me", "Co", "Cn", "Cf"}
+            or "\ufe00" <= ch <= "\ufe0f"
+            or "\U000e0100" <= ch <= "\U000e01ef" for ch in raw):
+        raise RuntimeError("FRACTAL_API_BASE must be an http(s) URL")
     parsed = urlparse(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise RuntimeError("FRACTAL_API_BASE must be an http(s) URL") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise RuntimeError("FRACTAL_API_BASE must be an http(s) URL")
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise RuntimeError("FRACTAL_API_BASE must be an http(s) URL")
     if parsed.username or parsed.password:
@@ -46,31 +87,45 @@ def validated_base(base: str | None = None) -> str:
 
 
 def auth_headers(token: str | None = None) -> dict[str, str]:
-    raw = (token if token is not None
-           else os.getenv("FRACTAL_API_TOKEN") or "").strip()
+    raw = _plain(token if token is not None
+                 else os.getenv("FRACTAL_API_TOKEN") or "",
+                 "FRACTAL_API_TOKEN").strip()
     if not raw:
         raise RuntimeError("FRACTAL_API_TOKEN is required")
-    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in raw):
+    # ASCII printable only, capped: U+2028/NEL/NBSP/private-use passed
+    # the old control check and are header-line twins downstream; a
+    # 100k token is a templating accident, not a credential.
+    if len(raw) > 4096 or any(not 0x21 <= ord(ch) <= 0x7E for ch in raw):
         raise RuntimeError("FRACTAL_API_TOKEN must be a single header-safe line")
     return {"Authorization": f"Bearer {raw}"}
 
 
 def require_real_memory_ack(allowed: bool, what: str) -> None:
     """Gate: manual runs persist into the owner's memory, never silently."""
-    if not allowed:
+    # Exact True only: the truthy string "false" (an env/argparse
+    # accident) passed this gate and wrote into real memory.
+    if allowed is not True:
         print(
-            f"Refusing to run: {what} writes into the owner's real memory. "
-            "Re-run with --allow-real-memory if that is intended.",
+            f"Refusing to run: {inert(what)} writes into the owner's "
+            "real memory. Re-run with --allow-real-memory if that is "
+            "intended.",
             file=sys.stderr)
         raise SystemExit(2)
 
 
 def bounded_int(value: str, *, lo: int, hi: int, name: str) -> int:
     """argparse type: a manual load script must not become a load attack."""
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be an integer {lo}..{hi}") from None
+    if type(lo) is not int or type(hi) is not int:
+        raise ValueError(f"{name} must be an integer {lo}..{hi}")
+    # ASCII digits only, capped: int() also accepts "5_0", non-ASCII
+    # digits and 100k-digit strings -- none is an operator count.
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be an integer {lo}..{hi}")
+    text = str.__getitem__(value, slice(None)).strip()
+    if not text or len(text) > 18 or not text.isascii() \
+            or not text.lstrip("-").isdigit():
+        raise ValueError(f"{name} must be an integer {lo}..{hi}")
+    number = int(text)
     if not lo <= number <= hi:
         raise ValueError(f"{name} must be {lo}..{hi}")
     return number
@@ -78,6 +133,10 @@ def bounded_int(value: str, *, lo: int, hi: int, name: str) -> int:
 
 def reply_len(payload: object) -> int:
     """Length of a chat reply without printing the reply itself."""
-    if isinstance(payload, dict) and isinstance(payload.get("reply"), str):
-        return len(payload["reply"])
+    if isinstance(payload, dict):
+        # Base-class get/len: a dict subclass get() lie crashed here,
+        # a str subclass __len__ lie attested 999999 reply chars.
+        reply = dict.get(payload, "reply")
+        if isinstance(reply, str):
+            return str.__len__(reply)
     return 0
