@@ -1,5 +1,7 @@
 # 🏔️✨ Fractal Highlander 💎
 
+> 📜 **ИСТОРИЧЕСКИЙ ДОКУМЕНТ от 2026-12-15.** Числа ниже устарели: тестов давно не 17, contract_suite больше тысячи файлов. Актуальное описание — README.md. Базы опциональны и сменны: LadybugDB + SQLite, PostgreSQL/pgvector, Neo4j и Graphiti на выбор, не главные.
+
 ![Highlander](logo.webp)
 
 ## 🌿 Что это
@@ -24,4 +26,4 @@
 | 🧠 Fractal | память | 🟢 |
 | 🐞 Ladybug | граф без сервера | 🟢 |
 | 💾 SQLite | реестр | 🟢 |
-| 🧪 Тесты | 17 passed | 🟢 |
+| 🧪 Тесты | 17 passed (2026-12-15, исторически) | 📜 |

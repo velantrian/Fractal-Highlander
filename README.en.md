@@ -6,7 +6,7 @@ Fractal Highlander is a **sandbox research project** for a reliable partner arou
 
 ## Foundation
 
-The foundation is **memory, essence, provenance, verifier, Observer, and permission boundaries**. Graphiti, Neo4j, LadybugDB, SQLite, and other databases are replaceable tools, not the identity or foundation of the project. The current runtime still contains Graphiti/Neo4j paths inherited from Graphiti Fractal; the lab path uses LadybugDB + SQLite. Neo4j is optional and is not a blocker.
+The foundation is **memory, essence, provenance, verifier, Observer, and permission boundaries** — contracts, not a database. All storage backends are **optional and replaceable, chosen per deployment**: LadybugDB (lightweight local graph, current lab path with SQLite), SQLite (single-file registry and receipts), PostgreSQL with pgvector (a worthy adult-deployment option: transactions, multi-user, facts and embeddings in one database), Neo4j (optional external graph, Cypher), and Graphiti (optional episodic graph memory). Neo4j and Graphiti are **options, not the main path and not blockers**. Embeddings and the NLI semantic verifier are likewise replaceable components; the NLI verifier is not in runtime yet, so paraphrase honestly returns `UNKNOWN`. The current runtime still contains inherited Graphiti/Neo4j paths; the lab path uses LadybugDB + SQLite.
 
 The LLM is a replaceable voice speaking through the system, not an authority by itself. Retrieval is not evidence, frequency is not authority, and derived memory is not proof.
 
@@ -16,7 +16,7 @@ The LLM is a replaceable voice speaking through the system, not an authority by 
 - `core/verifier.py` — deterministic quote/answer verification. Without an NLI checker, paraphrase/entity substitution fails closed as `UNKNOWN` instead of false `CONFIRMED`. An NLI hook exists, but no semantic NLI verifier is wired into runtime.
 - `core/observer.py` — Observer planning/context. `core/observer_stage_log.py` — append-only hash-chained reasoning stage log; sandbox contour, not wired into Agent v6 runtime.
 - `core/crystal_titan_mentaury_contracts.py` — point contracts: Crystal span+hash provenance, Titan planner budget/VoI, Mentaury EPR active doubt. Tested in sandbox; not wired into runtime.
-- `tests/` — 875 `test_*.py` files; `tests/contract_suite.txt` lists 858 contract files.
+- `tests/` — 1084 `test_*.py` files; `tests/contract_suite.txt` lists 1067 contract files.
 - Test collection on 2026-12-17: **43,734 tests collected**.
 - Lab check on 2026-12-17: **311 passed** (`make test-lab`, LadybugDB + SQLite).
 - Focused check: suite guard + Crystal/Titan/Mentaury contracts + Observer stage log — **27 passed**.

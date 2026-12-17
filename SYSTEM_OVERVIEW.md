@@ -1,8 +1,8 @@
-# 🗺️ Fractal Memory — Human System Overview
+# 🗺️ Fractal Highlander — Human System Overview
 
-> **Назначение:** подробная человеко-ориентированная карта Graphiti Fractal.
+> **Назначение:** подробная человеко-ориентированная карта Fractal Highlander.
 >
-> Этот документ объясняет **зачем существует система, как она устроена, что уже реально работает, где проходят границы доверия и чем её архитектурный акцент отличается от других подходов к памяти AI**.
+> Основа системы — **контракты: память, суть, provenance, verifier, Observer и границы разрешений**, а не конкретная база. Все хранилища **опциональны и сменны**: LadybugDB + SQLite (нынешний lab-путь), PostgreSQL с pgvector (опция взрослого развёртывания), Neo4j и Graphiti (варианты на выбор, не главный путь и не блокеры). Ниже по тексту встречаются исторические описания унаследованного Graphiti/Neo4j runtime — это один из сменных инструментов, а не фундамент проекта.
 >
 > 🤖 AI coding agents и автоматические аудиторы должны начинать не отсюда, а с [`docs/ai/README.md`](docs/ai/README.md).
 
@@ -12,9 +12,9 @@
 
 ## 👋 L0 — что такое Fractal за 30 секунд
 
-**Fractal Memory** — local-first память для AI-агента поверх **Graphiti + Neo4j**.
+**Fractal Highlander** — local-first память и проверка для AI-агента поверх **контрактов**, с опциональными сменными базами: LadybugDB + SQLite, PostgreSQL/pgvector, Neo4j или Graphiti на выбор.
 
-Она не пытается быть вторым графовым движком и не объявляет всё найденное истиной. Graphiti отвечает за temporal/episodic graph semantics, Neo4j — за durable graph persistence, а Fractal добавляет безопасные границы вокруг ingestion, retrieval, namespaces, chat persistence, provenance и memory lifecycle.
+Она не пытается быть вторым графовым движком и не объявляет всё найденное истиной. Выбранная база отвечает только за хранение и поиск, а Fractal добавляет безопасные границы вокруг ingestion, retrieval, namespaces, chat persistence, provenance и memory lifecycle. Neo4j и Graphiti — опциональные инструменты, не главные и не обязательные.
 
 ```text
 👤 человек / 🤖 агент
@@ -223,8 +223,8 @@ Concurrent duplicate protection закрывается на app-boundary unique 
 
 | Область | Статус | Что это означает |
 |---|---|---|
-| 🕸️ Graphiti temporal graph memory | ✅ **ACTIVE** | основной memory semantics path |
-| 🗄️ Neo4j 5.26 LTS | ✅ **ACTIVE** | основной durable graph backend |
+| 🕸️ Graphiti temporal graph memory | 🔬 **OPTIONAL** | опциональный инструмент на выбор, не главный путь |
+| 🗄️ Neo4j 5.26 LTS | 🔬 **OPTIONAL** | опциональный внешний граф, не блокер |
 | 🧩 Scoped namespaces | ✅ **ACTIVE** | `personal/project/knowledge/experience`; imports изолирован |
 | 🔎 Adaptive recall | ✅ **ACTIVE** | `off / auto / always` без второго classifier LLM |
 | 💬 Chat persistence | ✅ **ACTIVE** | persisted turns + bounded summary lifecycle |
@@ -238,8 +238,8 @@ Concurrent duplicate protection закрывается на app-boundary unique 
 | 📥 External imports | 🟡 **ISOLATED** | explicit apply, но origin остаётся untrusted |
 | 🪜 L1/L2/L3 | ✅ / 🟡 | operational views; L3 — bounded synthesis, не Canon |
 | 🕸️ Microsoft GraphRAG / KAG / CAG | 🔬 **RESEARCH** | не параллельные active pipelines |
-| 🗃️ PostgreSQL / pgvector | 🔬 **ADJACENT** | не active memory authority |
-| 🐞 LadybugDB / Kuzu alternatives | 🔬 **RESEARCH** | migration не активирована |
+| 🗃️ PostgreSQL / pgvector | 🔬 **OPTIONAL** | достойная опция взрослого развёртывания: транзакции, факты и эмбеддинги в одной базе |
+| 🐞 LadybugDB + SQLite | ✅ **LAB** | нынешний лабораторный путь |
 | 🧮 Causal / GDS write-back | ❌ **NOT AUTHORIZED** | read-side research не равен runtime adoption |
 | 🚀 Production authorization | ❌ **NOT CLAIMED** | green CI ≠ production authorization |
 

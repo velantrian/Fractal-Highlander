@@ -6,7 +6,7 @@ Fractal Highlander — **исследовательская песочница**
 
 ## Основа
 
-Основа — **память, суть, provenance, verifier, Observer и границы разрешений**. Graphiti, Neo4j, LadybugDB, SQLite и другие базы — сменные инструменты, а не идентичность и не фундамент проекта. В текущем runtime ещё есть пути Graphiti/Neo4j, унаследованные от Graphiti Fractal; lab-путь использует LadybugDB + SQLite. Neo4j необязателен и не является блокером.
+Основа — **память, суть, provenance, verifier, Observer и границы разрешений**, то есть контракты, а не база. Все хранилища **опциональны и сменны, выбираются под развёртывание**: LadybugDB (лёгкий локальный граф, нынешний lab-путь с SQLite), SQLite (однофайловый реестр и квитанции), PostgreSQL с pgvector (достойная опция взрослого развёртывания: транзакции, много пользователей, факты и эмбеддинги в одной базе), Neo4j (опциональный внешний граф, Cypher) и Graphiti (опциональная эпизодическая граф-память). Neo4j и Graphiti — **варианты на выбор, а не главный путь и не блокеры**. Embeddings и NLI semantic verifier тоже сменные компоненты; NLI в runtime пока нет, поэтому парафраз честно возвращает `UNKNOWN`. В текущем runtime ещё есть унаследованные пути Graphiti/Neo4j; lab-путь использует LadybugDB + SQLite.
 
 LLM — заменяемый голос, говорящий через систему, а не авторитет сама по себе. Найденное в памяти не равно доказательству, частота не равна авторитету, производная память не равна доказательству.
 
@@ -16,7 +16,7 @@ LLM — заменяемый голос, говорящий через сист�
 - `core/verifier.py` — детерминированная проверка цитат и ответов. Без NLI-проверяющего парафраз и подмена сущности закрываются честным `UNKNOWN`, а не ложным `CONFIRMED`. NLI hook есть, но семантический NLI verifier в runtime не подключён.
 - `core/observer.py` — планирование и контекст Observer. `core/observer_stage_log.py` — append-only журнал этапов рассуждения с хэш-цепочкой; контур песочницы, в runtime Agent v6 не подключён.
 - `core/crystal_titan_mentaury_contracts.py` — точечные контракты: Crystal span+hash provenance, Titan planner budget/VoI, Mentaury EPR active doubt. Протестированы в песочнице; в runtime не подключены.
-- `tests/` — 875 файлов `test_*.py`; `tests/contract_suite.txt` перечисляет 858 contract-файлов.
+- `tests/` — 1084 файлов `test_*.py`; `tests/contract_suite.txt` перечисляет 1067 contract-файлов.
 - Сбор тестов 2026-12-17: **43 734 теста собрано**.
 - Проверка lab 2026-12-17: **311 passed** (`make test-lab`, LadybugDB + SQLite).
 - Точечная проверка: suite guard + контракты Crystal/Titan/Mentaury + Observer stage log — **27 passed**.

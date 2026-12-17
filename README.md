@@ -10,7 +10,7 @@ Fractal Highlander is a **sandbox research project** for a reliable partner arou
 
 ## Foundation
 
-The foundation is **memory, essence, provenance, verifier, Observer, and permission boundaries**. Graphiti, Neo4j, LadybugDB, SQLite, and other databases are replaceable tools, not the identity or foundation of the project. The current runtime still contains Graphiti/Neo4j paths inherited from Graphiti Fractal; the lab path uses LadybugDB + SQLite. Neo4j is optional and is not a blocker.
+The foundation is **memory, essence, provenance, verifier, Observer, and permission boundaries** — contracts, not a database. All storage backends are **optional and replaceable, chosen per deployment**: LadybugDB (lightweight local graph, current lab path with SQLite), SQLite (single-file registry and receipts), PostgreSQL with pgvector (a worthy adult-deployment option: transactions, multi-user, facts and embeddings in one database), Neo4j (optional external graph, Cypher), and Graphiti (optional episodic graph memory). Neo4j and Graphiti are **options, not the main path and not blockers**. Embeddings and the NLI semantic verifier are likewise replaceable components; the NLI verifier is not in runtime yet, so paraphrase honestly returns `UNKNOWN`. The current runtime still contains inherited Graphiti/Neo4j paths; the lab path uses LadybugDB + SQLite.
 
 The LLM is a replaceable voice speaking through the system, not an authority by itself. Retrieval is not evidence, frequency is not authority, and derived memory is not proof.
 
@@ -20,7 +20,7 @@ The LLM is a replaceable voice speaking through the system, not an authority by 
 - `core/verifier.py` — deterministic quote/answer verification. Without an NLI checker, paraphrase/entity substitution fails closed as `UNKNOWN` instead of false `CONFIRMED`. An NLI hook exists, but no semantic NLI verifier is wired into runtime.
 - `core/observer.py` — Observer planning/context. `core/observer_stage_log.py` — append-only hash-chained reasoning stage log; sandbox contour, not wired into Agent v6 runtime.
 - `core/crystal_titan_mentaury_contracts.py` — point contracts: Crystal span+hash provenance, Titan planner budget/VoI, Mentaury EPR active doubt. Tested in sandbox; not wired into runtime.
-- `tests/` — 929 `test_*.py` files at this snapshot moment; `tests/contract_suite.txt` lists 912 contract files (counts move as parallel sandbox cycles add tests).
+- `tests/` — 1084 `test_*.py` files at this snapshot moment; `tests/contract_suite.txt` lists 1067 contract files (counts move as parallel sandbox cycles add tests).
 - Test collection on 2026-12-17: **43,734 tests collected**.
 - Lab check on 2026-12-17: **311 passed** (`make test-lab`, LadybugDB + SQLite).
 - Focused check: suite guard + Crystal/Titan/Mentaury contracts + Observer stage log — **27 passed**.
@@ -74,7 +74,7 @@ Fractal Highlander — **исследовательская песочница**
 
 ## Основа
 
-Основа — **память, суть, provenance, verifier, Observer и границы разрешений**. Graphiti, Neo4j, LadybugDB, SQLite и другие базы — сменные инструменты, а не идентичность и не фундамент проекта. В текущем runtime ещё есть пути Graphiti/Neo4j, унаследованные от Graphiti Fractal; lab-путь использует LadybugDB + SQLite. Neo4j необязателен и не является блокером.
+Основа — **память, суть, provenance, verifier, Observer и границы разрешений**, то есть контракты, а не база. Все хранилища **опциональны и сменны, выбираются под развёртывание**: LadybugDB (лёгкий локальный граф, нынешний lab-путь с SQLite), SQLite (однофайловый реестр и квитанции), PostgreSQL с pgvector (достойная опция взрослого развёртывания: транзакции, много пользователей, факты и эмбеддинги в одной базе), Neo4j (опциональный внешний граф, Cypher) и Graphiti (опциональная эпизодическая граф-память). Neo4j и Graphiti — **варианты на выбор, а не главный путь и не блокеры**. Embeddings и NLI semantic verifier тоже сменные компоненты; NLI в runtime пока нет, поэтому парафраз честно возвращает `UNKNOWN`. В текущем runtime ещё есть унаследованные пути Graphiti/Neo4j; lab-путь использует LadybugDB + SQLite.
 
 LLM — заменяемый голос, говорящий через систему, а не авторитет сама по себе. Найденное в памяти не равно доказательству, частота не равна авторитету, производная память не равна доказательству.
 
@@ -84,7 +84,7 @@ LLM — заменяемый голос, говорящий через сист�
 - `core/verifier.py` — детерминированная проверка цитат и ответов. Без NLI-проверяющего парафраз и подмена сущности закрываются честным `UNKNOWN`, а не ложным `CONFIRMED`. NLI hook есть, но семантический NLI verifier в runtime не подключён.
 - `core/observer.py` — планирование и контекст Observer. `core/observer_stage_log.py` — append-only журнал этапов рассуждения с хэш-цепочкой; контур песочницы, в runtime Agent v6 не подключён.
 - `core/crystal_titan_mentaury_contracts.py` — точечные контракты: Crystal span+hash provenance, Titan planner budget/VoI, Mentaury EPR active doubt. Протестированы в песочнице; в runtime не подключены.
-- `tests/` — 929 файлов `test_*.py` на момент снимка; `tests/contract_suite.txt` перечисляет 912 contract-файлов (числа двигаются, пока параллельные циклы песочницы добавляют тесты).
+- `tests/` — 1084 файлов `test_*.py` на момент снимка; `tests/contract_suite.txt` перечисляет 1067 contract-файлов (числа двигаются, пока параллельные циклы песочницы добавляют тесты).
 - Сбор тестов 2026-12-17: **43 734 теста собрано**.
 - Проверка lab 2026-12-17: **311 passed** (`make test-lab`, LadybugDB + SQLite).
 - Точечная проверка: suite guard + контракты Crystal/Titan/Mentaury + Observer stage log — **27 passed**.
