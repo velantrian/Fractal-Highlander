@@ -45,6 +45,22 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 8/8 raw sites) escaped
+    # verbatim with its message -- losing an already-saved cache
+    # result, breaking save()/load "never raises" containment, and
+    # crashing get_async_client() instead of returning None. Same
+    # guard as core.memory_ops/api.jobs/knowledge.ingest. The logger
+    # call itself is sync with no await point, so no genuine
+    # cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
+
+
 MAX_EMBEDDING_DIM = 100_000
 # Ceilings mirror core.config (cache 50k / TTL 8760h / embedding text
 # 100k chars): the config path was bounded, but direct construction and
@@ -184,6 +200,15 @@ def _inert(value: str) -> bool:
     return True
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults a hostile __class__ property, which escaped
+    # verbatim (RuntimeError/KeyboardInterrupt/SystemExit/custom
+    # BaseException + secret, 2026-12-17 probe HOLES=24/26) past the
+    # except-TypeError arm below and through get_embedding's sync
+    # prelude. Classify by real type; never consult __class__.
+    return issubclass(type(value), types)
+
+
 def _plain_str(value, max_chars: int, what: str) -> str:
     """Stored content of a str as an exact plain str, capped before copy.
 
@@ -195,7 +220,7 @@ def _plain_str(value, max_chars: int, what: str) -> str:
     # A __class__=str spoof passes isinstance but str.__len__ raises a
     # raw TypeError naming the foreign type; refuse cleanly instead.
     try:
-        if not isinstance(value, str) or str.__len__(value) > max_chars:
+        if not _real_isinstance(value, str) or str.__len__(value) > max_chars:
             raise ValueError(f"{what} must be a bounded string")
         if type(value) is str:
             return value
@@ -377,7 +402,7 @@ class EmbeddingCache:
         if self.cache_file.stat().st_size > MAX_CACHE_FILE_BYTES:
             # A hand-planted multi-GB file must not be json.load-ed
             # whole into RAM before any entry bound can apply.
-            logger.warning("Embedding cache file too large; ignoring it")
+            _safe_log("warning", "Embedding cache file too large; ignoring it")
             return retained, expired_count
         with open(self.cache_file, 'r', encoding='utf-8') as f:
             data = json.load(f, object_pairs_hook=_cache_no_dup_keys,
@@ -438,7 +463,7 @@ class EmbeddingCache:
                 retained, expired_count = await asyncio.to_thread(
                     self._load_from_disk)
             except Exception as e:
-                logger.warning(
+                _safe_log("warning", 
                     "Failed to load embedding cache: %s", safe_type_name(e))
                 retained, expired_count = OrderedDict(), 0
             async with self._lock:
@@ -455,7 +480,7 @@ class EmbeddingCache:
                 self._learn_dims_from_contents()
                 self._loaded = True
             if retained:
-                logger.info(
+                _safe_log("info", 
                     f"Loaded {len(retained)} embeddings from cache "
                     f"(expired: {expired_count}, max: {self.max_size})")
 
@@ -734,7 +759,7 @@ class EmbeddingCache:
             try:
                 data, invalid = await asyncio.to_thread(_build_and_write)
             except Exception as e:
-                logger.warning("Failed to save embedding cache: %s", safe_type_name(e))
+                _safe_log("warning", "Failed to save embedding cache: %s", safe_type_name(e))
                 return
             async with self._lock:
                 self._ensure_container()
@@ -750,7 +775,7 @@ class EmbeddingCache:
                 if self._generation == generation:
                     # Disk already excludes the invalid rows.
                     self._dirty = False
-            logger.debug(f"Saved {len(data)} embeddings to cache")
+            _safe_log("debug", f"Saved {len(data)} embeddings to cache")
 
     async def _save_after_removal(self):
         """Persist a removal even if the caller is cancelled meanwhile.
@@ -788,7 +813,7 @@ class EmbeddingCache:
                 raise
             # The save task cancelled itself; the removal stands in
             # memory and dirty stays set for the next save.
-            logger.warning(
+            _safe_log("warning", 
                 "Embedding cache save after removal cancelled itself")
 
     async def clear(self):
@@ -993,7 +1018,7 @@ def get_async_client() -> Optional[AsyncOpenAI]:
         # configured.
         _aclient = None
         _aclient_identity = None
-        logger.warning("OPENAI_API_KEY not set, embeddings will fail.")
+        _safe_log("warning", "OPENAI_API_KEY not set, embeddings will fail.")
         return None
     identity = _client_identity(api_key, base_url, organization, project)
     if _aclient is not None and _aclient_identity == identity:
@@ -1006,7 +1031,7 @@ def get_async_client() -> Optional[AsyncOpenAI]:
     if project:
         kwargs["project"] = project
     if _aclient is not None:
-        logger.warning(
+        _safe_log("warning", 
             "OPENAI_* identity changed; rebuilding embeddings client "
             "(previous credential/endpoint no longer attested).")
     _aclient = AsyncOpenAI(**kwargs)
@@ -1033,6 +1058,40 @@ def _provider_semaphore() -> asyncio.Semaphore:
     return semaphore
 
 
+def _fetch_failed(texts, model, start_time, exc):
+    """None per text; type + real HTTP status only in the log.
+
+    The status surface is provider-controlled sync code: a hostile
+    status_code/response property raising KeyboardInterrupt/SystemExit
+    escaped the old except-Exception arm verbatim with its secret
+    (2026-12-17 probe), so every read here is BaseException-guarded
+    and the log line itself can never mask the None result.
+    """
+    took_ms = int((time.time() - start_time) * 1000)
+    try:
+        raw_status = getattr(exc, 'status_code', None)
+        if raw_status is None:
+            raw_status = getattr(
+                getattr(exc, 'response', None), 'status_code', None)
+    except BaseException:  # noqa: BLE001 - sync provider surface
+        raw_status = None
+    # Only a real HTTP status reaches the log; a forged string
+    # status (newlines included) used to forge log records.
+    status_code = raw_status if type(raw_status) is int \
+        and 100 <= raw_status <= 599 else "unknown"
+    # No raw exception text: str(e) is unbounded and can carry
+    # newlines/secrets; type + real status is enough to act on.
+    try:
+        _safe_log("error", 
+            f"[embed] failed model={model} batch={len(texts)} "
+            f"took={took_ms}ms status={status_code} "
+            f"error={safe_type_name(exc)}"
+        )
+    except BaseException:  # noqa: BLE001 - log never masks result
+        pass
+    return [None] * len(texts)
+
+
 async def _fetch_embeddings(
     texts: List[str], model: str
 ) -> List[Optional[List[float]]]:
@@ -1042,9 +1101,24 @@ async def _fetch_embeddings(
     round-trip instead of N sequential ones.
     """
     client = get_async_client()
-    if not client:
+    try:
+        available = bool(client)
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        available = False
+    if not available:
         return [None] * len(texts)
     start_time = time.time()
+    # bounded_await only converts BaseException raised *inside* the
+    # awaitable (2026-12-17 probe, mirror of core.llm): evaluating
+    # client.embeddings.create(...) synchronously -- a hostile
+    # embeddings property or a sync raise -- escaped verbatim with
+    # its secret, and a sync CancelledError masqueraded as outer
+    # cancellation. No await point runs during the sync evaluation,
+    # so it is never genuine outer cancellation: None per text.
+    try:
+        awaitable = client.embeddings.create(input=texts, model=model)
+    except BaseException as exc:  # noqa: BLE001 - sync surface
+        return _fetch_failed(texts, model, start_time, exc)
     try:
         # bounded_await, not wait_for(shield(...)) (2026-12-16 probe):
         # the shield already discarded a cancel-swallowing provider's
@@ -1056,17 +1130,24 @@ async def _fetch_embeddings(
         # provider TimeoutError to a provider failure (None below),
         # and only a real budget expiry is TimeoutError. Outer
         # cancellation still propagates, never becomes a None vector.
-        resp = await bounded_await(
-            client.embeddings.create(input=texts, model=model),
-            PROVIDER_TIMEOUT_SECONDS)
+        resp = await bounded_await(awaitable, PROVIDER_TIMEOUT_SECONDS)
         # Provider order is documented, but honour explicit indexes.
         ordered: List[Optional[List[float]]] = [None] * len(texts)
         seen_idx = set()
         # Exact list/tuple: a foreign iterator could invent/shift vectors.
-        data = resp.data if type(getattr(resp, "data", None)) in (
-            list, tuple) else []
+        # The response surface is sync provider code too: a hostile
+        # data/index/embedding property raising BaseException leaked
+        # verbatim past the old except-Exception arm (2026-12-17 probe).
+        try:
+            raw_data = getattr(resp, "data", None)
+        except BaseException as exc:  # noqa: BLE001 - sync surface
+            return _fetch_failed(texts, model, start_time, exc)
+        data = raw_data if type(raw_data) in (list, tuple) else []
         for pos, item in enumerate(islice(data, len(texts))):
-            idx = getattr(item, "index", pos)
+            try:
+                idx = getattr(item, "index", pos)
+            except BaseException:  # noqa: BLE001 - hostile item, skip it
+                continue
             if type(idx) is not int \
                     or not 0 <= idx < len(texts) or idx in seen_idx:
                 continue  # duplicate/garbage index never overwrites
@@ -1075,35 +1156,38 @@ async def _fetch_embeddings(
                 # A provider NaN/bool/text vector is a failure (None),
                 # never a cacheable hit.
                 ordered[idx] = _validate_vector(item.embedding)
-            except (ValueError, AttributeError):
+            except BaseException:  # noqa: BLE001 - hostile item -> None
                 ordered[idx] = None
         ordered = _majority_dim_filter(ordered)
         took_ms = int((time.time() - start_time) * 1000)
-        logger.info(
-            f"[embed] success model={model} batch={len(texts)} took={took_ms}ms")
+        try:
+            _safe_log("info", 
+                f"[embed] success model={model} batch={len(texts)} "
+                f"took={took_ms}ms")
+        except BaseException:  # noqa: BLE001 - log never masks result
+            pass
         return ordered
+    except asyncio.CancelledError:
+        raise  # genuine outer cancellation; bounded_await converts the rest
     except Exception as e:
-        took_ms = int((time.time() - start_time) * 1000)
-        raw_status = getattr(e, 'status_code', None)
-        if raw_status is None:
-            raw_status = getattr(
-                getattr(e, 'response', None), 'status_code', None)
-        # Only a real HTTP status reaches the log; a forged string
-        # status (newlines included) used to forge log records.
-        status_code = raw_status if type(raw_status) is int \
-            and 100 <= raw_status <= 599 else "unknown"
-        # No raw exception text: str(e) is unbounded and can carry
-        # newlines/secrets; type + real status is enough to act on.
-        logger.error(
-            f"[embed] failed model={model} batch={len(texts)} "
-            f"took={took_ms}ms status={status_code} "
-            f"error={safe_type_name(e)}"
-        )
-        return [None] * len(texts)
+        return _fetch_failed(texts, model, start_time, e)
 
 
 def _normalise(text: str) -> str:
-    if not isinstance(text, str):
+    if not _real_isinstance(text, str):
+        # A __class__=str spoof was refused with ValueError via
+        # _plain_str before real-type classification; keep that
+        # refusal type. The claim is read guarded: a hostile
+        # __class__ raising BaseException is just a non-string.
+        try:
+            claimed = text.__class__
+        except BaseException:
+            claimed = None
+        # isinstance(claimed, type) would consult the claim object's own
+        # __class__, which can raise BaseException+secret (2026-12-17
+        # probe HOLES=4/9); classify the claim by real type too.
+        if _real_isinstance(claimed, type) and issubclass(claimed, str):
+            raise ValueError("text exceeds the embedding length ceiling")
         raise TypeError("text must be a string")
     # Stored content, capped on real length: a subclass lying __len__=1
     # smuggled 200k chars past the ceiling to the provider.

@@ -64,6 +64,21 @@ Identity is now the Observer/access_gate skeleton (cross-script
 homoglyphs + casefold + same-script l/I/1, O/0; S/5, Z/2, B/8 and
 rn/m, cl/d stay distinct), dedupe/conflict only — stored labels
 verbatim, a singleton twin-shaped id stays valid.
+
+Sixth pass (2026-12-17): the source-iterator surface still leaked —
+a hostile ``__iter__`` raising ValueError/RuntimeError passed its raw
+text through (only TypeError was converted), and KeyboardInterrupt/
+SystemExit from ``__iter__`` or mid-stream ``__next__`` escaped
+verbatim with their message, the same BaseException mirror closed in
+memory_doctor.  Both sync surfaces now fail closed to a clean
+ValueError; the yield moved outside the try so GeneratorExit from
+close() still propagates as itself.
+
+Speed pass (2026-12-17): identity keys were recomputed up to five times
+per topology edge (claim key on every edge) and again after _label_list
+had already computed them, in explain/lineage.  Keys are now computed
+once and carried alongside the labels; selection, dedupe, conflicts and
+stored labels are unchanged (equivalence probe, 9 cases, 0 diffs).
 """
 
 from __future__ import annotations
@@ -124,6 +139,19 @@ _INVISIBLE_BLANKS = {
 } | MC_VIRAMA_GLYPHS
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped verbatim
+    # with its secret from every label/container/entry surface (probed
+    # 2026-12-17, 44/44). Sync pure classification, no await point: a
+    # forged BaseException is just "not that type", i.e. an honest
+    # ValueError from the caller. Mirror of core/dedupe_review.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 def _is_variation_selector(ch: str) -> bool:
     return "\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef"
 
@@ -149,13 +177,19 @@ def _plain_str(value: object, field: str, max_raw: int) -> str:
     bypasses every override; the raw bound stops a multi-megabyte
     whitespace pad being scanned just to keep a short label.
     """
-    if not isinstance(value, str):
+    if not _isinstance_safe(value, str):
         raise ValueError(f"{field} must be a string")
-    if str.__len__(value) > max_raw:
+    try:
+        # A fake __class__ == str passes classification but holds no
+        # stored characters: the base read raises TypeError, which must
+        # surface as the same clean refusal, never raw (2026-12-17).
+        raw_len = str.__len__(value)
+        plain = value if type(value) is str else str.__getitem__(value, slice(None))
+    except TypeError:
+        raise ValueError(f"{field} must be a string") from None
+    if raw_len > max_raw:
         raise ValueError(f"{field} exceeds {max_raw} characters")
-    if type(value) is str:
-        return value
-    return str.__getitem__(value, slice(None))
+    return plain
 
 
 def _label(
@@ -225,28 +259,47 @@ def _safe_iterator(values: object, field: str):
     any other iterable is consumed defensively and a failure mid-stream
     becomes a clean ValueError, never the source's raw error text.
     """
-    if isinstance(values, tuple):
-        iterator = tuple.__iter__(values)
-    elif isinstance(values, list):
-        iterator = list.__iter__(values)
-    elif isinstance(values, (set, frozenset)):
-        iterator = set.__iter__(values) if isinstance(values, set) else frozenset.__iter__(values)
-    else:
+    try:
+        # Classify once, safely: hostile __class__ leaked verbatim, and
+        # a fake __class__ == list/tuple/set passed classification then
+        # crashed the unbound iterator with a raw TypeError (2026-12-17).
+        if _isinstance_safe(values, tuple):
+            iterator = tuple.__iter__(values)
+        elif _isinstance_safe(values, list):
+            iterator = list.__iter__(values)
+        elif _isinstance_safe(values, (set, frozenset)):
+            iterator = set.__iter__(values) if _isinstance_safe(values, set) \
+                else frozenset.__iter__(values)
+        else:
+            iterator = None
+    except TypeError:
+        raise ValueError(f"{field} must be a collection") from None
+    if iterator is None:
         try:
             iterator = iter(values)  # type: ignore[arg-type]
-        except TypeError:
+        except BaseException:  # noqa: BLE001 - sync surface, no await point
+            # Not just TypeError: a hostile __iter__ raising
+            # ValueError("token…") / RuntimeError leaked its raw text,
+            # and KeyboardInterrupt/SystemExit escaped verbatim with
+            # their message (2026-12-17 probe, 13 holes across the
+            # lineage/topology surfaces).  There is no await point
+            # here, so no genuine cancellation is swallowed.
             raise ValueError(f"{field} must be a collection") from None
 
     def generate():
         while True:
             try:
-                yield next(iterator)
+                item = next(iterator)
             except StopIteration:
                 return
-            except Exception:
+            except BaseException:  # noqa: BLE001 - sync surface, as above
                 # ValueError too: a source raising ValueError("token…")
-                # leaked its raw text to the caller.
+                # leaked its raw text to the caller, and a mid-stream
+                # KeyboardInterrupt/SystemExit escaped with its message.
                 raise ValueError(f"{field} could not be read") from None
+            # Yield outside the try: GeneratorExit from close() must
+            # propagate as itself, never be converted to ValueError.
+            yield item
 
     return generate()
 
@@ -284,9 +337,23 @@ def _identity_key(value: str) -> str:
 
 def _label_list(values: object, field: str, *, identifier: bool = False) -> list[str]:
     """Validate a collection of labels; a bare string is one label, not many."""
-    if values is None or isinstance(values, (str, bytes, dict)):
+    return _label_list_with_keys(values, field, identifier=identifier)[0]
+
+
+def _label_list_with_keys(
+    values: object, field: str, *, identifier: bool = False
+) -> tuple[list[str], list[str]]:
+    """_label_list plus each kept label's identity key, aligned by index.
+
+    Callers that go on to compare identities (conflicts, self-derivation,
+    confounder-is-cause) used to recompute _identity_key for every label
+    a second and third time; the key is four translates + NFKC + casefold,
+    so at the 1000-item cap that repeated work dominated explain/lineage.
+    """
+    if values is None or _isinstance_safe(values, (str, bytes, dict)):
         raise ValueError(f"{field} must be a collection of strings, not a single value")
     result: list[str] = []
+    keys: list[str] = []
     seen: set[str] = set()
     scanned = 0
     for item in _safe_iterator(values, field):
@@ -301,9 +368,10 @@ def _label_list(values: object, field: str, *, identifier: bool = False) -> list
         if key not in seen:  # repeat is not evidence
             seen.add(key)
             result.append(label)
+            keys.append(key)
             if len(result) > _MAX_ITEMS:
                 raise ValueError(f"{field} exceeds {_MAX_ITEMS} entries")
-    return result
+    return result, keys
 
 
 @dataclass(frozen=True)
@@ -397,7 +465,9 @@ def explain_causal_hypothesis(hypothesis: CausalHypothesis) -> dict:
     stored = vars(hypothesis)
     cause_id = _label(stored.get("cause_id"), "cause_id", identifier=True)
     effect_id = _label(stored.get("effect_id"), "effect_id", identifier=True)
-    if _identity_key(cause_id) == _identity_key(effect_id):
+    cause_key = _identity_key(cause_id)
+    effect_key = _identity_key(effect_id)
+    if cause_key == effect_key:
         raise ValueError("cause_id and effect_id must differ")
     method = _label(stored.get("method"), "method")
     raw_confidence = stored.get("confidence")
@@ -409,7 +479,7 @@ def explain_causal_hypothesis(hypothesis: CausalHypothesis) -> dict:
     raw_status = stored.get("status")
     if type(raw_status) is DerivedStatus:
         status = raw_status
-    elif isinstance(raw_status, str):
+    elif _isinstance_safe(raw_status, str):
         plain_status = _plain_str(raw_status, "status", 64)
         # ASCII only: "ſ".upper() is "S", so "ſupported" attested a
         # SUPPORTED status under a name the contract never spoke.
@@ -423,22 +493,26 @@ def explain_causal_hypothesis(hypothesis: CausalHypothesis) -> dict:
         raise ValueError("status must be a DerivedStatus")
     raw_lag = stored.get("lag")
     lag = None if raw_lag is None else _label(raw_lag, "lag")
-    supporting = _label_list(stored.get("supporting_episode_ids"), "supporting_episode_ids", identifier=True)
-    contradicting = _label_list(
+    supporting, supporting_keys = _label_list_with_keys(
+        stored.get("supporting_episode_ids"), "supporting_episode_ids", identifier=True
+    )
+    contradicting, contradicting_keys = _label_list_with_keys(
         stored.get("contradicting_episode_ids"),
         "contradicting_episode_ids",
         identifier=True,
     )
-    confounders = _label_list(stored.get("confounders"), "confounders")
-    if any(
-        _identity_key(item)
-        in {_identity_key(cause_id), _identity_key(effect_id)}
-        for item in confounders
-    ):
+    confounders, confounder_keys = _label_list_with_keys(
+        stored.get("confounders"), "confounders"
+    )
+    if any(key in {cause_key, effect_key} for key in confounder_keys):
         raise ValueError("a cause or effect cannot be its own confounder")
-    contradicting_folded = {_identity_key(item) for item in contradicting}
-    supporting_folded = {_identity_key(item) for item in supporting}
-    conflicts = [item for item in supporting if _identity_key(item) in contradicting_folded]
+    contradicting_folded = set(contradicting_keys)
+    supporting_folded = set(supporting_keys)
+    conflicts = [
+        item
+        for item, key in zip(supporting, supporting_keys)
+        if key in contradicting_folded
+    ]
     # A settled status must be earned by evidence on its own side; a bare
     # SUPPORTED label with no supporting episode is a claim, not a result,
     # and an episode on both sides earns neither side.
@@ -482,10 +556,12 @@ def build_provenance_lineage(
 ) -> dict:
     """Build a W3C-PROV-inspired lineage record without persisting it."""
     derived = _label(derived_id, "derived_id", identifier=True)
-    sources = _label_list(source_episode_ids, "source_episode_ids", identifier=True)
+    sources, source_keys = _label_list_with_keys(
+        source_episode_ids, "source_episode_ids", identifier=True
+    )
     if not sources:
         raise ValueError("at least one source episode is required")
-    if _identity_key(derived) in {_identity_key(item) for item in sources}:
+    if _identity_key(derived) in set(source_keys):
         raise ValueError("a derived record cannot be derived from itself")
     return {
         "kind": "PROVENANCE_LINEAGE",
@@ -504,7 +580,8 @@ def build_evidence_topology(
 ) -> dict:
     """Normalize support/contradiction/refinement links for a derived claim."""
     claim = _label(claim_id, "claim_id", identifier=True)
-    if relations is None or isinstance(relations, (str, bytes, dict)):
+    claim_key = _identity_key(claim)
+    if relations is None or _isinstance_safe(relations, (str, bytes, dict)):
         raise ValueError("relations must be a collection of (relation, target_id) pairs")
     edges: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -515,18 +592,27 @@ def build_evidence_topology(
         scanned += 1
         if scanned > _MAX_SCANNED:
             raise ValueError(f"relations exceeds {_MAX_SCANNED} scanned entries")
-        if isinstance(entry, (str, bytes)) or not isinstance(entry, (tuple, list)):
+        if _isinstance_safe(entry, (str, bytes)) \
+                or not _isinstance_safe(entry, (tuple, list)):
             raise ValueError("each relation must be a (relation, target_id) pair")
         # Unbound len/getitem: a tuple subclass cannot report a pair it
-        # does not really hold.
-        raw_len = tuple.__len__(entry) if isinstance(entry, tuple) else list.__len__(entry)
-        if raw_len != 2:
-            raise ValueError("each relation must be a (relation, target_id) pair")
-        getitem = tuple.__getitem__ if isinstance(entry, tuple) else list.__getitem__
-        relation, target_id = getitem(entry, 0), getitem(entry, 1)
+        # does not really hold. Classify once, safely: hostile __class__
+        # leaked verbatim and a fake __class__ == tuple/list crashed the
+        # unbound read with a raw TypeError (2026-12-17).
+        is_tuple = _isinstance_safe(entry, tuple)
+        try:
+            raw_len = tuple.__len__(entry) if is_tuple else list.__len__(entry)
+            if raw_len != 2:
+                raise ValueError(
+                    "each relation must be a (relation, target_id) pair")
+            getitem = tuple.__getitem__ if is_tuple else list.__getitem__
+            relation, target_id = getitem(entry, 0), getitem(entry, 1)
+        except TypeError:
+            raise ValueError(
+                "each relation must be a (relation, target_id) pair") from None
         if type(relation) is EvidenceRelation:
             rel = relation
-        elif isinstance(relation, str):
+        elif _isinstance_safe(relation, str):
             plain_relation = _plain_str(relation, "relation", 64)
             # ASCII only, as for status: "ſupports" is not SUPPORTS.
             if not plain_relation.isascii():
@@ -538,14 +624,19 @@ def build_evidence_topology(
         else:
             raise ValueError("relation must be an EvidenceRelation or its name")
         target = _label(target_id, "evidence target id", identifier=True)
-        if _identity_key(target) == _identity_key(claim):
+        # One identity key per edge: this used to recompute the same
+        # four-translate + NFKC + casefold key five times per target
+        # (and the claim's key on every edge), which dominated the
+        # 1000-edge topology build.
+        target_key = _identity_key(target)
+        if target_key == claim_key:
             raise ValueError("a claim cannot be evidence for itself")
-        key = (rel.value, _identity_key(target))
+        key = (rel.value, target_key)
         if key in seen:  # duplicate edge is not extra evidence
             continue
         seen.add(key)
-        by_target.setdefault(_identity_key(target), set()).add(rel.value)
-        display_target.setdefault(_identity_key(target), target)
+        by_target.setdefault(target_key, set()).add(rel.value)
+        display_target.setdefault(target_key, target)
         edges.append({"relation": rel.value, "target_id": target})
         if len(edges) > _MAX_ITEMS:
             raise ValueError(f"relations exceeds {_MAX_ITEMS} entries")

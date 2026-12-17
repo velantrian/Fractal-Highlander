@@ -47,6 +47,19 @@ _FORMAT_MN = frozenset(
 _MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
 
+def _real_isinstance(value, types):
+    """Classify by real type, never the instance __class__ attribute.
+
+    isinstance() consults a hostile __class__ property: one raising
+    KeyboardInterrupt/SystemExit/custom BaseException escaped entity
+    validation verbatim with its message, and a __class__=str/list
+    spoof crashed raw TypeError in the base-class reads below
+    (2026-12-17 probe, 56/84 holes). Real subclasses still pass and
+    are read through the base class as before; spoofs attest nothing.
+    """
+    return issubclass(type(value), types)
+
+
 def _plain(value, cap=MAX_RAW_CHARS):
     """Rebuild a str without subclass hooks (lying strip/lower/len).
 
@@ -96,9 +109,9 @@ def _check_raw_items(raw):
     containers while the list spelling was refused (2026-12-17 probe).
     """
     for item in raw:
-        if isinstance(item, (bytes, bytearray)):
+        if _real_isinstance(item, (bytes, bytearray)):
             raise ValueError("bytes are not extracted text")
-        if isinstance(item, str):
+        if _real_isinstance(item, str):
             _plain(item, cap=4096)
 
 
@@ -110,21 +123,21 @@ def _clean_text(value):
     identical twin entity or crash downstream UTF-8 encoding. NFKC folds
     compatibility forms so dedupe sees one mention, not two.
     """
-    if isinstance(value, (list, tuple)):
+    if _real_isinstance(value, (list, tuple)):
         # List items are whitespace-stripped by pydantic before the
         # list cleaner runs, so cap raw item shells here, before that
         # scan; the container itself is read through the base class.
-        raw = (list if isinstance(value, list) else tuple).__getitem__(
+        raw = (list if _real_isinstance(value, list) else tuple).__getitem__(
             value, slice(None)
         )
         if len(raw) > MAX_LIST_ITEMS:
             raise ValueError(f"at most {MAX_LIST_ITEMS} items allowed")
         _check_raw_items(raw)
         return value
-    if isinstance(value, (set, frozenset)):
+    if _real_isinstance(value, (set, frozenset)):
         # Read through the base class so a subclass cannot hide its
         # stored items behind a lying __len__/__iter__.
-        base = set if isinstance(value, set) else frozenset
+        base = set if _real_isinstance(value, set) else frozenset
         if base.__len__(value) > MAX_LIST_ITEMS:
             raise ValueError(f"at most {MAX_LIST_ITEMS} items allowed")
         raw = list(base.__iter__(value))
@@ -135,18 +148,18 @@ def _clean_text(value):
     # metaclass properties on every field (raw exceptions with leaked
     # messages, a str subclass consumed per character). Static lookup
     # on the type invokes no hooks; both dunders must be callable.
-    if isinstance(value, (bytes, bytearray)):
+    if _real_isinstance(value, (bytes, bytearray)):
         # Pydantic decodes bytes to str AFTER this before-validator, so
         # a bytes spelling bypassed every invisible-twin/NFKC/raw-cap
         # check the str spelling passes ("own\u200ber".encode()
         # attested a twin name; 5MB of spaces attested "A").
         # Extraction output is JSON text: bytes are not text here.
         raise ValueError("bytes are not extracted text")
-    if value is None or isinstance(
+    if value is None or _real_isinstance(
         value, (bool, int, float, complex, datetime, date, dict)
     ):
         return value
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         iter_attr = inspect.getattr_static(type(value), "__iter__", None)
         next_attr = inspect.getattr_static(type(value), "__next__", None)
         if callable(iter_attr) or callable(next_attr):
@@ -156,14 +169,19 @@ def _clean_text(value):
             # Materialise at most cap+1 items so refusal is bounded.
             try:
                 bounded = list(islice(iter(value), MAX_LIST_ITEMS + 1))
-            except Exception:
+            except BaseException:
+                # Caller code (hostile __iter__/__next__) raising
+                # KeyboardInterrupt/SystemExit/custom BaseException
+                # escaped verbatim with its message past except
+                # Exception (2026-12-17 probe); sync surface, no
+                # await point, so no genuine cancellation is swallowed.
                 raise ValueError("iterable field could not be read") from None
             if len(bounded) > MAX_LIST_ITEMS:
                 raise ValueError(f"at most {MAX_LIST_ITEMS} items allowed")
             _check_raw_items(bounded)
             return bounded
         return value
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         return value
     cleaned = unicodedata.normalize("NFKC", _plain(value))
     # Zl/Zp are line/paragraph separators: fold to a plain newline so text
@@ -186,7 +204,7 @@ def _identity(value):
     multiline prose in description/rationale/summary fields, which never
     pass through here.
     """
-    if not isinstance(value, str) or not value:
+    if not _real_isinstance(value, str) or not value:
         return value
     value = _plain(value)
     if any(unicodedata.category(ch) == "Cc" for ch in value):
@@ -235,7 +253,7 @@ def _prose(value):
     Mc-virama inside real prose minted an invisible twin of the honest
     text. Emoji (So, incl. VS16 presentation) and keycaps stay legal.
     """
-    if not isinstance(value, str) or not value:
+    if not _real_isinstance(value, str) or not value:
         return value
     value = _plain(value)
     if any(
@@ -296,9 +314,9 @@ def _list_identity_key(item: str) -> str:
 def _clean_list(values: List[str]) -> List[str]:
     # Read the container through the base class: a list subclass with a
     # lying __len__/__iter__ must not forge or hide items.
-    if isinstance(values, list):
+    if _real_isinstance(values, list):
         raw = list.__getitem__(values, slice(None))
-    elif isinstance(values, tuple):
+    elif _real_isinstance(values, tuple):
         raw = list(tuple.__getitem__(values, slice(None)))
     else:
         raise ValueError("list field must be a list")
@@ -307,7 +325,7 @@ def _clean_list(values: List[str]) -> List[str]:
     cleaned: List[str] = []
     seen = set()
     for value in raw:
-        if not isinstance(value, str):
+        if not _real_isinstance(value, str):
             raise ValueError("list items must be strings")
         item = _identity(_clean_text(value).strip())
         if not item:
@@ -344,11 +362,14 @@ def _aware(value: datetime) -> datetime:
     plain = datetime(**fields, tzinfo=tzinfo)
     try:
         offset = tzinfo.utcoffset(plain)
-    except Exception:
+    except BaseException:
+        # Same mirror as core/datetime_utils: a hostile tzinfo raising
+        # KeyboardInterrupt/SystemExit/custom BaseException escaped
+        # verbatim with its message (2026-12-17 probe).
         raise ValueError("timestamp timezone is not usable") from None
     if offset is None:
         return datetime(**fields, tzinfo=timezone.utc)
-    if not isinstance(offset, timedelta):
+    if not _real_isinstance(offset, timedelta):
         raise ValueError("timestamp timezone offset is out of range")
     # Rebuild a plain timedelta from base-class fields: a subclass can
     # lie in comparisons, and the validated entity must not retain a
@@ -372,7 +393,7 @@ def _aware(value: datetime) -> datetime:
 
 
 def _canonical(value, known):
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         # Plain copy first: this before-validator runs before the string
         # cleaner, so a subclass with lying strip()/lower() could forge
         # e.g. an Archived project into Production.

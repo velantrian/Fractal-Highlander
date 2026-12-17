@@ -219,12 +219,17 @@ def _driver_error(exc: Exception) -> RuntimeError:
     # Raw driver text carried the bolt URI with its password into
     # callers/logs (2026-12-16 probe); keep a bounded, redacted,
     # single-line detail so the failure stays diagnosable.
-    text = str(exc)[:512]
-    # Central redactor: the local two-regex copy leaked quoted/
-    # multi-word passphrases, prefixed keys, auth headers and
-    # homoglyph/fullwidth spellings (probed 2026-12-17).
-    text = redact_credential_text(text)
-    text = "".join(ch if ch.isprintable() else "?" for ch in text)[:160]
+    try:
+        text = str(exc)[:512]
+        # Central redactor: the local two-regex copy leaked quoted/
+        # multi-word passphrases, prefixed keys, auth headers and
+        # homoglyph/fullwidth spellings (probed 2026-12-17).
+        text = redact_credential_text(text)
+        text = "".join(ch if ch.isprintable() else "?" for ch in text)[:160]
+    except BaseException:  # noqa: BLE001 - hostile __str__ raised
+        # KeyboardInterrupt/custom BaseException with the bolt secret
+        # verbatim (2026-12-17 probe); detail is optional, leak is not.
+        return RuntimeError("erasure driver query failed")
     return RuntimeError(f"erasure driver query failed: {text}")
 
 
@@ -234,10 +239,19 @@ async def _execute(graphiti, cypher: str, **params):
     # LATE after 1s as scope rows, and a driver-raised TimeoutError
     # masqueraded as budget expiry. Abandoned call discarded, never
     # attested; timeout = scope unknown, erasure stays pending.
+    # Sync surface separately (2026-12-17 probe, erasure_guard twin):
+    # evaluating the driver call inside the await's try let a hostile
+    # driver/execute_query property or sync raise escape verbatim --
+    # KeyboardInterrupt/SystemExit/custom BaseException with the bolt
+    # secret, sync CancelledError as outer cancellation, sync
+    # TimeoutError as budget expiry. bounded_await only converts what
+    # the awaitable itself raises.
     try:
-        return await bounded_await(
-            graphiti.driver.execute_query(cypher, **params),
-            _DRIVER_TIMEOUT)
+        probe = graphiti.driver.execute_query(cypher, **params)
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        raise RuntimeError("erasure driver query failed") from None
+    try:
+        return await bounded_await(probe, _DRIVER_TIMEOUT)
     except asyncio.CancelledError:
         raise
     except TimeoutError:
@@ -246,22 +260,48 @@ async def _execute(graphiti, cypher: str, **params):
         raise _driver_error(exc) from None
 
 
+def _class_claim_is_real(value) -> bool:
+    # Generic-stream arm guard (mirror of core/provenance): an object
+    # whose __class__ claim disagrees with its real type must not fall
+    # through to its inventing __iter__ and attest scope rows it never
+    # stored (2026-12-17 probe: claim=int/object/float/bool/str/dict/
+    # set/bytes invented ep:forged-* rows; claim=list/tuple already
+    # failed closed via the base-class reads). Honest generators and
+    # driver record streams claim their real type.
+    try:
+        return value.__class__ is type(value)
+    except BaseException:  # noqa: BLE001 - raising claim attests nothing
+        return False
+
+
 async def _rows(graphiti, cypher: str, **params) -> list[dict]:
     result = await _execute(graphiti, cypher, **params)
-    records = getattr(result, "records", None)
-    # isinstance, not type-is: a list/tuple subclass fell through
-    # to islice(records) and its __iter__ invented scope rows over
-    # empty storage (2026-12-16 probe); base-class getitem reads
-    # only what is stored.
-    if isinstance(records, list):
-        records = list.__getitem__(records, slice(0, MAX_ROWS + 1))
-    elif isinstance(records, tuple):
-        records = tuple.__getitem__(records, slice(0, MAX_ROWS + 1))
-    elif records is None:
-        raise ValueError("driver result without records")
-    else:
-        records = islice(records, MAX_ROWS + 1)
-    rows = [dict(r) if isinstance(r, dict) else dict(r) for r in records]
+    # Whole records surface is sync (2026-12-17 probe): hostile
+    # records property, records __iter__/generator, or row mapping
+    # keys() raised BaseException with the secret verbatim, past
+    # every caller's except Exception. Unreadable records attest
+    # no scope, so refuse cleanly like the None arm.
+    try:
+        records = getattr(result, "records", None)
+        # Real-type subclass check, not isinstance/type-is: a list/
+        # tuple subclass fell through to islice(records) and its
+        # __iter__ invented scope rows over empty storage (2026-12-16
+        # probe); base-class getitem reads only what is stored.
+        # isinstance() also consults a spoofed __class__ claim, so
+        # classify by type(records) (2026-12-17 probe).
+        if issubclass(type(records), list):
+            records = list.__getitem__(records, slice(0, MAX_ROWS + 1))
+        elif issubclass(type(records), tuple):
+            records = tuple.__getitem__(records, slice(0, MAX_ROWS + 1))
+        elif records is None or not _class_claim_is_real(records):
+            raise ValueError("driver result without records")
+        else:
+            records = islice(records, MAX_ROWS + 1)
+        rows = [dict(r) for r in records]
+    except BaseException:  # noqa: BLE001 - sync surface, no await point;
+        # also converts our own None-arm ValueError to the same clean
+        # message, so a hostile ValueError(secret) cannot ride through.
+        raise ValueError("driver result without records") from None
     if len(rows) > MAX_ROWS:
         raise ErasureScopeTooLarge(f"scope query exceeded {MAX_ROWS} rows; refusing a partial area")
     return rows
@@ -749,8 +789,15 @@ async def rebuild_area(graphiti, event_id: str | None = None, *, extractor=None)
     """
     if event_id is not None:
         _require_id(event_id, "event_id")
-    if extractor is not None and not callable(extractor):
-        raise TypeError("extractor must be callable or None")
+    if extractor is not None:
+        try:
+            extractor_callable = callable(extractor)
+        except BaseException:
+            # A hostile metaclass __call__ property must not kill the
+            # rebuild (or leak its message) during mere classification.
+            extractor_callable = False
+        if not extractor_callable:
+            raise TypeError("extractor must be callable or None")
     summary = {"re_extracted_edges": 0, "purged_unsupported_edges": 0, "purged_unsupported_entities": 0,
                "rebuilt_entities": 0, "held_edges": 0, "held_unmatched_edges": 0, "held_reworded_edges": 0,
                "held_entities": 0, "held_communities": 0, "held_for_missing_extractor": 0,
@@ -872,15 +919,33 @@ async def rebuild_area(graphiti, event_id: str | None = None, *, extractor=None)
         for _, live in pending:
             for ep in live:
                 if ep not in extracted_cache:
+                    # A hung/raising extractor must hold its edges, not
+                    # hang or crash the whole rebuild (other events and
+                    # the summary still complete; nothing reopens).
+                    # The sync call is evaluated separately: bounded_await
+                    # only converts BaseException inside the awaitable, so
+                    # a sync KeyboardInterrupt/SystemExit/custom raise (or
+                    # a forged sync CancelledError) escaped verbatim with
+                    # its message. No await point exists during the sync
+                    # call, so none of these can be genuine outer
+                    # cancellation. bounded_await: a cancel-swallowing
+                    # extractor returning late candidates could clear
+                    # (reopen) an edge on forged re-derivation evidence.
                     try:
-                        # A hung/raising extractor must hold its edges, not
-                        # hang or crash the whole rebuild (other events and
-                        # the summary still complete; nothing reopens).
-                        # bounded_await: a cancel-swallowing extractor
-                        # returning late candidates could clear (reopen)
-                        # an edge on forged re-derivation evidence.
+                        awaitable = extractor(ep)
+                    except BaseException:
+                        extracted_cache[ep] = []
+                        continue
+                    try:
                         extracted_cache[ep] = _clean_candidates(
-                            await bounded_await(extractor(ep), _EXTRACTOR_TIMEOUT))
+                            await bounded_await(awaitable, _EXTRACTOR_TIMEOUT))
+                    except asyncio.CancelledError:
+                        # bounded_await already converts an extractor's
+                        # self-cancellation to RuntimeError; a CancelledError
+                        # here is genuine outer cancellation of the rebuild
+                        # and must not be swallowed into a hold that then
+                        # continues towards purge/commit writes.
+                        raise
                     except Exception:
                         extracted_cache[ep] = []
 
@@ -1024,13 +1089,27 @@ async def _close_event(graphiti, event_id: str, prefix: str, owner_decisions: in
 
 
 def _fenced_count(result, expected: int) -> None:
-    records = getattr(result, "records", None)
-    if type(records) not in (list, tuple) or len(records) != 1:
-        raise ErasureFenceChanged("erasure revision changed during rebuild; nothing was reopened")
-    record = records[0]
-    # dict subclass get/__getitem__ can forge the fenced count over a stored
-    # mismatch; the real driver Record is not a dict and keeps its get.
-    value = dict.get(record, "n") if isinstance(record, dict) else getattr(record, "get", lambda k: None)("n")
+    # Sync surface, no await point: a hostile records property,
+    # __class__ or record.get raised BaseException with its secret
+    # verbatim past every caller's except Exception (probed
+    # 2026-12-17, HOLES=13/22). An unreadable fence attests no
+    # count, so refuse cleanly with the same fence message.
+    try:
+        records = getattr(result, "records", None)
+        if type(records) not in (list, tuple) or len(records) != 1:
+            raise ErasureFenceChanged("erasure revision changed during rebuild; nothing was reopened")
+        record = records[0]
+        # dict subclass get/__getitem__ can forge the fenced count over a stored
+        # mismatch; the real driver Record is not a dict and keeps its get.
+        # Classify by real type: isinstance() consults __class__, and a
+        # __class__=dict spoof reached dict.get and crashed raw.
+        value = dict.get(record, "n") if issubclass(type(record), dict) \
+            else getattr(record, "get", lambda k: None)("n")
+    except BaseException:  # noqa: BLE001 - see above; also converts a
+        # forged ErasureFenceChanged(secret) from record.get to the
+        # same clean message, so it cannot ride through.
+        raise ErasureFenceChanged(
+            "erasure revision changed during rebuild; nothing was reopened") from None
     if type(value) is not int or value != expected:
         raise ErasureFenceChanged("erasure revision changed during rebuild; nothing was reopened")
 

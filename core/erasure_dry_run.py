@@ -60,20 +60,82 @@ def _count_ok(value) -> bool:
     return type(value) is int and 0 <= value <= MAX_COUNT
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped every
+    # row-classification site verbatim with its secret (2026-12-17
+    # probe: 21/25 across _get/_snapshot_map/aggregates/_details).
+    # Sync pure classification, no await point: a forged
+    # BaseException is just "not that type", i.e. the malformed-row
+    # handling each caller already has. Same mirror as
+    # core/dedupe_review.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 def _get(row, key):
     """Read a driver row through the dict base class.
 
     A dict subclass with a lying ``get`` must not invent a clean group
     or a zero count for a row that really says otherwise.
     """
-    return dict.get(row, key) if isinstance(row, dict) else None
+    if not _isinstance_safe(row, dict):
+        return None
+    try:
+        return dict.get(row, key)
+    except TypeError:
+        # __class__ claimed dict but the object is not one (fake-dict
+        # probe 2026-12-17): malformed row, not a crashed report.
+        return None
+
+
+class _MalformedKey:
+    """Placeholder preserving the count of a non-exact-str area key."""
+
+    __slots__ = ()
 
 
 def _snapshot_map(value) -> dict:
-    """Base-class snapshot of an area map; non-dict means no evidence."""
-    if not isinstance(value, dict):
+    """Base-class snapshot of an area map; non-dict means no evidence.
+
+    Rebuilding the dict rehashes its keys, so a hostile __hash__
+    (raising BaseException with a secret) or a str subclass key must
+    never be reinserted verbatim (2026-12-17 probe): non-exact-str
+    keys become placeholders, preserving the row count so the
+    caller's inert-id checks still mark the scope unknown.
+    """
+    if not _isinstance_safe(value, dict):
         return {}
-    return {k: v for k, v in dict.items(value)}
+    try:
+        items = list(dict.items(value))
+    except TypeError:
+        # Fake-dict (__class__ claims dict, object is not one):
+        # no evidence, never a crashed report.
+        return {}
+    out = {}
+    for k, v in items:
+        out[k if type(k) is str else _MalformedKey()] = v
+    return out
+
+
+_HOSTILE = object()
+
+
+def _safe_attr(obj, name):
+    """Read one attribute of a seed/area object without trusting it.
+
+    A hostile property raising KeyboardInterrupt/SystemExit with a
+    secret message must not escape the report verbatim (2026-12-17
+    probe); the caller treats _HOSTILE as unknown evidence, never as
+    zero-and-clean. Sync read, no await point, so a real cancellation
+    is not swallowed here.
+    """
+    try:
+        return getattr(obj, name, None)
+    except BaseException:
+        return _HOSTILE
 
 
 # Blank-rendering glyphs (braille blank, object replacement, Hangul/Khmer
@@ -224,7 +286,7 @@ def _count_rows(rows, fields) -> list:
     """
     out = []
     for row in rows[:MAX_REPORT_ROWS]:
-        if not isinstance(row, dict):
+        if not _isinstance_safe(row, dict):
             continue
         clean = {f: (_inert_id(_get(row, f)) if f in ("grp", "group", "uuid")
                      else _inert_text(_get(row, f))) for f in fields}
@@ -236,11 +298,11 @@ def _count_rows(rows, fields) -> list:
 def _aggregate_malformed(rows) -> int:
     """Rows whose count cannot be trusted: totals undercount by these."""
     return sum(1 for row in rows
-               if not isinstance(row, dict) or not _count_ok(_get(row, "n")))
+               if not _isinstance_safe(row, dict) or not _count_ok(_get(row, "n")))
 
 
 def _aggregate_total(rows) -> int:
-    return sum(_count(_get(row, "n")) for row in rows if isinstance(row, dict))
+    return sum(_count(_get(row, "n")) for row in rows if _isinstance_safe(row, dict))
 
 
 def _first_count(rows, cap: int = MAX_COUNT) -> int | None:
@@ -249,7 +311,7 @@ def _first_count(rows, cap: int = MAX_COUNT) -> int | None:
     A count past ``cap`` (e.g. more visible entities than the area
     holds) is corrupt, not evidence, and reads as unknown.
     """
-    if not rows or not isinstance(rows[0], dict) or not _count_ok(_get(rows[0], "c")) \
+    if not rows or not _isinstance_safe(rows[0], dict) or not _count_ok(_get(rows[0], "c")) \
             or _get(rows[0], "c") > cap:
         return None
     return _get(rows[0], "c")
@@ -275,14 +337,14 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
     flagged_truncated = len(flagged_eps) > MAX_FLAGGED_EPISODES
     _uuid_groups: dict[str, set] = {}
     for _ep in flagged_eps[:MAX_FLAGGED_EPISODES]:
-        if isinstance(_ep, dict) and _inert_id(_get(_ep, "uuid")) and _inert_id(_get(_ep, "grp")):
+        if _isinstance_safe(_ep, dict) and _inert_id(_get(_ep, "uuid")) and _inert_id(_get(_ep, "grp")):
             _uuid_groups.setdefault(_get(_ep, "uuid"), set()).add(_get(_ep, "grp"))
     conflicted = {u for u, gs in _uuid_groups.items() if len(gs) > 1}
     seen: dict[str, str | None] = {}
     duplicates_ignored = 0
     visible_unknown = False
     for ep in flagged_eps[:MAX_FLAGGED_EPISODES]:
-        if not isinstance(ep, dict):
+        if not _isinstance_safe(ep, dict):
             skipped.append({"uuid": None, "group": None, "reason": "IDENTITY_MALFORMED"})
             continue
         uuid, group = _inert_id(_get(ep, "uuid")), _inert_id(_get(ep, "grp"))
@@ -306,17 +368,20 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
             seed = await seed_from_node(graphiti, uuid, flagged_only=True)
         except Exception:
             seed = None
-        if seed is None or _inert_id(seed.group_id) != group:
+        seed_group = _safe_attr(seed, "group_id") if seed is not None else None
+        if seed is None or seed_group is _HOSTILE or _inert_id(seed_group) != group:
             # Episode vanished/unflagged between the two reads, its seed
             # read failed, or it moved groups: its area is unknown, not
             # zero-and-clean. Report it as skipped (scope_complete=False)
             # and keep its groups out of both touched and untouched —
             # neither claim is proven for them. Other episodes still count.
-            reason = "SEED_UNAVAILABLE" if seed is None else "SCOPE_CHANGED"
+            reason = "SEED_UNAVAILABLE" if seed is None or seed_group is _HOSTILE \
+                else "SCOPE_CHANGED"
             skipped.append({"uuid": uuid, "group": group, "reason": reason})
             scope_unknown.add(group)
-            if seed is not None and _inert_id(seed.group_id) is not None:
-                scope_unknown.add(seed.group_id)
+            if seed is not None and seed_group is not _HOSTILE \
+                    and _inert_id(seed_group) is not None:
+                scope_unknown.add(seed_group)
             continue
         try:
             area = await compute_area(graphiti, seed)
@@ -329,34 +394,45 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
         # Snapshot area maps through the dict base class and count them
         # here: a lying counts()/get()/__len__ must not mint or hide
         # objects, and an unknown class is unknown, not silently zero.
-        entities = _snapshot_map(getattr(area, "entities", None))
-        edges = _snapshot_map(getattr(area, "edges", None))
-        communities = _snapshot_map(getattr(area, "communities", None))
-        derived = _snapshot_map(getattr(area, "derived", None))
+        raw_maps = {name: _safe_attr(area, name) for name in
+                    ("entities", "edges", "communities", "derived", "groups")}
+        if any(v is _HOSTILE for v in raw_maps.values()):
+            visible_unknown = True
+        entities = _snapshot_map(raw_maps["entities"])
+        edges = _snapshot_map(raw_maps["edges"])
+        communities = _snapshot_map(raw_maps["communities"])
+        derived = _snapshot_map(raw_maps["derived"])
         # Groups of objects found through derived episodes: ignoring
         # area.groups called such a group untouched/unpaused while a
         # mixed object of the area lives there (2026-12-16 probe).
-        area_groups = _snapshot_map(getattr(area, "groups", None))
-        if not isinstance(getattr(area, "groups", None), dict) \
+        area_groups = _snapshot_map(raw_maps["groups"])
+        if not _isinstance_safe(raw_maps["groups"], dict) \
                 or any(_inert_id(u) is None or _inert_id(g) is None
                        for u, g in area_groups.items()):
             visible_unknown = True
         area_groups = {u: g for u, g in area_groups.items()
                        if _inert_id(u) is not None and _inert_id(g) is not None}
         area_groups_all.update(area_groups.values())
-        exposed_eps = getattr(area, "exposed_episodes", None)
+        exposed_eps = _safe_attr(area, "exposed_episodes")
         exposed_n = (len(list.__getitem__(exposed_eps, slice(None)))
                      if type(exposed_eps) is list else 0)
         if type(exposed_eps) is not list:
             visible_unknown = True
         counts = {}
+        # Exact-string classes only: a hostile __eq__ forged "pure"
+        # (or raised BaseException with a secret) through tuple
+        # membership, and {**entities} rehashed hostile keys
+        # (2026-12-17 probe). Classified pairs carry inert ids only.
+        classified = []
         for label, items in (("entity", entities), ("edge", edges),
                              ("community", communities)):
-            for cls in items.values():
-                if cls not in ("pure", "mixed", "exposed"):
+            for u, cls in items.items():
+                if type(cls) is not str or cls not in ("pure", "mixed", "exposed"):
                     visible_unknown = True
                     continue
                 counts[f"{label}_{cls}"] = counts.get(f"{label}_{cls}", 0) + 1
+                if _inert_id(u) is not None:
+                    classified.append((label, u, cls))
         counts["derived_episode"] = len(derived)
         counts["exposed_episode"] = exposed_n
         entity_ids = sorted(u for u in entities if _inert_id(u) is not None)
@@ -370,7 +446,8 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
                     for u in list.__getitem__(exposed_eps, slice(None)))):
             visible_unknown = True
         incident = 0
-        pure = [u for u in entity_ids if entities.get(u) == "pure"]
+        pure = sorted({u for label, u, c in classified
+                       if label == "entity" and c == "pure"})
         if pure:
             incident = _first_count(await _rows(
                 graphiti, "MATCH (n:Entity)-[r:RELATES_TO]-() WHERE n.uuid IN $u "
@@ -392,14 +469,13 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
             visible_unknown = True
         for key, value in counts.items():
             area_totals[key] = area_totals.get(key, 0) + value
-        if any(c in ("mixed", "exposed")
-               for c in {**entities, **edges, **communities}.values()):
+        if any(c in ("mixed", "exposed") for _, _, c in classified):
             write_pause.add(group)
         # The pause follows the held objects into their own groups,
         # not only the flagged episode's group.
         write_pause.update(
             area_groups[u]
-            for u, c in {**entities, **edges, **communities}.items()
+            for _, u, c in classified
             if c in ("mixed", "exposed") and u in area_groups)
         derived_groups.update(g for g in derived.values() if _inert_id(g) is not None)
         if any(_inert_id(g) is None for g in derived.values()):
@@ -443,11 +519,11 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
         RETURN 'chat' AS kind, a.group_id AS grp, a.state AS state, count(a) AS n""")
     group_rows = await _rows(graphiti, "MATCH (e:Episodic) WHERE e.group_id IS NOT NULL "
                                        "RETURN DISTINCT e.group_id AS g")
-    groups = {_get(r, "g") for r in group_rows if isinstance(r, dict) and _inert_id(_get(r, "g"))}
+    groups = {_get(r, "g") for r in group_rows if _isinstance_safe(r, dict) and _inert_id(_get(r, "g"))}
     groups_malformed = sum(1 for r in group_rows
-                           if not isinstance(r, dict) or _inert_id(_get(r, "g")) is None)
+                           if not _isinstance_safe(r, dict) or _inert_id(_get(r, "g")) is None)
     seedless_clean = [{"uuid": _inert_id(_get(t, "uuid")), "group": _inert_id(_get(t, "grp"))}
-                      for t in seedless[:MAX_REPORT_ROWS] if isinstance(t, dict)]
+                      for t in seedless[:MAX_REPORT_ROWS] if _isinstance_safe(t, dict)]
     # A malformed aggregate/seedless row undercounts its total and could
     # belong to any group: scope is then incomplete and no group is
     # proven untouched, however clean the readable rows look.
@@ -455,7 +531,7 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
                               (flagged_all, unknown, gap_entities, gap_edges,
                                gap_comms, unsettled))
     seedless_malformed = sum(1 for t in seedless
-                             if not isinstance(t, dict)
+                             if not _isinstance_safe(t, dict)
                              or _inert_id(_get(t, "uuid")) is None
                              or _inert_id(_get(t, "grp")) is None)
     rows_malformed = aggregate_malformed + seedless_malformed
@@ -463,7 +539,7 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
     # touched; skipped episodes prove neither touched nor untouched.
     touched = ({ep["group"] for ep in per_episode} | derived_groups | write_pause
                | area_groups_all
-               | {_get(t, "grp") for t in seedless if isinstance(t, dict) and _inert_id(_get(t, "grp"))})
+               | {_get(t, "grp") for t in seedless if _isinstance_safe(t, dict) and _inert_id(_get(t, "grp"))})
     visible_total = sum(v for e in per_episode
                         for v in e["derived_objects_visible_today"].values() if v is not None)
     # Two visually identical group ids anywhere in the evidence make
@@ -479,7 +555,7 @@ async def dry_run(graphiti, *, details: bool = False, limit: int = 200) -> dict:
         + [_get(r, "grp") for rows in (flagged_all, unknown, gap_entities,
                                        gap_edges, gap_comms, unsettled,
                                        flagged_eps, seedless)
-           for r in rows if isinstance(r, dict)])
+           for r in rows if _isinstance_safe(r, dict)])
     scope_unknown |= twin_groups
     return {
         "read_only": True,
@@ -559,26 +635,26 @@ def _details(flagged_eps, unknown_objects, gap_objects, seedless, limit) -> dict
         # collides distinct objects into one migration target.
         objects = [{f: (_inert_id(_get(row, f)) if f in ("uuid", "group")
                         else _inert_text(_get(row, f))) for f in fields}
-                   for row in rows[:limit] if isinstance(row, dict)]
+                   for row in rows[:limit] if _isinstance_safe(row, dict)]
         return {"objects": objects, "truncated": len(rows) > limit}
     return {
         "LEGACY_FLAG_NOT_MIGRATED": {
             "objects": [{"uuid": _inert_id(_get(e, "uuid")),
                          "group": _inert_id(_get(e, "grp")),
                          "label": "Episodic"}
-                        for e in flagged_eps[:limit] if isinstance(e, dict)],
+                        for e in flagged_eps[:limit] if _isinstance_safe(e, dict)],
             "truncated": len(flagged_eps) > limit},
         "UNKNOWN_LINEAGE_DERIVED_KIND": cap(
             [{"uuid": _get(e, "uuid"), "group": _get(e, "grp"), "kind": _get(e, "kind")}
-             for e in unknown_objects[:limit] if isinstance(e, dict)],
+             for e in unknown_objects[:limit] if _isinstance_safe(e, dict)],
             ("uuid", "group", "kind")) | {"truncated": len(unknown_objects) > limit},
         "LINEAGE_GAP": cap(
             [{"uuid": _get(e, "uuid"), "group": _get(e, "grp"), "label": _get(e, "label")}
-             for e in gap_objects[:limit] if isinstance(e, dict)],
+             for e in gap_objects[:limit] if _isinstance_safe(e, dict)],
             ("uuid", "group", "label")) | {"truncated": len(gap_objects) > limit},
         "TOMBSTONE_WITHOUT_SEED": cap(
             [{"uuid": _get(t, "uuid"), "group": _get(t, "grp")}
-             for t in seedless[:limit] if isinstance(t, dict)],
+             for t in seedless[:limit] if _isinstance_safe(t, dict)],
             ("uuid", "group")) | {"truncated": len(seedless) > limit},
         "note": "uuids only; no content is read into this report",
     }

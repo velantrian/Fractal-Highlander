@@ -12,6 +12,18 @@ gateway state attested whatever mutation left behind, and dirty types
 crashed instead of halting. Patterns mirror core.gateway: exact receipt
 type, consume-on-use, revalidate-at-use, plain identifiers, bounds,
 HALT instead of exceptions on the send path.
+
+Hardened 2026-12-17 (planted-globals probe, HOLES=24/26): the module
+consulted plain module globals directly, so planted registries,
+helpers, secrets and classes attested an evil transport, a tokenless
+telegram, an invented channel, invisible tag payloads, resealed
+forged inbound/outbox entries, and a fake ApprovalReceipt queued
+mail with no approval; hostile comparisons leaked
+KeyboardInterrupt+secret. Internal code now consults only sealed
+import-time copies/references (_SEALED_*), mirroring
+core.model_policy / core.conversation_buffer. Planting the _SEALED_*
+names themselves or mutating class methods is not distinguished by
+this slice (same stated limit as the neighbouring modules).
 """
 from __future__ import annotations
 
@@ -56,31 +68,58 @@ _INBOUND_SECRET = secrets.token_bytes(32)
 # Per-process attestation secret for outbox entry seals (below).
 _OUTBOX_SECRET = secrets.token_bytes(32)
 
+# Sealed import-time copies/references (probe 2026-12-17): internal
+# code consults only these, so planting the plain globals above
+# (registries, bounds, helpers, secrets, imported modules/classes)
+# neither attests a forgery nor leaks a hostile exception.
+_SEALED_TRANSPORTS = frozenset(_TRANSPORTS)
+_SEALED_MAX_TEXT = int(_MAX_TEXT)
+_SEALED_MAX_OUTBOX = int(_MAX_OUTBOX)
+_SEALED_BIDI_CONTROLS = frozenset(_BIDI_CONTROLS)
+_SEALED_LEGIT_JOINERS = frozenset(_LEGIT_JOINERS)
+_SEALED_MC_VIRAMAS = frozenset(_MC_VIRAMAS)
+_SEALED_MC_VIRAMA_NATIVE_RANGES = MappingProxyType(
+    dict(_MC_VIRAMA_NATIVE_RANGES))
+_SEALED_INBOUND_SECRET = bytes(_INBOUND_SECRET)
+_SEALED_OUTBOX_SECRET = bytes(_OUTBOX_SECRET)
+_SEALED_PLAIN = _plain
+_SEALED_STRIP_INVISIBLE = strip_invisible_glyphs
+_SEALED_CATEGORY = unicodedata.category
+_SEALED_HMAC_NEW = hmac.new
+_SEALED_COMPARE_DIGEST = hmac.compare_digest
+_SEALED_SHA256 = hashlib.sha256
+_SEALED_JSON_DUMPS = json.dumps
+_SEALED_TOKEN_BYTES = secrets.token_bytes
+_SEALED_LOCK_FACTORY = threading.Lock
+_SEALED_LOCK_TYPE = type(threading.Lock())
+_SEALED_MAPPING_PROXY = MappingProxyType
+_SEALED_APPROVAL_RECEIPT = ApprovalReceipt
+
 
 def _text(v, name="text"):
     """Exact bounded message text, or raise. Never coerced."""
-    if type(v) is not str or not v.strip() or len(v) > _MAX_TEXT:
+    if type(v) is not str or not v.strip() or len(v) > _SEALED_MAX_TEXT:
         raise ValueError(f"{name} invalid")
     # Cn (unassigned, incl. noncharacters) has no glyph at all: the
     # central strip registry leaves it, so it spelled a hidden payload
     # and attested a message nobody can read (probe 2026-12-17);
     # every other free-text surface already refuses Cn/Co.
-    if any(unicodedata.category(c) in ("Cs", "Cn") or c in _BIDI_CONTROLS
+    if any(_SEALED_CATEGORY(c) in ("Cs", "Cn") or c in _SEALED_BIDI_CONTROLS
            # Cc beyond tab/newline/CR is terminal/log payload (NUL,
            # ESC ANSI, BS/DEL overwrite), never messenger content.
-           or (unicodedata.category(c) == "Cc" and c not in "\t\n\r")
+           or (_SEALED_CATEGORY(c) == "Cc" and c not in "\t\n\r")
            for c in v):
         raise ValueError(f"{name} invisible")
-    stripped = strip_invisible_glyphs(v)
+    stripped = _SEALED_STRIP_INVISIBLE(v)
     if stripped != v:
         payload = {c for c in set(v)
-                   if c not in _LEGIT_JOINERS and c not in _MC_VIRAMAS
-                   and not strip_invisible_glyphs(c)}
+                   if c not in _SEALED_LEGIT_JOINERS and c not in _SEALED_MC_VIRAMAS
+                   and not _SEALED_STRIP_INVISIBLE(c)}
         if payload:
             raise ValueError(f"{name} invisible")
         prev = ""
         for c in v:
-            native = _MC_VIRAMA_NATIVE_RANGES.get(c)
+            native = _SEALED_MC_VIRAMA_NATIVE_RANGES.get(c)
             if native is not None and not (
                     prev and native[0] <= ord(prev) <= native[1]):
                 raise ValueError(f"{name} invisible")
@@ -96,7 +135,7 @@ def _text(v, name="text"):
     # the hidden capacity to at most one joiner per visible glyph.
     joiners = visible = joiner_run = mark_run = 0
     for i, c in enumerate(v):
-        if c in _LEGIT_JOINERS:
+        if c in _SEALED_LEGIT_JOINERS:
             joiners += 1
             joiner_run += 1
             mark_run = 0
@@ -107,11 +146,11 @@ def _text(v, name="text"):
             if not prev or prev.isspace():
                 raise ValueError(f"{name} invisible")
             if c in "\u200c\u200d" and (not nxt or nxt.isspace()) \
-                    and unicodedata.category(prev) != "Mn":
+                    and _SEALED_CATEGORY(prev) != "Mn":
                 # ZWJ after a virama may end a word (Malayalam chillu);
                 # any other dangling joiner joins nothing.
                 raise ValueError(f"{name} invisible")
-        elif unicodedata.category(c).startswith("M"):
+        elif _SEALED_CATEGORY(c).startswith("M"):
             mark_run += 1
             joiner_run = 0
             if mark_run > 8 or i == 0:
@@ -130,6 +169,9 @@ def _text(v, name="text"):
     return v
 
 
+_SEALED_TEXT = _text
+
+
 @dataclass(frozen=True)
 class ChannelSpec:
     name: str
@@ -144,9 +186,9 @@ class ChannelSpec:
         # creation, so registry lookups revalidate before attesting what
         # a channel needs (a mutated needs_token=False would otherwise
         # declare a token channel tokenless).
-        _plain(self.name, "channel", 64)
+        _SEALED_PLAIN(self.name, "channel", 64)
         if type(self.transport) is not str \
-                or self.transport not in _TRANSPORTS:
+                or self.transport not in _SEALED_TRANSPORTS:
             raise ValueError("transport invalid")
         for flag in (self.needs_account, self.needs_token,
                      self.needs_public_endpoint):
@@ -159,17 +201,21 @@ class ChannelSpec:
         # categories, no non-ASCII Zs space twin, nothing the central
         # invisible registry strips.
         if type(self.notes) is not str or len(self.notes) > 500 \
-                or any(unicodedata.category(c)
+                or any(_SEALED_CATEGORY(c)
                        in ("Cc", "Cf", "Cs", "Cn", "Co", "Zl", "Zp")
-                       or (unicodedata.category(c) == "Zs" and c != " ")
+                       or (_SEALED_CATEGORY(c) == "Zs" and c != " ")
                        for c in self.notes) \
-                or any(c not in _LEGIT_JOINERS
-                       and not strip_invisible_glyphs(c)
+                or any(c not in _SEALED_LEGIT_JOINERS
+                       and not _SEALED_STRIP_INVISIBLE(c)
                        for c in set(self.notes)):
             raise ValueError("notes invalid")
 
     def __post_init__(self):
-        self._validate()
+        _SEALED_CHANNEL_SPEC_VALIDATE(self)
+
+
+_SEALED_CHANNEL_SPEC = ChannelSpec
+_SEALED_CHANNEL_SPEC_VALIDATE = ChannelSpec._validate
 
 
 _CHANNELS: dict[str, ChannelSpec] = {
@@ -211,26 +257,34 @@ _CANONICAL: dict[str, tuple] = {
 }
 
 
+_SEALED_CHANNELS = MappingProxyType(dict(_CHANNELS))
+_SEALED_CANONICAL = MappingProxyType(
+    {name: tuple(fields) for name, fields in _CANONICAL.items()})
+
+
 def _spec_for(channel) -> ChannelSpec:
     """Registry spec for an exact channel name, revalidated, or raise.
     The error never echoes the input (a 100k secret-shaped name used to
     land verbatim in the exception)."""
-    if type(channel) is not str or channel not in _CHANNELS:
+    if type(channel) is not str or channel not in _SEALED_CHANNELS:
         raise ValueError("unknown channel")
-    spec = _CHANNELS[channel]
-    if type(spec) is not ChannelSpec or spec.name != channel:
+    spec = _SEALED_CHANNELS[channel]
+    if type(spec) is not _SEALED_CHANNEL_SPEC or spec.name != channel:
         raise ValueError("channel registry invalid")
-    spec._validate()
+    _SEALED_CHANNEL_SPEC_VALIDATE(spec)
     if (spec.transport, spec.needs_account, spec.needs_token,
-            spec.needs_public_endpoint, spec.notes) != _CANONICAL[channel]:
+            spec.needs_public_endpoint, spec.notes) != _SEALED_CANONICAL[channel]:
         raise ValueError("channel registry invalid")
     return spec
+
+
+_SEALED_SPEC_FOR = _spec_for
 
 
 def _inbound_field(name: str) -> property:
     """Validating read access to one InboundMessage backing field."""
     def getter(self):
-        self._validate()
+        _SEALED_INBOUND_VALIDATE(self)
         return getattr(self, "_" + name)
     return property(getter)
 
@@ -271,8 +325,8 @@ class InboundMessage:
         object.__setattr__(self, "_channel", channel)
         object.__setattr__(self, "_sender", sender)
         object.__setattr__(self, "_text", text)
-        self._validate_shape()
-        object.__setattr__(self, "_seal", self._compute_seal())
+        _SEALED_INBOUND_VALIDATE_SHAPE(self)
+        object.__setattr__(self, "_seal", _SEALED_INBOUND_COMPUTE_SEAL(self))
 
     @property
     def origin_class(self) -> str:  # never owner-authoritative
@@ -290,16 +344,16 @@ class InboundMessage:
         # module; domain-separated so no other seal verifies here.
         # Raw backing fields, never the public properties: those
         # revalidate, which is exactly what is being computed here.
-        raw = json.dumps([self._channel, self._sender, self._text],
+        raw = _SEALED_JSON_DUMPS([self._channel, self._sender, self._text],
                          ensure_ascii=False, separators=(",", ":"))
-        return hmac.new(_INBOUND_SECRET,
+        return _SEALED_HMAC_NEW(_SEALED_INBOUND_SECRET,
                         ("inbound-message:" + raw).encode("utf-8"),
-                        hashlib.sha256).hexdigest()
+                        _SEALED_SHA256).hexdigest()
 
     def _validate_shape(self):
-        _spec_for(self._channel)
-        _plain(self._sender, "sender")
-        _text(self._text)
+        _SEALED_SPEC_FOR(self._channel)
+        _SEALED_PLAIN(self._sender, "sender")
+        _SEALED_TEXT(self._text)
 
     def _validate(self):
         # Frozen is not tamper-proof against object.__setattr__:
@@ -308,13 +362,19 @@ class InboundMessage:
         # refused here, never honoured. Origin needs no check: it
         # is not stored state and cannot read as anything else.
         try:
-            self._validate_shape()
-            seal = self._compute_seal()
+            _SEALED_INBOUND_VALIDATE_SHAPE(self)
+            seal = _SEALED_INBOUND_COMPUTE_SEAL(self)
         except (AttributeError, TypeError):
             raise ValueError("inbound message forged") from None
         stored = getattr(self, "_seal", None)
-        if type(stored) is not str or not hmac.compare_digest(stored, seal):
+        if type(stored) is not str or not _SEALED_COMPARE_DIGEST(stored, seal):
             raise ValueError("inbound message tampered after creation")
+
+
+_SEALED_INBOUND_MESSAGE = InboundMessage
+_SEALED_INBOUND_VALIDATE = InboundMessage._validate
+_SEALED_INBOUND_VALIDATE_SHAPE = InboundMessage._validate_shape
+_SEALED_INBOUND_COMPUTE_SEAL = InboundMessage._compute_seal
 
 
 @dataclass
@@ -339,7 +399,7 @@ class ChannelGateway:
     # still shorten history -- no in-object anchor can prevent
     # that, and it forges nothing.
     _outbox_nonce: bytes = field(
-        default_factory=lambda: secrets.token_bytes(16),
+        default_factory=lambda: _SEALED_TOKEN_BYTES(16),
         init=False, repr=False, compare=False)
     _outbox_seals: list = field(
         default_factory=list, init=False, repr=False, compare=False)
@@ -352,17 +412,17 @@ class ChannelGateway:
     # forged: _require_lock refuses anything but a real lock, so a
     # swapped-in fake context manager cannot fake mutual exclusion.
     _send_lock: threading.Lock = field(
-        default_factory=threading.Lock,
+        default_factory=_SEALED_LOCK_FACTORY,
         init=False, repr=False, compare=False)
 
     def _require_lock(self) -> threading.Lock:
         lock = getattr(self, "_send_lock", None)
-        if type(lock) is not type(threading.Lock()):
+        if type(lock) is not _SEALED_LOCK_TYPE:
             raise ValueError("gateway state invalid")
         return lock
 
     def _seal_entry(self, index, channel, to, text) -> str:
-        mac = hmac.new(_OUTBOX_SECRET, b"outbox-entry:", hashlib.sha256)
+        mac = _SEALED_HMAC_NEW(_SEALED_OUTBOX_SECRET, b"outbox-entry:", _SEALED_SHA256)
         for part in (self._outbox_nonce, index.to_bytes(8, "big"),
                      channel.encode("utf-8"), to.encode("utf-8"),
                      text.encode("utf-8")):
@@ -378,48 +438,64 @@ class ChannelGateway:
                 or type(getattr(self, "outbox", None)) is not list \
                 or type(getattr(self, "_outbox_seals", None)) is not list \
                 or type(getattr(self, "_send_lock", None)) \
-                is not type(threading.Lock()) \
+                is not _SEALED_LOCK_TYPE \
                 or type(getattr(self, "_outbox_nonce", None)) is not bytes \
                 or len(self._outbox_nonce) != 16 \
                 or len(self._outbox_seals) != len(self.outbox):
             raise ValueError("gateway state invalid")
-        if len(self.outbox) > _MAX_OUTBOX:
+        if len(self.outbox) > _SEALED_MAX_OUTBOX:
             raise ValueError("outbox over bound")
         for channel in self.enabled:
-            _spec_for(channel)
+            _SEALED_SPEC_FOR(channel)
         for index, entry in enumerate(self.outbox):
-            if type(entry) is not MappingProxyType \
-                    or set(entry) != {"channel", "to", "text"}:
+            # Exact-str keys, checked by iteration before any hashing:
+            # set(entry) hashed caller keys, so an armed str-subclass
+            # key raised KeyboardInterrupt(secret) verbatim out of
+            # send() (breaking its HALT contract) and enable(), and a
+            # benign subclass key attested as the honest spelling
+            # (probe 2026-12-17). Iterating the proxy calls no caller
+            # code; once keys are exact strs, lookups below are safe.
+            if type(entry) is not _SEALED_MAPPING_PROXY:
+                raise ValueError("outbox entry invalid")
+            keys = list(entry)
+            if len(keys) != 3 or any(type(k) is not str for k in keys) \
+                    or set(keys) != {"channel", "to", "text"}:
                 raise ValueError("outbox entry invalid")
             channel, to, text = entry["channel"], entry["to"], entry["text"]
             # Cheap exact bounds before hashing, so a forged giant
             # entry is refused without hashing it first.
             if type(to) is not str or not to or len(to) > 200 \
                     or type(text) is not str or not text \
-                    or len(text) > _MAX_TEXT:
+                    or len(text) > _SEALED_MAX_TEXT:
                 raise ValueError("outbox entry invalid")
-            _spec_for(channel)
+            _SEALED_SPEC_FOR(channel)
             seal = self._outbox_seals[index]
             try:
-                expected = self._seal_entry(index, channel, to, text)
+                expected = _SEALED_GW_SEAL_ENTRY(self, index, channel, to, text)
             except UnicodeEncodeError:
                 raise ValueError("outbox entry invalid") from None
             if type(seal) is not str \
-                    or not hmac.compare_digest(seal, expected):
+                    or not _SEALED_COMPARE_DIGEST(seal, expected):
                 raise ValueError("outbox entry unattested")
 
     def enable(self, channel: str) -> ChannelSpec:
-        _spec_for(channel)
+        _SEALED_SPEC_FOR(channel)
         # Same lock as send: enabled must not change between a
         # send's state validation and its enabled/cap checks.
-        with self._require_lock():
-            self._validate_state()
+        with _SEALED_GW_REQUIRE_LOCK(self):
+            try:
+                _SEALED_GW_VALIDATE_STATE(self)
+            except (RuntimeError, IndexError, KeyError):
+                # Direct concurrent mutation of enabled/outbox/seals
+                # mid-validation is invalid state, not a crash type
+                # callers must know about.
+                raise ValueError("gateway state invalid") from None
             self.enabled.add(channel)
         # A copy, never the registry object: object.__setattr__ on the
         # returned spec poisoned the shared registry entry, so every
         # later enable() attested the attacker's notes/flags (or the
         # canonical check bricked the channel) (probe 2026-12-16).
-        return ChannelSpec(channel, *_CANONICAL[channel])
+        return _SEALED_CHANNEL_SPEC(channel, *_SEALED_CANONICAL[channel])
 
     def send(self, channel: str, to: str, text: str,
              receipt: ApprovalReceipt | None = None,
@@ -430,23 +506,29 @@ class ChannelGateway:
         # its append between this entry and its seal. A missing or
         # forged lock (bare object.__new__, swapped state) halts.
         try:
-            lock = self._require_lock()
+            lock = _SEALED_GW_REQUIRE_LOCK(self)
         except ValueError:
             return {"status": "HALT", "reason": "invalid_request"}
         with lock:
-            return self._send_locked(channel, to, text, receipt, session_id)
+            return _SEALED_GW_SEND_LOCKED(self, channel, to, text, receipt, session_id)
 
     def _send_locked(self, channel, to, text, receipt, session_id) -> dict:
         try:
-            self._validate_state()
-            _spec_for(channel)
-            _plain(to, "recipient")
-            _text(text)
-        except (ValueError, TypeError):
+            _SEALED_GW_VALIDATE_STATE(self)
+            _SEALED_SPEC_FOR(channel)
+            _SEALED_PLAIN(to, "recipient")
+            _SEALED_TEXT(text)
+        except Exception:
+            # HALT, never an exception, on the send path: direct
+            # concurrent mutation mid-validation raises RuntimeError/
+            # IndexError/KeyError, which used to escape send()
+            # (probe 2026-12-17). Hostile caller objects are refused
+            # by exact-type checks before their code can run, so a
+            # BaseException here is genuine and still propagates.
             return {"status": "HALT", "reason": "invalid_request"}
         if channel not in self.enabled:
             return {"status": "HALT", "reason": "channel_not_enabled"}
-        if len(self.outbox) >= _MAX_OUTBOX:
+        if len(self.outbox) >= _SEALED_MAX_OUTBOX:
             return {"status": "HALT", "reason": "outbox_full"}
         # Exact type: a duck-typed object whose valid_for returns True
         # (or truthy "false", or raises with a secret in the message)
@@ -458,12 +540,18 @@ class ChannelGateway:
         # without limit (probe 2026-12-16). Refuse a shadowed receipt
         # outright and call consume unbound, so the class method --
         # with its registry/attestation checks -- is the only path.
-        if type(receipt) is not ApprovalReceipt \
-                or "consume" in getattr(receipt, "__dict__", {}):
+        # Exact dict, shadow checked by iteration: a swapped-in dict
+        # subclass raised SystemExit(secret) from __contains__ out of
+        # send(), and a hostile key colliding with "consume" could
+        # raise from __eq__ during `in` (probe 2026-12-17).
+        receipt_dict = getattr(receipt, "__dict__", None) \
+            if type(receipt) is _SEALED_APPROVAL_RECEIPT else None
+        if type(receipt_dict) is not dict or any(
+                type(k) is str and k == "consume" for k in receipt_dict):
             return {"status": "HALT", "reason": "approval_required"}
         payload = {"channel": channel, "to": to, "text": text}
         try:
-            approved = ApprovalReceipt.consume(
+            approved = _SEALED_APPROVAL_RECEIPT.consume(
                 receipt, "send_external", payload, session_id)
         except Exception:
             return {"status": "HALT", "reason": "approval_required"}
@@ -473,12 +561,18 @@ class ChannelGateway:
         # Immutable entry: the queued recipient cannot be rewritten
         # after approval. The seal attests this exact entry at this
         # index in this gateway; see _validate_state.
-        self.outbox.append(MappingProxyType(payload))
+        self.outbox.append(_SEALED_MAPPING_PROXY(payload))
         self._outbox_seals.append(
-            self._seal_entry(len(self.outbox) - 1, channel, to, text))
+            _SEALED_GW_SEAL_ENTRY(self, len(self.outbox) - 1, channel, to, text))
         return {"status": "QUEUED_LOCAL", "channel": channel}
 
     def receive(self, channel: str, sender: str, text: str) -> InboundMessage:
         # InboundMessage validates channel/sender/text and pins origin
         # to untrusted; dirty input raises without echoing it.
-        return InboundMessage(channel=channel, sender=sender, text=text)
+        return _SEALED_INBOUND_MESSAGE(channel=channel, sender=sender, text=text)
+
+
+_SEALED_GW_REQUIRE_LOCK = ChannelGateway._require_lock
+_SEALED_GW_SEAL_ENTRY = ChannelGateway._seal_entry
+_SEALED_GW_VALIDATE_STATE = ChannelGateway._validate_state
+_SEALED_GW_SEND_LOCKED = ChannelGateway._send_locked

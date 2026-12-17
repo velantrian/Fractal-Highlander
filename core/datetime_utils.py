@@ -88,6 +88,34 @@ def _has_misplaced_fraction(value: str) -> bool:
 
 logger = logging.getLogger(__name__)
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # normalize_dt/dt_to_iso/calculate_recency_days verbatim with its
+    # secret (2026-12-17 probe HOLES=20/24, incl. to_native() natives).
+    # Same mirror as core.dedupe_review: sync pure classification, no
+    # await point, a forged BaseException is just "not that type" --
+    # the honest refusal (None / inf) each caller already documents.
+    try:
+        return isinstance(value, types)
+    except BaseException:  # noqa: BLE001
+        return False
+
+
+
+def _safe_log(level: str, *args) -> None:
+    # Logging must never mask the refusal it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException(secret) escaped verbatim from every
+    # fail-closed path here (2026-12-17 probe, HOLES=21/21), turning
+    # "refused -> None" into the logger's own exception. Same guard
+    # as core.llm / core.authorship. Sync surface, no await point, so
+    # no genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args)
+    except BaseException:  # noqa: BLE001
+        pass
+
 # Longest honest ISO timestamp is ~35 chars; anything far beyond that is
 # noise, not a date. Cap before parsing/logging so a hostile or corrupted
 # value cannot make us scan (or log) megabytes.
@@ -100,13 +128,13 @@ def _describe(value: Any) -> str:
     Raw values in log lines allowed log forging (embedded newlines mint
     fake log records) and unbounded log growth.
     """
-    if isinstance(value, str):
+    if _isinstance_safe(value, str):
         # str.__len__, not len(): a subclass may lie about its size.
         # A __class__ spoof has no stored string at all: describing it
         # must not crash the fail-closed path that logs it.
         try:
             return f"str(len={str.__len__(value)})"
-        except Exception:
+        except BaseException:  # noqa: BLE001 - logging helper must not raise
             return "str(spoof)"
     return safe_type_name(value)
 
@@ -131,12 +159,12 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
         return None
 
     # bool — подкласс int: True молча становился epoch+1s, это не timestamp
-    if isinstance(value, bool):
-        logger.warning("Refusing bool as datetime")
+    if _isinstance_safe(value, bool):
+        _safe_log("warning", "Refusing bool as datetime")
         return None
 
     # Уже правильный datetime
-    if isinstance(value, datetime):
+    if _isinstance_safe(value, datetime):
         try:
             # Unbound base-class calls: a datetime subclass overriding
             # utcoffset()/replace()/astimezone()/isoformat() must not
@@ -162,7 +190,7 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
                     # "-00:00", this states ignorance, not UTC. Only a
                     # truly naive datetime gets the documented UTC
                     # assumption (2026-12-16 probe).
-                    logger.warning("Refusing datetime with unknown offset")
+                    _safe_log("warning", "Refusing datetime with unknown offset")
                     return None
                 return plain.replace(tzinfo=timezone.utc)
             fixed = timezone(timedelta(
@@ -170,14 +198,20 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
                 seconds=timedelta.seconds.__get__(offset),
                 microseconds=timedelta.microseconds.__get__(offset)))
             return plain.replace(tzinfo=fixed).astimezone(timezone.utc)
-        except Exception:
+        except BaseException:  # noqa: BLE001 - sync surface, no await point
             # Момент вне представимого диапазона UTC (min/max с offset) или
             # враждебный tzinfo: честный None, а не исключение наружу.
-            logger.warning("Datetime cannot be represented in UTC")
+            # utcoffset() is caller code: a tzinfo raising
+            # KeyboardInterrupt/SystemExit escaped verbatim with its
+            # secret-bearing message (probed 2026-12-17, 16/16 across
+            # normalize_dt/dt_to_iso/calculate_recency_days). Same sync
+            # conversion as memory_doctor/derived_graph; no genuine
+            # cancellation is swallowed, there is no await here.
+            _safe_log("warning", "Datetime cannot be represented in UTC")
             return None
 
     # Чистая дата (не datetime): полночь UTC, день известен честно
-    if isinstance(value, date):
+    if _isinstance_safe(value, date):
         try:
             plain_date = date(date.year.__get__(value),
                               date.month.__get__(value),
@@ -185,12 +219,12 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
         except Exception:
             # __class__ spoof: isinstance passes, no stored date behind
             # it. Fail closed like the datetime branch, never raise.
-            logger.warning("Refusing date without stored value")
+            _safe_log("warning", "Refusing date without stored value")
             return None
         return datetime.combine(plain_date, time.min, tzinfo=timezone.utc)
 
     # ISO string
-    if isinstance(value, str):
+    if _isinstance_safe(value, str):
         # Plain-str rebuild via base-class slice: a subclass overriding
         # __len__/strip() must not smuggle a forged timestamp past the
         # cap or replace garbage with a date it never contained.
@@ -200,56 +234,56 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
                 str.__getitem__(value, slice(None)), " ")
         except Exception:
             # __class__ spoof of str: no stored text to parse.
-            logger.warning("Refusing datetime string without stored value")
+            _safe_log("warning", "Refusing datetime string without stored value")
             return None
         if overlong:
-            logger.warning("Refusing overlong datetime %s", _describe(value))
+            _safe_log("warning", "Refusing overlong datetime %s", _describe(value))
             return None
         value = plain_value
         if not value:
             return None
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
-            logger.warning("Refusing datetime with control characters")
+            _safe_log("warning", "Refusing datetime with control characters")
             return None
         if _WEEK_ONLY.match(value):
-            logger.warning("Refusing week date without a weekday")
+            _safe_log("warning", "Refusing week date without a weekday")
             return None
         separator = _DATE_TIME_SEP.match(value)
         if separator and separator.group(1) not in ("T", "t", " "):
-            logger.warning("Refusing non-ISO date/time separator")
+            _safe_log("warning", "Refusing non-ISO date/time separator")
             return None
         if value[-1:] in ("Z", "z") and not separator:
             # 'Z' states a UTC time offset; on a bare date there is no
             # time for it to offset, so "2023-12-01Z" attesting midnight
             # UTC invents both the time and the zone.
-            logger.warning("Refusing Z suffix on a bare date")
+            _safe_log("warning", "Refusing Z suffix on a bare date")
             return None
         if _OVERPRECISE_FRACTION.search(value):
-            logger.warning("Refusing overprecise fractional seconds")
+            _safe_log("warning", "Refusing overprecise fractional seconds")
             return None
         if _has_misplaced_fraction(value):
-            logger.warning("Refusing fraction not attached to seconds")
+            _safe_log("warning", "Refusing fraction not attached to seconds")
             return None
         if _UNKNOWN_OFFSET.search(value):
-            logger.warning("Refusing unknown local offset (-00:00)")
+            _safe_log("warning", "Refusing unknown local offset (-00:00)")
             return None
         if _OFFSET_SEPARATOR_TWIN.search(value):
-            logger.warning("Refusing non-ISO separator before UTC offset")
+            _safe_log("warning", "Refusing non-ISO separator before UTC offset")
             return None
         if _has_bad_basic_time_run(value):
-            logger.warning("Refusing basic time digit run not 2/4/6")
+            _safe_log("warning", "Refusing basic time digit run not 2/4/6")
             return None
         # ISO timestamps are an ASCII grammar. Non-ASCII decimal digits
         # (fullwidth, Devanagari, mathematical) parse to the same moment
         # under a twin spelling no other module would attest.
         if not value.isascii():
-            logger.warning("Refusing non-ASCII datetime string")
+            _safe_log("warning", "Refusing non-ASCII datetime string")
             return None
         offset_tail = _OFFSET_TAIL.search(value)
         if offset_tail and any(
                 part is not None and int(part) >= 60
                 for part in offset_tail.groups()):
-            logger.warning("Refusing overflowing UTC offset component")
+            _safe_log("warning", "Refusing overflowing UTC offset component")
             return None
         try:
             # Only fromisoformat: it covers every honest ISO spelling
@@ -272,7 +306,7 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
                 pass
 
         except Exception as e:
-            logger.warning("Failed to parse datetime %s: %s",
+            _safe_log("warning", "Failed to parse datetime %s: %s",
                            _describe(value), safe_type_name(e))
         # A string that matched nothing is simply not a datetime; do not
         # fall through to the unknown-type log with the raw value.
@@ -280,21 +314,21 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
 
     # Timestamp (число секунд). Миллисекунды не угадываем: вне диапазона
     # секунд честный None лучше, чем выдуманная дата (повтор ≠ доказательство).
-    if isinstance(value, (int, float)):
+    if _isinstance_safe(value, (int, float)):
         # Exact numeric value via base class: an int/float subclass
         # overriding __float__/__int__ must not attest epoch for a
         # different stored timestamp.
         try:
-            value = float.__float__(value) if isinstance(value, float) \
+            value = float.__float__(value) if _isinstance_safe(value, float) \
                 else int.__int__(value)
         except Exception:
             # __class__ spoof of int/float: no stored number.
-            logger.warning("Refusing timestamp without stored value")
+            _safe_log("warning", "Refusing timestamp without stored value")
             return None
-        if isinstance(value, float) and not math.isfinite(value):
-            logger.warning("Refusing non-finite timestamp")
+        if _isinstance_safe(value, float) and not math.isfinite(value):
+            _safe_log("warning", "Refusing non-finite timestamp")
             return None
-        if isinstance(value, float):
+        if _isinstance_safe(value, float):
             # Mirror the string rule: stated precision beyond
             # microseconds (1700000000.1234567, 1e-07) would be
             # silently rounded by fromtimestamp -- a quiet rewrite
@@ -302,13 +336,13 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
             # so honest 0.1 / 1700000000.123456 still pass.
             from decimal import Decimal
             if Decimal(repr(value)).as_tuple().exponent < -6:
-                logger.warning("Refusing overprecise float timestamp")
+                _safe_log("warning", "Refusing overprecise float timestamp")
                 return None
         try:
             dt = datetime.fromtimestamp(value, tz=timezone.utc)
             return dt
         except (ValueError, OSError, OverflowError) as e:
-            logger.warning("Failed to convert timestamp: %s", safe_type_name(e))
+            _safe_log("warning", "Failed to convert timestamp: %s", safe_type_name(e))
             return None
 
     # Temporal wrappers (Neo4j/Ladybug-style) are consulted only after
@@ -316,29 +350,31 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
     # to_native() must attest its stored value, never a forged moment.
     try:
         to_native = getattr(value, 'to_native', None)
-    except Exception:
-        logger.warning("Temporal wrapper attribute access failed: %s",
+    except BaseException:  # noqa: BLE001 - sync surface, as above
+        # A to_native property/descriptor raising KeyboardInterrupt/
+        # SystemExit escaped verbatim with its message (2026-12-17).
+        _safe_log("warning", "Temporal wrapper attribute access failed: %s",
                        _describe(value))
         return None
     if callable(to_native):
         try:
             # Neo4j DateTime.to_native() -> datetime, Date -> date.
             native = to_native()
-        except Exception as e:
-            logger.warning(
+        except BaseException as e:  # noqa: BLE001 - sync surface, as above
+            _safe_log("warning", 
                 "Failed to convert temporal %s to native: %s",
                 _describe(value), safe_type_name(e))
             return None
-        if native is value or not isinstance(native, date):
+        if native is value or not _isinstance_safe(native, date):
             # Only a real date/datetime may be attested; a wrapper
             # minting a timestamp string/number is not a temporal type.
-            logger.warning("Temporal to_native returned non-date: %s",
+            _safe_log("warning", "Temporal to_native returned non-date: %s",
                            _describe(native))
             return None
         return normalize_dt(native, _depth + 1)
 
     # Неизвестный тип
-    logger.warning("Unknown datetime type: %s", _describe(value))
+    _safe_log("warning", "Unknown datetime type: %s", _describe(value))
     return None
 
 def dt_to_iso(dt: Optional[datetime]) -> Optional[str]:
@@ -350,8 +386,8 @@ def dt_to_iso(dt: Optional[datetime]) -> Optional[str]:
     if dt is None:
         return None
 
-    if not isinstance(dt, datetime):
-        logger.warning("dt_to_iso received non-datetime: %s", _describe(dt))
+    if not _isinstance_safe(dt, datetime):
+        _safe_log("warning", "dt_to_iso received non-datetime: %s", _describe(dt))
         return None
 
     # Нормализуем через normalize_dt: один и тот же момент не должен
@@ -378,13 +414,13 @@ def calculate_recency_days(created_at: Any, now: Optional[datetime] = None) -> f
     """
     if now is None:
         now = datetime.now(timezone.utc)
-    elif not isinstance(now, datetime):
+    elif not _isinstance_safe(now, datetime):
         # `now` is annotated datetime: a timestamp number, an ISO
         # string or a bare date passed here attested a phantom
         # reference moment (recency 0.0, "just created") under a type
         # the contract never promised to read (2026-12-16 probe).
         # Unknown age is inf, as for any other invalid input.
-        logger.warning("Refusing non-datetime now: %s", _describe(now))
+        _safe_log("warning", "Refusing non-datetime now: %s", _describe(now))
         return math.inf
     else:
         # Naive now раньше падал TypeError на вычитании; трактуем как UTC,
@@ -404,5 +440,5 @@ def calculate_recency_days(created_at: Any, now: Optional[datetime] = None) -> f
         # Будущее -- не «свежее настоящего»: возраст не определён.
         return days if days >= 0 else math.inf
     except (ValueError, OverflowError) as e:
-        logger.warning("Failed to calculate recency: %s", safe_type_name(e))
+        _safe_log("warning", "Failed to calculate recency: %s", safe_type_name(e))
         return math.inf

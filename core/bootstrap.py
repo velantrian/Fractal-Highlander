@@ -538,6 +538,34 @@ class _GateTimeout(Exception):
     """This gate's own deadline expired (not a client-raised error)."""
 
 
+class _ClientBaseException(Exception):
+    """Client/cleanup raised a BaseException (converted, type-only).
+
+    KeyboardInterrupt/SystemExit inside the awaited client coroutine
+    are re-raised by asyncio out of the task step: the caller saw a
+    forged cancellation and the secret-carrying exception then killed
+    the process at loop shutdown (2026-12-17 probe, 9 holes), the
+    same mirror driver_bounds closed. Conversion happens inside our
+    own exact Task (see _await_until), so the hostile BaseException
+    never becomes a task result. Genuine outer cancellation arrives
+    as CancelledError at an await point and is unaffected; a genuine
+    Ctrl+C delivered while client code runs synchronously is
+    converted too -- an untrusted client must not own process death.
+    """
+
+
+def _fresh_cancellation(entry_cancelling):
+    """True only for a cancellation requested during this gate call.
+
+    cancelling() counts every request ever made: a caller that
+    survived an earlier cancellation still reads >0, so a bare >0
+    check lets a self-cancelling client forge outer cancellation
+    (and rejects an honest graph) for such a caller.
+    """
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > entry_cancelling
+
+
 # Abandoned work the gate stopped waiting for: a client/cleanup task
 # suppressing CancelledError, or a sync close() hanging in its daemon
 # thread. Tracked (list, identity-pruned: a foreign Task subclass may
@@ -590,7 +618,22 @@ async def _await_until(coro, deadline, loop):
     # Constructing asyncio.Task directly bypasses the factory; the
     # unbound cancel/result and identity done-check keep even that
     # exact task's methods out of subclass reach (2026-12-16 probe).
-    task = asyncio.Task(coro, loop=loop)
+    # The wrapper converts a client/cleanup BaseException inside the
+    # task: as a task result, KeyboardInterrupt/SystemExit would be
+    # re-raised by asyncio out of the task step and kill the process
+    # with the client's secret-bearing message (2026-12-17 probe).
+    # Honest Exception and CancelledError pass through unchanged.
+    async def _run():
+        try:
+            return await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise
+        except BaseException:
+            raise _ClientBaseException() from None
+
+    task = asyncio.Task(_run(), loop=loop)
     remaining = deadline - loop.time()
     if remaining <= 0:
         asyncio.Task.cancel(task)
@@ -626,7 +669,12 @@ async def _close_sync_bounded(ready, deadline, loop):
     thread = threading.Thread(target=_close, daemon=True)
     _ABANDONED_THREADS[:] = [t for t in _ABANDONED_THREADS if t.is_alive()]
     _ABANDONED_THREADS.append(thread)
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        # A failed start must not mask the gate's own verdict with a
+        # foreign BaseException; the close simply did not happen.
+        return
     while thread.is_alive():
         remaining = deadline - loop.time()
         if remaining <= 0:
@@ -634,7 +682,7 @@ async def _close_sync_bounded(ready, deadline, loop):
         await asyncio.sleep(min(0.01, remaining))
 
 
-async def _cleanup_rejected(ready, deadline, loop):
+async def _cleanup_rejected(ready, deadline, loop, entry_cancelling=0):
     """Dispose of a rejected ready value within the remaining budget.
 
     Every path is bounded by the same deadline as the main await --
@@ -670,8 +718,7 @@ async def _cleanup_rejected(ready, deadline, loop):
                     # The settle task raises the cancellation we just
                     # issued against the rejected task itself; only an
                     # outer cancellation of this gate propagates.
-                    current = asyncio.current_task()
-                    if current is not None and current.cancelling() > 0:
+                    if _fresh_cancellation(entry_cancelling):
                         raise
             else:
                 _abandon(ready)
@@ -681,12 +728,15 @@ async def _cleanup_rejected(ready, deadline, loop):
             except _GateTimeout:
                 pass
             except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling() > 0:
+                if _fresh_cancellation(entry_cancelling):
                     raise
     except asyncio.CancelledError:
-        raise
-    except Exception:
+        if _fresh_cancellation(entry_cancelling):
+            raise
+    except BaseException:
+        # Cleanup is disposal, not attestation: a finally/cancel
+        # BaseException (converted or direct) must not mask the
+        # gate's rejection verdict or leak its message.
         pass
 
 
@@ -704,14 +754,23 @@ async def ensure_graphiti_ready():
     # attribute, call and await failures are reported type-only: raw
     # driver errors can carry bolt URIs and credentials, and this gate's
     # caller only needs "unavailable", not the driver's text.
-    # Cancellation propagates untouched.
+    # Cancellation propagates untouched. Snapshot the cancellation
+    # count first: only an increase during this call is fresh outer
+    # cancellation (a survived earlier one must not let a
+    # self-cancelling client forge it, nor reject an honest graph).
+    current = asyncio.current_task()
+    entry_cancelling = current.cancelling() if current is not None else 0
     try:
         client = get_graphiti_client()
         ensure_ready = (
             getattr(client, "ensure_ready", None) if client is not None else None
         )
         pending = ensure_ready() if callable(ensure_ready) else None
-    except Exception:
+    except BaseException:
+        # Sync surface, no await point: a factory/descriptor/call
+        # KeyboardInterrupt/SystemExit/custom BaseException escaped
+        # verbatim with its secret-bearing message, bypassing every
+        # caller's except Exception (2026-12-17 probe).
         raise RuntimeError("Graphiti client unavailable") from None
     if pending is None:
         raise RuntimeError("Graphiti client unavailable")
@@ -729,7 +788,13 @@ async def ensure_graphiti_ready():
     if (type(bound) is not int and type(bound) is not float) \
             or not math.isfinite(bound) or not 0 < bound <= 3600:
         loop = asyncio.get_running_loop()
-        await _close_sync_bounded(pending, loop.time(), loop)
+        try:
+            await _close_sync_bounded(pending, loop.time(), loop)
+        except asyncio.CancelledError:
+            if _fresh_cancellation(entry_cancelling):
+                raise
+        except BaseException:
+            pass
         raise RuntimeError("Graphiti client did not become ready")
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -742,28 +807,40 @@ async def ensure_graphiti_ready():
         ) from None
     except asyncio.CancelledError:
         # Outer cancellation propagates; a client cancelling itself
-        # is its failure, not the caller's cancellation.
-        current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        # is its failure, not the caller's cancellation. Only a
+        # cancellation requested during this call is outer.
+        if _fresh_cancellation(entry_cancelling):
             raise
         raise RuntimeError("Graphiti client did not become ready") from None
     except Exception:
-        # Includes a client-raised TimeoutError inside the budget:
-        # that is the client's failure, not this gate timing out.
+        # Includes a client-raised TimeoutError and a converted
+        # client BaseException inside the budget: that is the
+        # client's failure, not this gate timing out. A fresh outer
+        # cancellation the client suppressed still propagates.
+        if _fresh_cancellation(entry_cancelling):
+            raise asyncio.CancelledError() from None
         raise RuntimeError("Graphiti client did not become ready") from None
-    current = asyncio.current_task()
-    if current is not None and current.cancelling() > 0:
+    if _fresh_cancellation(entry_cancelling):
+        if ready is not None:
+            await _cleanup_rejected(
+                ready, deadline, loop, entry_cancelling)
         raise asyncio.CancelledError()
     if loop.time() > deadline:
+        if ready is not None:
+            await _cleanup_rejected(
+                ready, deadline, loop, entry_cancelling)
         raise TimeoutError(
             "Graphiti client did not become ready in time") from None
     try:
         rejected = ready is None or _is_not_a_graph(ready) \
             or _is_awaitable_real(ready)
-    except Exception:
+    except BaseException:
         rejected = True  # fail closed, type-only
     if rejected:
         if ready is not None:
-            await _cleanup_rejected(ready, deadline, loop)
+            await _cleanup_rejected(
+                ready, deadline, loop, entry_cancelling)
+        if _fresh_cancellation(entry_cancelling):
+            raise asyncio.CancelledError()
         raise RuntimeError("Graphiti client did not become ready")
     return ready

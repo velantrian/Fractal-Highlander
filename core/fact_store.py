@@ -125,6 +125,13 @@ def _fact_text(text) -> None:
     Legit joiners (family emoji, Persian ZWNJ), VS15/VS16 and native
     MC viramas stay legal within the same run/budget caps.
     """
+    if type(text) is not str:
+        # A tampered row can store a BLOB in the TEXT column (affinity
+        # converts numbers, never blobs): iterating it fed ints to
+        # unicodedata.category and records() died with a raw TypeError
+        # instead of the promised fail-closed ValueError (probe
+        # 2026-12-17). Audience columns already refuse non-text.
+        raise ValueError("fact_store: stored text is not text")
     # Cn (unassigned) too, mirroring channel _text (2026-12-17 probe:
     # 825,279 Cn codepoints were accepted mid-fact): no glyph at all,
     # a hidden-payload carrier the reader cannot see but the model

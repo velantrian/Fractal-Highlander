@@ -79,6 +79,47 @@ _TOKEN_LETTER_FOLDS = {
 _ALIAS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its secret (2026-12-17 probe: alias, token text,
+    # candidate item/fields, group expr, event mode, candidates).
+    # Sync pure classification, no await point: a forged
+    # BaseException is just "not that type", an honest refusal.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
+def _plain_str(value) -> str | None:
+    """Plain stored text, or None for non-str/hostile/stateful values.
+
+    Classify-and-rebuild in one step: a stateful __class__ that
+    answers str once and int next used to crash _plain with a raw
+    TypeError past every caller's documented refusal.
+    """
+    if not _isinstance_safe(value, str):
+        return None
+    try:
+        return str.__getitem__(value, slice(None))
+    except TypeError:
+        return None
+
+
+def _plain_datetime(value) -> datetime | None:
+    """Plain rebuild of a datetime, or None if classification lied."""
+    if not _isinstance_safe(value, datetime):
+        return None
+    try:
+        field = lambda name: getattr(datetime, name).__get__(value)  # noqa: E731
+        return datetime(field("year"), field("month"), field("day"), field("hour"),
+                        field("minute"), field("second"), field("microsecond"),
+                        tzinfo=field("tzinfo"), fold=field("fold"))
+    except TypeError:
+        return None
+
+
 def _plain(value: str) -> str:
     """Stored characters of a str, ignoring subclass strip/len/iter/format lies.
 
@@ -87,38 +128,50 @@ def _plain(value: str) -> str:
     f-string alias interpolations below. Slicing through the base class reads
     what is actually stored; honest subclasses keep working.
     """
-    return str.__getitem__(value, slice(None))
+    try:
+        return str.__getitem__(value, slice(None))
+    except TypeError:
+        raise ValueError("invalid string value") from None
 
 
 def _plain_seq(value) -> list | None:
     """Owned plain list of a list/tuple, or None; subclass __len__/__iter__
     lies (an endless candidate list hung admission) never reach a loop."""
-    if isinstance(value, list):
-        return list.__getitem__(value, slice(None))
-    if isinstance(value, tuple):
-        return list(tuple.__getitem__(value, slice(None)))
+    try:
+        if _isinstance_safe(value, list):
+            return list.__getitem__(value, slice(None))
+        if _isinstance_safe(value, tuple):
+            return list(tuple.__getitem__(value, slice(None)))
+    except TypeError:
+        return None
     return None
 
 
 def _row_get(row, key: str):
     """Field of a driver row; a dict subclass get() must not forge fields."""
-    if isinstance(row, dict):
-        return dict.get(row, key)
-    getter = getattr(row, "get", None)
+    try:
+        if _isinstance_safe(row, dict):
+            return dict.get(row, key)
+        getter = getattr(row, "get", None)
+    except BaseException:  # noqa: BLE001 - hostile __class__/get property
+        raise RuntimeError("invalid observation row") from None
     if getter is None:
         raise RuntimeError("invalid observation row")
     try:
         return getter(key)
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync surface, no await point:
+        # a row.get raising KeyboardInterrupt/SystemExit/custom
+        # BaseException escaped verbatim with its secret message
+        # (2026-12-17 probe), past every caller's except Exception.
         raise RuntimeError("invalid observation row") from None
 
 
 def _check_alias(alias: str) -> str:
     # Aliases are interpolated into Cypher; only plain identifiers may pass,
     # anything else is a caller bug that must fail closed, not inject.
-    if not isinstance(alias, str):
+    alias = _plain_str(alias)
+    if alias is None:
         raise ValueError("invalid cypher alias")
-    alias = _plain(alias)
     if not _ALIAS.match(alias):
         raise ValueError("invalid cypher alias")
     return alias
@@ -171,9 +224,9 @@ def _clean_id(value, field: str) -> str:
     A padded/bidi uuid used to be passed verbatim to the driver, so the erase
     silently matched nothing (or a look-alike) while reporting by requested mode.
     """
-    if not isinstance(value, str):
+    plain = _plain_str(value)
+    if plain is None:
         raise ValueError(f"{field} must be a string")
-    plain = _plain(value)
     cleaned = str.strip(plain)
     if not cleaned or len(cleaned) > _MAX_ID_CHARS:
         raise ValueError(f"{field} is required and must be at most {_MAX_ID_CHARS} characters")
@@ -256,15 +309,25 @@ def _identity_key(value: str) -> str:
         .translate(_IDENTITY_SKELETON).translate(_IDENTITY_SAME_SCRIPT)
 
 
+def _records_of(result) -> list | None:
+    # Hostile records property / __class__ raised BaseException with a
+    # secret verbatim (2026-12-17 probe); unreadable records attest
+    # nothing, so callers' None arm refuses cleanly.
+    try:
+        return _plain_seq(getattr(result, "records", None))
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        return None
+
+
 def _records(result, what: str) -> list:
-    records = _plain_seq(getattr(result, "records", None))
+    records = _records_of(result)
     if records is None or len(records) > 10_000:
         raise RuntimeError(f"{what} unavailable or ambiguous")
     return records
 
 
 def _single_row(result, what: str):
-    records = _plain_seq(getattr(result, "records", None))
+    records = _records_of(result)
     if records is None or len(records) != 1:
         raise RuntimeError(f"{what} unavailable or ambiguous")
     _row_get(records[0], "__probe__")  # dict in tests, neo4j Record live
@@ -411,9 +474,8 @@ def token_hashes(text: str, cap: int = 600) -> list[str]:
     """
     if type(cap) is not int or not 0 <= cap <= 1_000_000:
         raise ValueError("cap must be an int between 0 and 1000000")
-    if not isinstance(text, str):
-        text = ""
-    text = str.__getitem__(text, slice(0, _MAX_TOKEN_SCAN_CHARS))
+    plain_text = _plain_str(text)
+    text = (plain_text or "")[:_MAX_TOKEN_SCAN_CHARS]
     found: set[str] = set()
     for variant in _fold_token_variants(text):
         for token in word_tokens(variant, extra_continuation="-_"):
@@ -532,19 +594,32 @@ async def _execute(graphiti, query: str, **params):
     like a code is carried over; the message, which can carry the
     bolt URI and credentials, never is.
     """
+    # Sync surface first, separately (2026-12-17 probe): evaluating
+    # the driver call inside the await's try let a
+    # hostile driver/execute_query property or sync raise escape
+    # verbatim -- KeyboardInterrupt/SystemExit/custom BaseException
+    # with the bolt secret, sync CancelledError masquerading as outer
+    # cancellation, sync TimeoutError as budget expiry. bounded_await
+    # only converts what the awaitable itself raises.
     try:
-        return await bounded_await(
-            graphiti.driver.execute_query(query, **params),
-            _DRIVER_TIMEOUT_S)
+        probe = graphiti.driver.execute_query(query, **params)
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        raise RuntimeError("erasure driver query failed") from None
+    try:
+        return await bounded_await(probe, _DRIVER_TIMEOUT_S)
     except asyncio.CancelledError:
         raise
     except TimeoutError:
         raise RuntimeError("erasure driver query timed out") from None
     except Exception as exc:
         err = RuntimeError("erasure driver query failed")
-        code = getattr(exc, "code", None)
-        if isinstance(code, str) and _SAFE_DRIVER_CODE.match(_plain(code)):
-            err.code = _plain(code)
+        try:
+            code = getattr(exc, "code", None)
+        except BaseException:  # noqa: BLE001 - hostile code property
+            code = None
+        plain_code = _plain_str(code)
+        if plain_code is not None and _SAFE_DRIVER_CODE.match(plain_code):
+            err.code = plain_code
         raise err from None
 
 
@@ -558,8 +633,12 @@ async def _create_schema(graphiti, statement: str) -> None:
         # Only the driver's plain error code attests "already exists": a
         # lying __str__ containing AlreadyExists used to swallow a real
         # Forbidden, leaving the erasure constraints silently uncreated.
-        code = getattr(exc, "code", None)
-        if not isinstance(code, str) or "AlreadyExists" not in _plain(code):
+        try:
+            code = getattr(exc, "code", None)
+        except BaseException:  # noqa: BLE001 - hostile code property
+            code = None
+        plain_code = _plain_str(code)
+        if plain_code is None or "AlreadyExists" not in plain_code:
             raise
 
 
@@ -591,28 +670,27 @@ async def read_erasure_state(graphiti) -> tuple[int, bool]:
 async def last_erasure_at(graphiti):
     """Time of the most recent erasure (None if there never was one)."""
     result = await _execute(graphiti, "OPTIONAL MATCH (t:FractalErasure) RETURN max(t.erased_at) AS at")
-    records = _plain_seq(getattr(result, "records", None))
+    records = _records_of(result)
     if records is None or len(records) > 1:
         raise RuntimeError("last erasure time unavailable or ambiguous")
     value = _row_get(records[0], "at") if records else None
     if value is None:
         return None
-    if isinstance(value, datetime):
+    plain_dt = _plain_datetime(value)
+    if plain_dt is not None:
         # Plain rebuild from base-class descriptors: a datetime subclass
         # isoformat()/year forged 1999 for a stored 2026 moment, and
         # callers compare/log what we return.
-        field = lambda name: getattr(datetime, name).__get__(value)  # noqa: E731
-        return datetime(field("year"), field("month"), field("day"), field("hour"),
-                        field("minute"), field("second"), field("microsecond"),
-                        tzinfo=field("tzinfo"), fold=field("fold"))
-    if not isinstance(value, str):
+        return plain_dt
+    plain_value = _plain_str(value)
+    if plain_value is None:
         raise RuntimeError("invalid last erasure time")
     # Central contract, canonical UTC: bare fromisoformat attested twin
     # spellings ("-00:00", "+00:60") and returned naive datetimes that
     # callers' .timestamp() read as local time, shifting the
     # export-predates-erasure gate by the local offset (2026-12-16).
     from core.datetime_utils import normalize_dt
-    parsed = normalize_dt(_plain(value))
+    parsed = normalize_dt(plain_value)
     if parsed is None:
         raise RuntimeError("invalid last erasure time")
     return parsed
@@ -683,9 +761,10 @@ def recall_group_hold(group_expr: str, *, source_claim: bool = False) -> str:
         # source_claim="false" used to enable excluding one's own claim
         # from the recall hold by truthiness, like hard="false" before it.
         raise ValueError("source_claim must be a bool")
-    if not isinstance(group_expr, str) or not _GROUP_EXPR.match(_plain(group_expr)):
+    plain_expr = _plain_str(group_expr)
+    if plain_expr is None or not _GROUP_EXPR.match(plain_expr):
         raise ValueError("invalid group expression")
-    group_expr = _plain(group_expr)
+    group_expr = plain_expr
     exclude = (" AND ($source_claim_token IS NULL OR fz_rc.token <> $source_claim_token)"
                if source_claim else "")
     return ("EXISTS { MATCH (fz_rc:FractalIngestClaim) WHERE fz_rc.group_id = " + group_expr
@@ -788,19 +867,18 @@ async def live_previous_episode_uuids(graphiti, group_id: str, reference_time, l
     group_id = _clean_id(group_id, "group_id")
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("limit must be an int between 1 and 1000")
-    if isinstance(reference_time, datetime):
-        field = lambda name: getattr(datetime, name).__get__(reference_time)  # noqa: E731
-        reference_time = datetime(field("year"), field("month"), field("day"), field("hour"),
-                                  field("minute"), field("second"), field("microsecond"),
-                                  tzinfo=field("tzinfo"), fold=field("fold"))
-    elif isinstance(reference_time, str):
+    plain_ref_dt = _plain_datetime(reference_time)
+    plain_ref_str = _plain_str(reference_time)
+    if plain_ref_dt is not None:
+        reference_time = plain_ref_dt
+    elif plain_ref_str is not None:
         # Central contract, canonicalised before the driver: a twin
         # spelling ("-00:00", "+00:60", week without weekday) used to
         # pass bare-fromisoformat validation and reach the driver
         # verbatim, where its comparison attested a different moment
         # than the one validated (2026-12-16).
         from core.datetime_utils import normalize_dt
-        reference_time = normalize_dt(_plain(reference_time))
+        reference_time = normalize_dt(plain_ref_str)
         if reference_time is None:
             raise ValueError("reference_time must be an ISO datetime")
     elif reference_time is not None:
@@ -823,7 +901,7 @@ async def live_previous_episode_uuids(graphiti, group_id: str, reference_time, l
         """,
         g=group_id, ref=reference_time, limit=limit,
     )
-    records = _plain_seq(getattr(rows, "records", None))
+    records = _records_of(rows)
     if records is None or len(records) > limit:
         raise RuntimeError("invalid previous episode window")
     uuids = []
@@ -847,13 +925,13 @@ async def live_previous_episode_uuids(graphiti, group_id: str, reference_time, l
 async def _content_hashes(graphiti, uuid: str) -> list[str]:
     result = await _execute(graphiti,
         "MATCH (n:Episodic {uuid:$u}) RETURN coalesce(n.content, n.episode_body, '') AS c", u=uuid)
-    records = _plain_seq(getattr(result, "records", None))
+    records = _records_of(result)
     if records is None or len(records) > 1:
         raise RuntimeError("invalid erasure content observation")
     if not records:
         return []
-    content = _row_get(records[0], "c")
-    if not isinstance(content, str):
+    content = _plain_str(_row_get(records[0], "c"))
+    if content is None:
         # Unknown erased text must not hash to "nothing to contain".
         raise RuntimeError("invalid erasure content observation")
     return token_hashes(content)
@@ -930,14 +1008,14 @@ def _event_fields(row) -> dict:
         raise RuntimeError("invalid erasure event observation")
     event_mode = _row_get(row, "event_mode")
     if event_mode is not None:
-        if not isinstance(event_mode, str) or _plain(event_mode) not in ("soft", "hard"):
+        event_mode = _plain_str(event_mode)
+        if event_mode not in ("soft", "hard"):
             raise RuntimeError("invalid erasure event observation")
-        event_mode = _plain(event_mode)
     event_status = _row_get(row, "event_status")
     if event_status is not None:
-        if not isinstance(event_status, str) or not _EVENT_STATUS.match(_plain(event_status)):
+        event_status = _plain_str(event_status)
+        if event_status is None or not _EVENT_STATUS.match(event_status):
             raise RuntimeError("invalid erasure event observation")
-        event_status = _plain(event_status)
     return {"event_id": event_id, "event_revision": event_revision,
             "database_revision": database_revision,
             "event_mode": event_mode, "event_status": event_status}
@@ -989,12 +1067,12 @@ async def erase_node(graphiti, *, uuid: str, hard: bool = False) -> dict:
         if fresh:
             from core.erasure_scope import scope_erasure
             area = await scope_erasure(graphiti, fields["event_id"])
-            if not isinstance(area, dict):
+            if not _isinstance_safe(area, dict):
                 raise RuntimeError("invalid erasure scope observation")
             out["area"] = area
-            status = dict.get(area, "status")
-            if isinstance(status, str) and _EVENT_STATUS.match(_plain(status)):
-                out["event_status"] = _plain(status)
+            status = _plain_str(dict.get(area, "status"))
+            if status is not None and _EVENT_STATUS.match(status):
+                out["event_status"] = status
         return out
     result = await _execute(graphiti, _KNOWN_EVENT, uuid=uuid, ts=ts, hard=hard)
     records = _records(result, "erasure event")
@@ -1036,7 +1114,7 @@ def candidate_key(item: dict) -> tuple[str, str, str]:
     Dirty identity (missing/unhashable/padded/invisible) used to crash search
     or mint a look-alike key; now it simply cannot be admitted.
     """
-    if not isinstance(item, dict):
+    if not _isinstance_safe(item, dict):
         return _INVALID_CANDIDATE
     # Base-class get and plain comparison: a dict/str subclass must not
     # forge the identity that admission then attests.
@@ -1048,8 +1126,8 @@ def candidate_key(item: dict) -> tuple[str, str, str]:
         group_id = _clean_id(raw_group, "group_id")
     except ValueError:
         return _INVALID_CANDIDATE
-    if (kind not in _CANDIDATE_KINDS or _plain(raw_kind) != kind
-            or _plain(raw_uuid) != uuid or _plain(raw_group) != group_id):
+    if (kind not in _CANDIDATE_KINDS or _plain_str(raw_kind) != kind
+            or _plain_str(raw_uuid) != uuid or _plain_str(raw_group) != group_id):
         return _INVALID_CANDIDATE
     return kind, uuid, group_id
 
@@ -1098,7 +1176,7 @@ async def admit_search_candidates(graphiti, candidates: list[dict]) -> set[tuple
     items_by_key: dict[tuple[str, str, str], list[dict]] = {}
     raw_budget = 32_000_000  # aggregate freshness-proof text sent to the driver
     for item in candidates:
-        if isinstance(item, dict):
+        if _isinstance_safe(item, dict):
             # Reset before any check: a forged stamp must not survive a
             # conflict, an exclusion, or an early return below.
             dict.__setitem__(item, "primary_source", False)
@@ -1121,14 +1199,18 @@ async def admit_search_candidates(graphiti, candidates: list[dict]) -> set[tuple
             continue
         raw = dict.get(item, RAW_TEXT)
         raw_parts = _plain_seq(raw) if raw is not None else None
+        # Classify-and-rebuild each part exactly once: re-asking a
+        # stateful __class__ flips str->int and crashed the budget sums.
+        plain_parts = ([_plain_str(part) for part in raw_parts]
+                       if raw_parts is not None else None)
         if raw is None:
             value = None
-        elif (raw_parts is not None and len(raw_parts) == 2
-              and all(isinstance(part, str) for part in raw_parts)
-              and all(_utf8_encodable(part) for part in raw_parts)
-              and sum(str.__len__(part) for part in raw_parts) <= 16_000_000
-              and sum(str.__len__(part) for part in raw_parts) <= raw_budget):
-            value = [_plain(part) for part in raw_parts]
+        elif (plain_parts is not None and len(plain_parts) == 2
+              and all(part is not None for part in plain_parts)
+              and all(_utf8_encodable(part) for part in plain_parts)
+              and sum(len(part) for part in plain_parts) <= 16_000_000
+              and sum(len(part) for part in plain_parts) <= raw_budget):
+            value = plain_parts
             raw_budget -= sum(len(part) for part in value)
         else:
             # A string raw used to split into [first, second] characters and a

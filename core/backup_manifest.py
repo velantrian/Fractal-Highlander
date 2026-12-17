@@ -167,6 +167,16 @@ _SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
 _SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
 
 
+def _real_isinstance(value, types) -> bool:
+    # Real type only, never isinstance(): isinstance consults __class__,
+    # so a raising __class__ property leaked its raw exception (with
+    # whatever text it carried) out of the path check, and a
+    # __class__=str spoof crashed on the missing str methods instead
+    # of failing closed (probe 2026-12-17). Honest subclasses still
+    # pass; callers that then read the value take a plain copy first.
+    return issubclass(type(value), types)
+
+
 def _root(directory) -> Path:
     # Exact types only: a str subclass can lie in encode()/strip(), a
     # Path subclass can override __str__ (which Path.__fspath__ returns
@@ -234,6 +244,12 @@ def _fold_path(rel: str) -> str:
     # (U+FF3C, U+FF0F, U+FE68) becomes a separator only under NFKC,
     # so splitting first let "d＼e.txt" twin "d/e.txt" apart (probe
     # 2026-12-16).
+    if not _real_isinstance(rel, str):
+        raise TypeError("backup path must be a string")
+    # Plain copy: a str subclass overriding translate()/casefold()/
+    # split() folded "DATA.txt" to an innocent twin key, so a colliding
+    # pair would never meet (probe 2026-12-17).
+    rel = str.__str__(rel)
     folded_rel = unicodedata.normalize(
         "NFKC", rel.translate(_LOOKALIKE_FOLD)
         .translate(_SKELETON_UPPER)).replace("\\", "/")
@@ -276,7 +292,12 @@ def _fold_path(rel: str) -> str:
 
 def _is_relative_inventory_path(name) -> bool:
     """A path this inventory could have recorded: relative, POSIX, no dot parts."""
-    if not isinstance(name, str) or not name:
+    if not _real_isinstance(name, str):
+        return False
+    # Plain copy, as in _fold_path: subclass encode()/startswith()/
+    # split() must not attest a path the real value does not have.
+    name = str.__str__(name)
+    if not name:
         return False
     try:
         name.encode("utf-8")  # surrogates from non-UTF-8 names are not recordable
@@ -633,7 +654,7 @@ def _verify_pinned(root: Path, root_fd: int) -> dict:
         # Deeply nested arrays/objects exhaust the decoder's recursion;
         # that is a malformed manifest, not a crash of the verifier.
         raise ValueError("backup manifest is not valid JSON") from None
-    if not isinstance(saved, dict) or saved.get("format") != _FORMAT:
+    if not _real_isinstance(saved, dict) or saved.get("format") != _FORMAT:
         raise ValueError("unsupported backup manifest format")
     if set(saved) - _TOP_LEVEL_KEYS:
         raise ValueError("malformed backup manifest: unknown top-level keys")
@@ -642,13 +663,13 @@ def _verify_pinned(root: Path, root_fd: int) -> dict:
     if saved.get("database_consistency") != "NOT_VERIFIED" or saved.get("restore") != "NOT_VERIFIED":
         raise ValueError("backup manifest claims verification this inventory cannot provide")
     expected = saved.get("files")
-    if not isinstance(expected, list) or not expected:
+    if not _real_isinstance(expected, list) or not expected:
         raise ValueError("missing backup manifest entries")
     if len(expected) > MAX_FILES:
         raise ValueError("malformed backup manifest: too many file entries")
     expected_dirs = saved.get("directories")  # absent only in legacy manifests
     if expected_dirs is not None and (
-            not isinstance(expected_dirs, list)
+            not _real_isinstance(expected_dirs, list)
             or len(expected_dirs) > MAX_DIRECTORIES
             or any(not _is_relative_inventory_path(d) for d in expected_dirs)
             or len(set(expected_dirs)) != len(expected_dirs)):
@@ -658,7 +679,7 @@ def _verify_pinned(root: Path, root_fd: int) -> dict:
     # without the directory set they describe could never have been
     # produced by this inventory.
     expected_dir_modes = saved.get("directory_modes")
-    if expected_dirs is None and isinstance(expected_dir_modes, dict):
+    if expected_dirs is None and _real_isinstance(expected_dir_modes, dict):
         # Modes are a superset of the directory list: their keys are
         # the directory set, so a manifest carrying only them still
         # attests both the set and the permission bits.
@@ -667,7 +688,7 @@ def _verify_pinned(root: Path, root_fd: int) -> dict:
             raise ValueError("malformed backup manifest directory_modes")
         expected_dirs = list(expected_dir_modes)
     if expected_dir_modes is not None and (
-            not isinstance(expected_dir_modes, dict)
+            not _real_isinstance(expected_dir_modes, dict)
             or set(expected_dir_modes) != set(expected_dirs or [])
             or any(not _is_mode(mode) for mode in expected_dir_modes.values())):
         raise ValueError("malformed backup manifest directory_modes")
@@ -702,10 +723,14 @@ def _verify_pinned(root: Path, root_fd: int) -> dict:
         # the operator must not be told the backup changed when it did not.
         # "mode" is absent only in legacy manifests (hashes still checked);
         # any other shape is malformed.
-        if not isinstance(entry, dict) or set(entry) not in (
+        if not _real_isinstance(entry, dict) or set(entry) not in (
                 {"path", "bytes", "sha256"}, {"path", "bytes", "sha256", "mode"}):
             raise ValueError("malformed backup manifest file entry")
         name, size, digest = entry["path"], entry["bytes"], entry["sha256"]
+        if _real_isinstance(name, str):
+            # Plain copy before any ==/hash use: a subclass __eq__/
+            # __hash__ must not attest or collide under a false name.
+            name = str.__str__(name)
         if (not _is_relative_inventory_path(name) or name == MANIFEST_NAME
                 or name in expected_by_path
                 or _fold_path(name) in seen_folded):
@@ -715,7 +740,7 @@ def _verify_pinned(root: Path, root_fd: int) -> dict:
             raise ValueError("malformed backup manifest file entry")
         if "mode" in entry and not _is_mode(entry["mode"]):
             raise ValueError("malformed backup manifest file entry")
-        if (not isinstance(digest, str) or len(digest) != 64
+        if (not _real_isinstance(digest, str) or len(digest) != 64
                 or any(c not in "0123456789abcdef" for c in digest)):
             raise ValueError("malformed backup manifest file entry")
         expected_by_path[name] = entry

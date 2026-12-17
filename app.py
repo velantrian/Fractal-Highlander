@@ -41,6 +41,24 @@ if TYPE_CHECKING:
     from graphiti_core import Graphiti
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, HOLES=40/40) escaped
+    # verbatim with its message -- replacing the honest 503 health
+    # body, 504/502 transcription errors, adaptive plain-reply
+    # fallback, upload-spawn 503 and recorded upload-job error, and
+    # crashing lifespan drain / a completed chat reply; a
+    # logger-raised CancelledError also impersonated genuine outer
+    # cancellation. Same guard as core.safe_graphiti/queries.
+    # The logger call itself is sync with no await point, so no
+    # genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
 static_dir = Path(__file__).parent / "static"
 
 _TRANSCRIBE_TIMEOUT_SECONDS = 120.0
@@ -453,7 +471,7 @@ async def run_ingest_job(
             error=safe_type_name(exc),
         )
         # Type only: exception text can carry provider payloads/secrets.
-        logger.error("Upload job %s failed: %s", job_id, safe_type_name(exc))
+        _safe_log("error", "Upload job %s failed: %s", job_id, safe_type_name(exc))
 
 
 @asynccontextmanager
@@ -462,7 +480,7 @@ async def lifespan(app: FastAPI):
     yield
     done, cancelled = await drain(timeout=30.0)
     if done or cancelled:
-        logger.info(
+        _safe_log("info", 
             "Background task drain complete",
             extra={"done": done, "cancelled": cancelled},
         )
@@ -954,7 +972,7 @@ async def health_check():
             },
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Health check failed: %s", safe_type_name(exc))
+        _safe_log("warning", "Health check failed: %s", safe_type_name(exc))
         return JSONResponse(
             status_code=503,
             content={"status": "unhealthy", "neo4j": "disconnected"},
@@ -1001,10 +1019,10 @@ async def transcribe_audio(file: UploadFile = File(...)):
         )
         return {"text": getattr(response, "text", None) or ""}
     except TimeoutError as exc:
-        logger.error("Transcription timed out")
+        _safe_log("error", "Transcription timed out")
         raise HTTPException(status_code=504, detail="transcription provider timed out") from exc
     except Exception as exc:  # noqa: BLE001
-        logger.error("Transcription failed: %s", safe_type_name(exc))
+        _safe_log("error", "Transcription failed: %s", safe_type_name(exc))
         raise HTTPException(status_code=502, detail="transcription provider failed") from exc
 
 
@@ -1041,7 +1059,7 @@ async def chat(req: ChatRequest):
     answer_ms = (perf_counter() - answer_started) * 1000
     total_ms = (perf_counter() - started) * 1000
 
-    logger.info(
+    _safe_log("info", 
         "Chat completed",
         extra={"request_id": request_id, "user_id": user_id, "duration_ms": total_ms},
     )
@@ -1104,7 +1122,7 @@ def _adaptive_decision(message: str):
         return classify(message)
     except Exception as exc:  # noqa: BLE001 - routing must never break chat
         _adaptive_errors += 1
-        logger.error("Adaptive answer routing failed (%s); plain reply served", safe_type_name(exc))
+        _safe_log("error", "Adaptive answer routing failed (%s); plain reply served", safe_type_name(exc))
         return None
 
 
@@ -1125,13 +1143,13 @@ def _adaptive_envelope(message: str, reply: str, evidence_text: str = "", decisi
         envelope = _answer_ledger.submit(reply, decision)
     except Exception as exc:  # noqa: BLE001 - fallback must never break chat
         _adaptive_errors += 1
-        logger.error("Adaptive answer routing failed (%s); plain reply served", safe_type_name(exc))
+        _safe_log("error", "Adaptive answer routing failed (%s); plain reply served", safe_type_name(exc))
         return None
     if envelope.status is AnswerStatus.PROVISIONAL:
         try:
             asyncio.get_running_loop()
         except RuntimeError:  # sync callers/tests: poll sweep still expires it
-            logger.warning("No event loop; provisional expiry relies on poll sweep")
+            _safe_log("warning", "No event loop; provisional expiry relies on poll sweep")
         else:
             # Each spawn isolated: a full task registry must not 500 a
             # reply that is already generated (and persisted), nor block
@@ -1152,7 +1170,7 @@ def _adaptive_envelope(message: str, reply: str, evidence_text: str = "", decisi
                 except Exception as exc:  # noqa: BLE001
                     coro.close()
                     _adaptive_errors += 1
-                    logger.error("Background spawn %s failed: %s", name, safe_type_name(exc))
+                    _safe_log("error", "Background spawn %s failed: %s", name, safe_type_name(exc))
     return envelope
 
 
@@ -1273,7 +1291,7 @@ async def upload_file(
             job_id, owner_id=owner, stage="error",
             completeness="unknown", error=safe_type_name(exc),
         )
-        logger.error("Upload spawn %s failed: %s", job_id, safe_type_name(exc))
+        _safe_log("error", "Upload spawn %s failed: %s", job_id, safe_type_name(exc))
         raise HTTPException(status_code=503, detail="background capacity full; retry later") from exc
     return {"job_id": job_id}
 

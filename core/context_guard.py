@@ -56,11 +56,23 @@ _STATUS_FOLD = str.maketrans({
 _HEALTHY_STATUSES = {"OK", "SUCCESS", "SUCCEEDED", "HEALTHY"}
 
 
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped the
+    # fail-soft receipt verbatim with its secret, and a spoofed
+    # __class__ crashed the unbound base reads with raw TypeError
+    # (2026-12-17 probe: 74/100 across status/reason/mode/text/ids/
+    # failed_scopes/sources/counts/records). Real-type classification
+    # never consults __class__: real subclasses still read via the
+    # base class, anything else is honestly "not that type".
+    return issubclass(type(value), types)
+
+
 def _plain(value, max_chars: int) -> str | None:
     """Exact str rebuilt without subclass hooks, or None. A str subclass
     with lying strip/upper/translate/__str__ must not attest a status,
     id or scope it does not actually hold (2026-12-15)."""
-    if not isinstance(value, str) or str.__len__(value) > max_chars:
+    if not _real_isinstance(value, str) or str.__len__(value) > max_chars:
         return None
     if type(value) is str:
         return value
@@ -73,18 +85,20 @@ def _safe_attr(obj, name: str, default=None):
     receipt or leak the exception message into the fail-soft path."""
     try:
         return getattr(obj, name, default)
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync surface, no await point:
+        # a property raising a BaseException subclass must not crash
+        # the fail-soft receipt either (mirror of derived_graph).
         return default
 
 
 def _plain_iter(values):
     """Unbound iterators: a list/tuple/dict subclass cannot inject hooks
     that forge or hide the attested entries."""
-    if isinstance(values, list):
+    if _real_isinstance(values, list):
         return list.__iter__(values)
-    if isinstance(values, tuple):
+    if _real_isinstance(values, tuple):
         return tuple.__iter__(values)
-    if isinstance(values, dict):
+    if _real_isinstance(values, dict):
         return dict.__iter__(values)
     return iter(values)
 
@@ -213,14 +227,19 @@ def _fold_healthy(plain_status: str) -> str:
     downgrade like "OK", not slip past as merely UNKNOWN."""
     # NFD after NFKC: "K" + combining acute precomposes to "Ḱ", which
     # must still fold to the "K" it reads as.
+    # Punctuation/symbol/format decoration is dropped too: "OK.",
+    # "(OK)", "_OK_", "O.K." and "OK<ZWSP>" read as healthy to a
+    # human, so over a real failure (or on an empty degraded
+    # context) they must downgrade like "OK", never attest as a
+    # merely-unknown healthy-looking token (2026-12-17 probe).
+    # Only letters/digits survive; "NOT-OK" folds to "NOTOK" and
+    # "OKAY"/"OK2" stay distinct, so honest statuses are untouched.
     return fold_seen_lookalikes("".join(
         ch for ch in unicodedata.normalize(
             "NFD", unicodedata.normalize(
                 "NFKC", plain_status.strip().upper().translate(_STATUS_FOLD)))
-        if ch not in _BLANK_GLYPHS and ch not in _MC_VIRAMAS
-        and unicodedata.category(ch) not in ("Co", "Cn", "Mn", "Me")
-        and not ("\ufe00" <= ch <= "\ufe0f")
-        and not ("\U000e0100" <= ch <= "\U000e01ef")
+        if unicodedata.category(ch)[0] in "LN"
+        and ch not in _BLANK_GLYPHS and ch not in _MC_VIRAMAS
     )).translate(_STATUS_FOLD)
 
 
@@ -254,9 +273,9 @@ def _clean_failed_scopes(value) -> list[str]:
     not hide a real failed scope behind the scan cap, and a reported
     failure that cannot be named cleanly still degrades the receipt
     as "unknown" instead of attesting a healthy OK."""
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         value = [value]
-    if not isinstance(value, (list, tuple)):
+    if not _real_isinstance(value, (list, tuple)):
         return [] if value is None else ["unknown"]
     cleaned: list[str] = []
     seen: set[str] = set()
@@ -314,7 +333,8 @@ def _failed_scopes_part(scopes: list[str], max_len: int) -> str:
 
 def _assemble_reason(caller: str, caller_truncated: bool,
                      failed_scopes: list[str],
-                     counts_truncated: bool) -> str:
+                     counts_truncated: bool,
+                     counts_scan_truncated: bool = False) -> str:
     """Provenance first, caller text second (2026-12-16 probe): the
     receipt cap used to tail-cut the appended failed-scopes / counts
     suffixes behind a long caller reason, attesting a clean-looking
@@ -331,7 +351,8 @@ def _assemble_reason(caller: str, caller_truncated: bool,
     collapsed = " ".join(caller.split())
     counts_part = (
         f"source counts truncated at {_MAX_SOURCE_COUNT_KEYS} keys"
-        if counts_truncated else "")
+        if counts_truncated else
+        "source counts scan truncated" if counts_scan_truncated else "")
     if collapsed or caller_truncated:
         reserve = max(min(len(collapsed), 200),
                       len(REASON_TRUNCATED_MARKER))
@@ -380,7 +401,7 @@ def build_context_receipt(
     raw_text = _safe_attr(context, "text", "")
     if type(raw_text) is str:
         text = raw_text
-    elif isinstance(raw_text, str):
+    elif _real_isinstance(raw_text, str):
         # Subclass hooks (__len__/slice/__contains__) must not change
         # what the digest and truncated flag attest.
         text = str.encode(raw_text, "utf-8", "surrogatepass").decode(
@@ -388,7 +409,7 @@ def build_context_receipt(
     else:
         text = ""
     raw_ids = _safe_attr(context, "source_ids", []) if source_ids is None else source_ids
-    if isinstance(raw_ids, (str, bytes, dict)):
+    if _real_isinstance(raw_ids, (str, bytes, dict)):
         # "abc" recorded per character / dict by keys would attest
         # source ids that were never exposed (2026-12-15).
         raise TypeError("source_ids must be a list of strings")
@@ -396,9 +417,17 @@ def build_context_receipt(
     # not hang list() forever (2026-12-15). Dirty ids (newline-forging,
     # overlong, whitespace look-alikes) are dropped, never attested and
     # never crash the receipt via the strict types boundary.
-    raw_list = list(itertools.islice(
-        _plain_iter(raw_ids if raw_ids is not None else []),
-        MAX_RECEIPT_SOURCE_IDS + 1))
+    try:
+        raw_list = list(itertools.islice(
+            _plain_iter(raw_ids if raw_ids is not None else []),
+            MAX_RECEIPT_SOURCE_IDS + 1))
+    except BaseException:  # noqa: BLE001 - sync surface, no await point:
+        # a mutated non-iterable source_ids (int/object) or an
+        # iterator raising mid-stream must not crash the fail-soft
+        # receipt; unattested ids drop to none, never invented
+        # (2026-12-17 probe). str/bytes/dict above still raise:
+        # iterating those would attest ids never exposed.
+        raw_list = []
     if len(raw_list) > MAX_RECEIPT_SOURCE_IDS:
         raise ValueError("source_ids exceeds receipt bound")
     normalized_ids = sorted(
@@ -421,10 +450,18 @@ def build_context_receipt(
     # An over-bound caller reason must not vanish silently beside the
     # provenance suffixes: it enters as a named truncation.
     reason_truncated = (
-        plain_reason is None and isinstance(reason, str)
+        plain_reason is None and _real_isinstance(reason, str)
         and str.__len__(reason) > 1_000_000)
     receipt_reason = plain_reason or ""
-    failed_scopes = _clean_failed_scopes(_safe_attr(context, "failed_scopes", []))
+    # A failed_scopes attribute that raises on read is an unreadable
+    # failure state, not a clean one: degrade as "unknown" (same
+    # fail-closed rule as an unnamed reported failure). A merely
+    # missing attribute stays duck-compatible empty.
+    try:
+        raw_failed_scopes = getattr(context, "failed_scopes", [])
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
+        raw_failed_scopes = ["unknown"]
+    failed_scopes = _clean_failed_scopes(raw_failed_scopes)
     if failed_scopes:
         # A failed scope is always named in the reason, whatever status the
         # caller claimed; a healthy-looking status (incl. Cyrillic
@@ -448,7 +485,12 @@ def build_context_receipt(
     raw_sources = _safe_attr(context, "sources", None)
     source_counts = {}
     counts_truncated = False
-    if isinstance(raw_sources, dict):
+    counts_scan_truncated = False
+    if _real_isinstance(raw_sources, dict):
+        # Dirty padding past the scan cap must not hide real counts
+        # silently: an unscanned tail is named in the reason
+        # (2026-12-17 probe: 8192 dirty keys hid episodes=7).
+        counts_scan_truncated = dict.__len__(raw_sources) > _MAX_FAILED_SCOPE_SCAN
         for raw_key, value in itertools.islice(
                 dict.items(raw_sources), _MAX_FAILED_SCOPE_SCAN):
             key = _plain(raw_key, 4096)
@@ -470,10 +512,11 @@ def build_context_receipt(
     # Assemble last, provenance first: appending suffixes to a long
     # caller reason let the 2000-char cap tail-cut them silently.
     receipt_reason = _assemble_reason(
-        receipt_reason, reason_truncated, failed_scopes, counts_truncated)
+        receipt_reason, reason_truncated, failed_scopes, counts_truncated,
+        counts_scan_truncated)
     try:
         query_sha256 = query_fingerprint(query)
-    except Exception:
+    except BaseException:  # noqa: BLE001 - sync surface, no await point
         # Empty/dirty query attests no query identity; the fail-soft
         # degraded path must not crash on it and block the reply.
         query_sha256 = ""
@@ -553,7 +596,9 @@ def recall_guard_fields(context_receipt: ContextReceipt | None) -> dict:
         try:
             context_receipt._validate()
             receipt_valid = True
-        except (TypeError, ValueError):
+        except BaseException:  # noqa: BLE001 - sync surface, no await
+            # point: a forged receipt raising BaseException from a
+            # field hook attests no recall, never crashes the guard.
             receipt_valid = False
     counts = _safe_attr(context_receipt, "source_counts", None) if present else None
     plain_status = _plain(_safe_attr(context_receipt, "status", ""), 4096)
@@ -567,7 +612,7 @@ def recall_guard_fields(context_receipt: ContextReceipt | None) -> dict:
     # text="") attested recall that never happened (2026-12-16).
     context_digest = _digest(
         _safe_attr(context_receipt, "context_sha256", None)) if present else None
-    known_counts_positive = isinstance(counts, dict) and any(
+    known_counts_positive = _real_isinstance(counts, dict) and any(
         _plain(raw_key, 64) in ("episodes", "entities", "edges",
                                 "communities")
         and _positive(value)
@@ -591,7 +636,7 @@ def recall_guard_fields(context_receipt: ContextReceipt | None) -> dict:
     raw_ids = _safe_attr(context_receipt, "source_ids", None) if derived else None
     raw_id_list = list(itertools.islice(
         _plain_iter(raw_ids), MAX_RECEIPT_SOURCE_IDS + 1)) \
-        if isinstance(raw_ids, (list, tuple)) else []
+        if _real_isinstance(raw_ids, (list, tuple)) else []
     source_ids = sorted(
         {item for item in (_inert_id(v) for v in raw_id_list) if item}
     )[:MAX_RECEIPT_SOURCE_IDS]
@@ -662,13 +707,13 @@ async def persist_recall_guard_metadata(
     # an empty list subclass with lying __bool__, a duplicate row, or
     # a row for another uuid must not attest this persist.
     record_count = (
-        list.__len__(records) if isinstance(records, list)
-        else tuple.__len__(records) if isinstance(records, tuple) else 0)
+        list.__len__(records) if _real_isinstance(records, list)
+        else tuple.__len__(records) if _real_isinstance(records, tuple) else 0)
     returned_uuid = None
     if record_count == 1:
-        record = (list.__getitem__(records, 0) if isinstance(records, list)
+        record = (list.__getitem__(records, 0) if _real_isinstance(records, list)
                   else tuple.__getitem__(records, 0))
-        if isinstance(record, dict):
+        if _real_isinstance(record, dict):
             # Stored pairs only: forged key hash/eq fetches nothing.
             for raw_key, raw_value in dict.items(record):
                 if _plain(raw_key, 64) == "uuid":
@@ -679,7 +724,8 @@ async def persist_recall_guard_metadata(
             if callable(getter):
                 try:
                     returned_uuid = _plain(getter("uuid"), 4096)
-                except Exception:
+                except BaseException:  # noqa: BLE001 - sync getter call;
+                    # a forged record attests no persist.
                     returned_uuid = None
     if record_count != 1 or returned_uuid != episode_uuid:
         raise LookupError(

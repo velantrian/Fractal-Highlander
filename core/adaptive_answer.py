@@ -78,7 +78,12 @@ def _plain_str(value: object) -> str | None:
     (probed 2026-12-15). Rebuild via the base-class codec, as in
     core.context_guard, so only the stored characters are ever read.
     """
-    if not isinstance(value, str):
+    # Classify by real type: isinstance consults __class__, so a hostile
+    # property raised KeyboardInterrupt/SystemExit/custom BaseException
+    # verbatim (with its secret) and a __class__=str spoof crashed raw in
+    # str.encode (probed 2026-12-17). Honest str subclasses still read
+    # through the base-class codec below.
+    if not issubclass(type(value), str):
         return None
     if type(value) is str:
         return value
@@ -1226,10 +1231,15 @@ class VerificationLedger:
     """
 
     def __init__(self, *, max_entries: int = 1000, ttl_seconds: float = 300.0) -> None:
+        # Real type, not isinstance: a hostile __class__ property leaked
+        # BaseExceptions verbatim and a __class__=int spoof crashed raw
+        # in the bound comparison (probed 2026-12-17). The stored cap is
+        # rebuilt as a plain int so a subclass cannot lie in later
+        # eviction comparisons either.
         if (
-            isinstance(max_entries, bool)
-            or not isinstance(max_entries, int)
-            or not 1 <= max_entries <= 100_000
+            type(max_entries) is bool
+            or not issubclass(type(max_entries), int)
+            or not 1 <= int(max_entries) <= 100_000
         ):
             raise ValueError("max_entries must be an int in [1, 100000]")
         # nan ttl never expires (comparisons are False) and inf ttl keeps
@@ -1239,7 +1249,7 @@ class VerificationLedger:
         ttl = _exact_positive_number(ttl_seconds)
         if ttl is None or ttl > 86_400:
             raise ValueError("ttl_seconds must be finite, > 0 and <= 86400")
-        self._max = max_entries
+        self._max = int(max_entries)
         self._ttl = ttl
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, AnswerEnvelope] = OrderedDict()
@@ -1438,10 +1448,14 @@ class VerificationLedger:
         correction: str | None = None,
     ) -> AnswerEnvelope:
         """Record a verifier verdict, refusing nonsense and stale writes."""
-        # isinstance, not membership: AnswerStatus is a str Enum, so the
-        # plain string "confirmed" passes `in _FINAL` and would be stored
-        # as a bare str status that later breaks stats/presentation.
-        if not isinstance(verdict, AnswerStatus) or verdict not in _FINAL:
+        # Exact type, not membership or isinstance: AnswerStatus is a
+        # str Enum, so the plain string "confirmed" passes `in _FINAL`
+        # and would be stored as a bare str status that later breaks
+        # stats/presentation; isinstance consulted __class__, so a
+        # hostile property leaked BaseExceptions verbatim (probed
+        # 2026-12-17). An Enum with members cannot be subclassed, so
+        # honest verdicts are unaffected.
+        if type(verdict) is not AnswerStatus or verdict not in _FINAL:
             raise ValueError(f"verdict must be final, got {safe_type_name(verdict)}")
         # A bare string is iterable: evidence="канон 450" used to confirm
         # with per-character "evidence" ('к','а','н',...). Non-string items

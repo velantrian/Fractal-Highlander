@@ -43,6 +43,16 @@ def _env_flag(name: str, default: str = "0") -> bool:
     return val in {"1", "true", "yes", "y", "on"}
 
 
+def _is_real(value, cls) -> bool:
+    # Real type only: isinstance() consults a hostile __class__
+    # property (probed 2026-12-17: KeyboardInterrupt/SystemExit/custom
+    # BaseException with a secret escaped verbatim through every
+    # settings entry point and secret_value(), and a __class__=str
+    # spoof hit str.__str__ as raw TypeError). Honest subclasses
+    # still pass and are read through the base class.
+    return issubclass(type(value), cls)
+
+
 def _plain(value) -> str:
     # A str subclass can lie in strip()/len()/__iter__ and forge a clean
     # identity over different stored characters; rebuild from storage.
@@ -95,7 +105,7 @@ def _clean_required(value, *, field: str, max_length: int = 200,
                     forbid_whitespace: bool = False,
                     identity: bool = False) -> str:
     """Strip and require a sane identifier; never echo the value in errors."""
-    if not isinstance(value, str):
+    if not _is_real(value, str):
         raise ValueError(f"{field} must be a string")
     cleaned = _plain(value).strip()
     if not cleaned:
@@ -165,9 +175,28 @@ def _clean_required(value, *, field: str, max_length: int = 200,
 
 def _reject_bool(value, *, field: str):
     # bool is an int subclass: True would silently become a limit of 1.
-    if isinstance(value, bool):
+    if _is_real(value, bool):
         raise ValueError(f"{field} must be a number, not a boolean")
     return value
+
+
+def _stored_secret(value):
+    """Stored characters of a SecretStr/str, never caller methods.
+
+    A SecretStr subclass overriding get_secret_value() attested a
+    forged credential as the validated one (and could leak a raw
+    BaseException), and a str subclass overriding encode() sent
+    different bytes than the stored secret (probed 2026-12-17).
+    Read through the base classes; a mutated non-str store is not a
+    secret at all. Returns None when there is no stored string."""
+    if _is_real(value, SecretStr):
+        try:
+            value = SecretStr.get_secret_value(value)
+        except BaseException:
+            return None
+    if not _is_real(value, str):
+        return None
+    return _plain(value)
 
 
 def secret_value(value) -> str:
@@ -176,18 +205,17 @@ def secret_value(value) -> str:
     Fields are SecretStr so repr/str/model_dump/validation errors never
     carry the credential; consumers unwrap explicitly here instead of
     relying on the field being a plain str."""
-    if isinstance(value, SecretStr):
-        return value.get_secret_value()
-    return value if isinstance(value, str) else ""
+    stored = _stored_secret(value)
+    return stored if stored is not None else ""
 
 
 def _clean_secret(value, *, field: str, max_length: int = 4096) -> str:
     """Bound a credential without echoing it; empty stays empty so
     validate() can report it missing. Interior spaces are legitimate in
     passphrases, controls/format/surrogates never are."""
-    if isinstance(value, SecretStr):
-        value = value.get_secret_value()
-    if not isinstance(value, str):
+    if _is_real(value, SecretStr):
+        value = _stored_secret(value)
+    if not _is_real(value, str):
         raise ValueError(f"{field} must be a string")
     value = _plain(value).strip()
     if len(value) > max_length:
@@ -351,7 +379,7 @@ class LLMSettings(_SecretSettings):
     @field_validator("graphiti_openai_reasoning_effort", mode="before")
     @classmethod
     def _normalise_effort(cls, value):
-        return _plain(value).strip().lower() if isinstance(value, str) else value
+        return _plain(value).strip().lower() if _is_real(value, str) else value
 
     # hide_input_in_errors: a validator error must not echo the secret
     # input_value back into logs (SecretStr alone does not mask that).
@@ -473,7 +501,7 @@ class MemorySettings(BaseSettings):
     @field_validator("recall_mode", mode="before")
     @classmethod
     def _normalise_recall(cls, value):
-        return _plain(value).strip().lower() if isinstance(value, str) else value
+        return _plain(value).strip().lower() if _is_real(value, str) else value
 
     @field_validator("recall_timeout_seconds", mode="before")
     @classmethod

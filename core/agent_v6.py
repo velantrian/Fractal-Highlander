@@ -66,6 +66,11 @@ def render_packet_prompt(packet: dict, access_request=None, facts=()) -> str:
     payload = {key: packet[key]
                for key in ("tools", "variable_tail", "observations")
                if key in packet}
+    # Exact list/tuple before any truthiness: a foreign facts object
+    # consulted its __bool__ here (KeyboardInterrupt+secret leaked, a
+    # False __bool__ silently skipped the gate; probe 2026-12-17).
+    if type(facts) not in (list, tuple):
+        raise ValueError("agent_v6: facts must be a plain list/tuple")
     if facts:
         # Oracle facts handed straight to the renderer are gated here,
         # before rendering: denied text/id never enters the prompt.
@@ -121,6 +126,19 @@ def _cache_key(*parts: str) -> bytes:
         h.update(len(data).to_bytes(8, "big"))
         h.update(data)
     return h.digest()
+def _isinstance_safe(value: Any, types) -> bool:
+    """isinstance without consulting a hostile __class__ claim.
+
+    Raw isinstance reads the object's __class__ attribute: a hostile
+    property raising KeyboardInterrupt escaped the calc guards'
+    ``except Exception`` verbatim, and a spoofed __class__ = ast.Name
+    was accepted as a bound operand node (probe 2026-12-17). The real
+    type cannot lie; honest subclasses still pass. Sync, no await
+    point, so no genuine cancellation is swallowed.
+    """
+    return issubclass(type(value), types)
+
+
 _MAX_EXPR_NODES = 512  # 128 bound operands: 128 names + 127 binops
 _MAX_EXPR_DEPTH = 160  # left-assoc sum of 128 operands is ~128 deep
 _MAX_RESULT_CHARS = 64
@@ -360,7 +378,13 @@ class CorpusRecord:
         # not open a denied record; a stale seal is refused here and
         # fails closed in _gate_allowed, never re-blessed.
         seal = gate_metadata_seal(self.allowed_recipients, self.observed_by)
-        if getattr(self, "_gate_seal", None) not in (None, seal):
+        # Exact-str compare only: `existing not in (None, seal)`
+        # consulted a tampered seal's __eq__ -- an always-True seal
+        # re-blessed a rewritten audience, a raising one leaked
+        # KeyboardInterrupt+secret (probe 2026-12-17).
+        existing = getattr(self, "_gate_seal", None)
+        if existing is not None and not (type(existing) is str
+                                         and existing == seal):
             raise ValueError("agent_v6: recipient metadata tampered")
         object.__setattr__(self, "_gate_seal", seal)
 
@@ -399,6 +423,10 @@ class HostToolbox:
         self.requester_id = self.owner_scope if requester_id is None else requester_id
         AccessRequest(self.owner_scope, self.requester_id)
         self._gate_cache: OrderedDict = OrderedDict()
+        # Cache entries carry this per-toolbox token: a bare planted
+        # True attested a denied record and a hostile __bool__ entry
+        # leaked through _visible (probe 2026-12-17).
+        self._gate_token = object()
         # Per-record stem cache for search_index: rescanning every
         # visible record's full text on every query cost ~1.5s for
         # 200 long records (2026-12-16 probe), and the agent loop
@@ -487,16 +515,30 @@ class HostToolbox:
                                     r.allowed_recipients, r.observed_by):
             return False  # recipient metadata rewritten after wiring
         key = (r.allowed_recipients, r.observed_by)
-        cached = self._gate_cache.get(key)
-        if cached is None:
-            cached = recipient_allowed(self.owner_scope, self.requester_id,
-                                       r.allowed_recipients, r.observed_by)
-            self._gate_cache[key] = cached
+        if type(self._gate_cache) is not OrderedDict:
+            return False  # swapped cache: fail closed, never attest
+        try:
+            cached = self._gate_cache.get(key)
+        except BaseException:
+            return False  # hostile planted key __eq__: deny, no leak
+        if type(cached) is tuple and len(cached) == 2 \
+                and cached[0] is self._gate_token \
+                and type(cached[1]) is bool:
+            try:
+                self._gate_cache.move_to_end(key)
+            except BaseException:
+                return False
+            return cached[1]
+        allowed = recipient_allowed(self.owner_scope, self.requester_id,
+                                    r.allowed_recipients,
+                                    r.observed_by) is True
+        try:
+            self._gate_cache[key] = (self._gate_token, allowed)
             while len(self._gate_cache) > 4096:
                 self._gate_cache.popitem(last=False)
-        else:
-            self._gate_cache.move_to_end(key)
-        return cached
+        except BaseException:
+            return False
+        return allowed
 
     def _visible(self, r) -> bool:
         return self._in_scope(r) and self._gate_allowed(r)
@@ -516,6 +558,16 @@ class HostToolbox:
         inp.__post_init__()  # revalidate against object.__setattr__ tampering
         return inp
 
+    def _checked_ledger(self):
+        # A swapped-in foreign ledger consulted its __bool__ at every
+        # `if self.ledger is not None:` site (KeyboardInterrupt+secret leaked;
+        # probe 2026-12-17). Exact type or None, checked on entry to
+        # each public method; sites below use `is not None` only.
+        ledger = self.ledger
+        if ledger is not None and type(ledger) is not ObserverLedger:
+            raise ValueError("agent_v6: ledger must be an exact ObserverLedger or None")
+        return ledger
+
     def _record_stems(self, text: str, doc_id: str):
         key = _cache_key(text, doc_id)
         cached = self._stem_cache.get(key)
@@ -534,6 +586,7 @@ class HostToolbox:
 
     def search_index(self, inp: SearchIndexInput) -> SearchIndexOutput:
         self._check_input(inp, SearchIndexInput)
+        self._checked_ledger()
         q = _stems(inp.query); hits = []; filtered = 0
         for r in self.records:
             if not self._visible(r):
@@ -560,7 +613,7 @@ class HostToolbox:
                       self._sentence_count(text), self._pointer(r),
                       bool(r.source.conflict_key))
             for _, r, text in hits[:max(1, min(10, inp.limit))])
-        if self.ledger:
+        if self.ledger is not None:
             self.ledger._validate_state()
             # A secret-shaped query is model-supplied data: recording
             # it raw put it in the ledger and the next packet's
@@ -575,6 +628,7 @@ class HostToolbox:
 
     def read_span(self, inp: ReadSpanInput) -> ReadSpanOutput:
         self._check_input(inp, ReadSpanInput)
+        self._checked_ledger()
         r = self._by_opaque.get(inp.src_id)
         if r is None or not self._visible(r):
             return ReadSpanOutput(inp.src_id, "", "primary", False, True, (), total_sentences_in_doc=0)
@@ -583,7 +637,7 @@ class HostToolbox:
         spans = tuple(SentenceSpan(f"{inp.src_id}:S{i}", i, _redact(sents[i - 1]))
                       for i in range(start, end + 1)) if start <= len(sents) else ()
         tainted = self._tainted(r)
-        if self.ledger and spans:
+        if self.ledger is not None and spans:
             self.ledger._validate_state()
             self.ledger.record_read_span(inp.src_id, start, end)
             if tainted and inp.src_id not in self.ledger.tainted_src_ids:
@@ -629,21 +683,22 @@ class HostToolbox:
             node, depth = stack.pop()
             nodes += 1
             if nodes > _MAX_EXPR_NODES or depth > _MAX_EXPR_DEPTH:
-                return "expression too large or too deep"
-            if isinstance(node, ast.Expression):
+                return ("reason_code=expr_cap_exceeded: "
+                        "expression too large or too deep")
+            if _isinstance_safe(node, ast.Expression):
                 stack.append((node.body, depth + 1))
-            elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            elif _isinstance_safe(node, ast.BinOp) and _isinstance_safe(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
                 stack.append((node.left, depth + 1)); stack.append((node.right, depth + 1))
-            elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            elif _isinstance_safe(node, ast.UnaryOp) and _isinstance_safe(node.op, (ast.USub, ast.UAdd)):
                 stack.append((node.operand, depth + 1))
-            elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(
+            elif _isinstance_safe(node, ast.Compare) and len(node.ops) == 1 and _isinstance_safe(
                     node.ops[0], (ast.LtE, ast.GtE, ast.Lt, ast.Gt, ast.Eq)):
                 stack.append((node.left, depth + 1)); stack.append((node.comparators[0], depth + 1))
-            elif isinstance(node, ast.Name):
+            elif _isinstance_safe(node, ast.Name):
                 if node.id not in bound_names:
                     return f"unbound name {node.id}"
                 used.add(node.id)
-            elif isinstance(node, ast.Constant):
+            elif _isinstance_safe(node, ast.Constant):
                 return "numeric constants are not bound to a source span"
             else:
                 return f"unsupported expression element {safe_type_name(node)}"
@@ -686,6 +741,7 @@ class HostToolbox:
 
     def run_calc(self, inp: RunCalcInput) -> RunCalcOutput:
         self._check_input(inp, RunCalcInput)
+        self._checked_ledger()
         vals = {}; bound = []; docs = set()
         for op in inp.operands:
             got = self._span_text(op.ref)
@@ -740,7 +796,7 @@ class HostToolbox:
                 self._calc_n += 1
                 trace = CalcTrace(f"CALC-{self._calc_n:02d}", inp.expression, tuple(bound), "",
                                   inp.expected_unit, True, tuple(missing))
-                if self.ledger:
+                if self.ledger is not None:
                     self.ledger._validate_state(); self.ledger.calc_traces.append(trace)
                 return RunCalcOutput(False, trace, "ERR_CALC_MISSING_OPERANDS", ",".join(missing))
         try:
@@ -755,51 +811,51 @@ class HostToolbox:
                     for ch in ast.iter_child_nodes(node):
                         parents[ch] = node
                 for node in ast.walk(tree):
-                    if isinstance(node, ast.Name) and node.id in dimless:
+                    if _isinstance_safe(node, ast.Name) and node.id in dimless:
                         par = parents.get(node)
-                        if not (isinstance(par, ast.BinOp) and isinstance(par.op, (ast.Mult, ast.Div))):
+                        if not (_isinstance_safe(par, ast.BinOp) and _isinstance_safe(par.op, (ast.Mult, ast.Div))):
                             return RunCalcOutput(False, error_code="ERR_CALC_UNIT_INCOMPATIBLE",
                                                  error_detail=f"{node.id} dimensionless only as multiplier/divisor")
             result = self._eval(tree.body, vals)
-            if isinstance(result, bool):
+            if _isinstance_safe(result, bool):
                 rv = str(result).lower()
             else:
-                if not isinstance(result, Decimal) or not result.is_finite():
-                    return RunCalcOutput(False, error_code="ERR_CALC_SYNTAX", error_detail="non-finite result")
+                if not _isinstance_safe(result, Decimal) or not result.is_finite():
+                    return RunCalcOutput(False, error_code="ERR_CALC_SYNTAX", error_detail="reason_code=result_non_finite: non-finite result")
                 rv = format(result.normalize(), "f")
                 if len(rv) > _MAX_RESULT_CHARS:
-                    return RunCalcOutput(False, error_code="ERR_CALC_SYNTAX", error_detail="result too large")
+                    return RunCalcOutput(False, error_code="ERR_CALC_SYNTAX", error_detail="reason_code=result_cap_exceeded: result too large")
             self._calc_n += 1
             trace = CalcTrace(f"CALC-{self._calc_n:02d}", inp.expression, tuple(bound), rv,
                               inp.expected_unit, inp.require_all_doc_lines,
                               tuple(missing))
         except Exception:
             return RunCalcOutput(False, error_code="ERR_CALC_SYNTAX", error_detail="invalid expression")
-        if self.ledger:
+        if self.ledger is not None:
             self.ledger._validate_state(); self.ledger.calc_traces.append(trace)
         return RunCalcOutput(True, trace)
 
     def _eval(self, node, vals):
-        if isinstance(node, ast.Name):
+        if _isinstance_safe(node, ast.Name):
             return vals[node.id]
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        if _isinstance_safe(node, ast.UnaryOp) and _isinstance_safe(node.op, ast.USub):
             return -self._eval(node.operand, vals)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        if _isinstance_safe(node, ast.UnaryOp) and _isinstance_safe(node.op, ast.UAdd):
             return +self._eval(node.operand, vals)
-        if isinstance(node, ast.BinOp):
+        if _isinstance_safe(node, ast.BinOp):
             a, b = self._eval(node.left, vals), self._eval(node.right, vals)
-            if isinstance(node.op, ast.Add): return a + b
-            if isinstance(node.op, ast.Sub): return a - b
-            if isinstance(node.op, ast.Mult): return a * b
-            if isinstance(node.op, ast.Div): return a / b
-        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            if _isinstance_safe(node.op, ast.Add): return a + b
+            if _isinstance_safe(node.op, ast.Sub): return a - b
+            if _isinstance_safe(node.op, ast.Mult): return a * b
+            if _isinstance_safe(node.op, ast.Div): return a / b
+        if _isinstance_safe(node, ast.Compare) and len(node.ops) == 1:
             a, b = self._eval(node.left, vals), self._eval(node.comparators[0], vals)
             op = node.ops[0]
-            if isinstance(op, ast.LtE): return a <= b
-            if isinstance(op, ast.GtE): return a >= b
-            if isinstance(op, ast.Lt): return a < b
-            if isinstance(op, ast.Gt): return a > b
-            if isinstance(op, ast.Eq): return a == b
+            if _isinstance_safe(op, ast.LtE): return a <= b
+            if _isinstance_safe(op, ast.GtE): return a >= b
+            if _isinstance_safe(op, ast.Lt): return a < b
+            if _isinstance_safe(op, ast.Gt): return a > b
+            if _isinstance_safe(op, ast.Eq): return a == b
         raise ValueError("unsupported expression")
 
     def _trace_ok(self, tr) -> bool:
@@ -831,7 +887,7 @@ class HostToolbox:
             if self._validate_expr(tree, set(vals)):
                 return False
             result = self._eval(tree.body, vals)
-            rv = str(result).lower() if isinstance(result, bool) else format(result.normalize(), "f")
+            rv = str(result).lower() if _isinstance_safe(result, bool) else format(result.normalize(), "f")
             return rv == tr.result_value
         except Exception:
             return False
@@ -877,6 +933,7 @@ class HostToolbox:
 
     def submit_verdict(self, inp: SubmitVerdictInput) -> SubmitVerdictOutput:
         self._check_input(inp, SubmitVerdictInput)
+        self._checked_ledger()
         conflicts = self.verifier.resolve_conflicts(
             [r.source for r in self.records if not self._tainted(r)])
         unresolved = [k for k, v in conflicts.items() if v.status == "contradicted"]
@@ -914,7 +971,7 @@ class HostToolbox:
         if inp.verdict != "UNKNOWN" and inp.need_more:
             return fail("ERR_MISSING_QUESTION_PART", "need_more")
         traces = {}
-        if self.ledger:
+        if self.ledger is not None:
             self.ledger._validate_state()
             traces = {c.calc_id: c for c in self.ledger.calc_traces if type(c) is CalcTrace}
         for idx, claim in enumerate(inp.claims):
@@ -935,7 +992,7 @@ class HostToolbox:
                 for tr0 in traces.values():
                     if not self._trace_ok(tr0):
                         continue
-                    goal = self.ledger.goal if self.ledger else ""
+                    goal = self.ledger.goal if self.ledger is not None else ""
                     if _asserts_total(claim.claim, inp.answer, goal) \
                             and self._trace_missing(tr0):
                         continue
@@ -949,7 +1006,7 @@ class HostToolbox:
                 # Total wording in claim, answer or the goal itself
                 # needs a host-complete operand set; a partial sum
                 # must be claimed as partial.
-                goal = self.ledger.goal if self.ledger else ""
+                goal = self.ledger.goal if self.ledger is not None else ""
                 if _asserts_total(claim.claim, inp.answer, goal) \
                         and self._trace_missing(tr):
                     return fail("ERR_CALC_MISSING_OPERANDS",
@@ -1038,7 +1095,7 @@ class HostToolbox:
                     or not a_crit.modalities <= c_crit.modalities \
                     or not a_crit.dates <= c_crit.dates:
                 return fail("ERR_UNGROUNDED_ANSWER", "answer")
-        if inp.verdict == "CONFIRMED" and self.ledger:
+        if inp.verdict == "CONFIRMED" and self.ledger is not None:
             goal = self.ledger.goal
             if not any(c.calc_id for c in inp.claims):
                 overlap = _stems(goal) & _stems(" ".join(c.claim for c in inp.claims))
@@ -1097,8 +1154,13 @@ def _strict_args(args: dict, spec: dict) -> dict:
     """
     if type(args) is not dict:
         raise ValueError("args must be a plain dict")
+    # Exact-str keys before any set/hash work: model-supplied hostile
+    # keys leaked KeyboardInterrupt+secret through set(args) hashing
+    # and __eq__ against spec names (probe 2026-12-17).
+    if len(args) > 64 or any(type(k) is not str for k in args):
+        raise ValueError("unknown argument")
     unknown = set(args) - set(spec)
-    if unknown or any(type(k) is not str for k in args):
+    if unknown:
         raise ValueError("unknown argument")
     out = {}
     for name, (kind, default) in spec.items():

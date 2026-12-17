@@ -11,6 +11,8 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import List, Dict, Any
 import uuid
+from types import MappingProxyType
+from zoneinfo import ZoneInfo
 
 from core.text_utils import (
     IDENTITY_RARE_GLYPH_SKELETON,
@@ -123,16 +125,16 @@ _DOT_TWIN_FOLD = {"\u2025": "..", "\u2026": "..."}
 
 
 def _fold_separator_twins(value: str) -> str:
-    folded = value.translate(_SEPARATOR_TWIN_FOLD)
-    if not any(ch in IDENTIFIER_DOT_LOOKALIKES for ch in folded):
+    folded = value.translate(_SEALED_SEPARATOR_TWIN_FOLD)
+    if not any(ch in _SEALED_DOT_LOOKALIKES for ch in folded):
         return folded
     out = []
     for i, ch in enumerate(folded):
         # The 3-char window preserves exactly the neighbours the
         # central predicate judges native context by.
-        if ch in IDENTIFIER_DOT_LOOKALIKES and has_identifier_dot_lookalike(
+        if ch in _SEALED_DOT_LOOKALIKES and _SEALED_HAS_DOT_LOOKALIKE(
                 folded[max(0, i - 1):i + 2]):
-            out.append(_DOT_TWIN_FOLD.get(ch, "."))
+            out.append(_SEALED_DOT_TWIN_FOLD.get(ch, "."))
         else:
             out.append(ch)
     return "".join(out)
@@ -142,11 +144,11 @@ def _identity_key(value: str) -> str:
     # Separator twins fold first, on the raw spelling: the dot
     # predicate must see the original neighbours (Catalan "l\u00b7l"
     # would read as a twin after l->1 same-script folding).
-    return unicodedata.normalize(
+    return _SEALED_NORMALIZE(
         "NFKC",
-        _fold_separator_twins(value).translate(_IDENTITY_SKELETON_UPPER)) \
-        .translate(_IDENTITY_SKELETON_UPPER).casefold() \
-        .translate(_IDENTITY_SKELETON).translate(_IDENTITY_SAME_SCRIPT)
+        _fold_separator_twins(value).translate(_SEALED_IDENTITY_SKELETON_UPPER)) \
+        .translate(_SEALED_IDENTITY_SKELETON_UPPER).casefold() \
+        .translate(_SEALED_IDENTITY_SKELETON).translate(_SEALED_IDENTITY_SAME_SCRIPT)
 
 
 def _registry_twin_keys(user_id: str) -> list:
@@ -157,7 +159,7 @@ def _registry_twin_keys(user_id: str) -> list:
     """
     key = _identity_key(user_id)
     return [
-        existing for existing in list(_conversation_buffers)
+        existing for existing in list(_registry() or ())
         if type(existing) is str and len(existing) <= 200
         and _identity_key(existing) == key
     ]
@@ -187,15 +189,120 @@ _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _DROP_GLYPHS = _INVISIBLE_BLANKS | FORMAT_MN_GLYPHS | _MC_VIRAMAS \
     | _HIDDEN_FORMAT
 
+# Sealed import-time copies (probed 2026-12-17, HOLES=40/50): the
+# registries/caps/regexes/translate tables/helper refs above are plain
+# module globals, so a planted always-True/raising __contains__/__eq__,
+# an empty registry, a huge cap or a forged helper attested dirty ids,
+# twin partitions, surrogate content and unbounded replay, or leaked
+# KeyboardInterrupt+secret. Internal checks consult only these sealed
+# copies; reassigning a module global attests nothing. The public caps
+# stay a validated test seam: an exact int at or below the sealed cap
+# is honoured (monkeypatched MAX_BUFFERS=3), anything wider/hostile
+# falls back to the sealed value.
+_SEALED_MAX_MESSAGE_CHARS = int(MAX_MESSAGE_CHARS)
+_SEALED_MAX_BUFFERS = int(MAX_BUFFERS)
+_SEALED_IDLE_EVICT_HOURS = int(IDLE_EVICT_HOURS)
+_SEALED_TRUNCATED = str(_TRUNCATED)
+_SEALED_ASCII_ID = _ASCII_ID
+_SEALED_SAFE_TEXT = _SAFE_TEXT
+_SEALED_SURROGATE_RE = _SURROGATE_RE
+_SEALED_INVISIBLE_BLANKS = frozenset(_INVISIBLE_BLANKS)
+_SEALED_MC_VIRAMAS = frozenset(_MC_VIRAMAS)
+_SEALED_FORMAT_MN_GLYPHS = frozenset(FORMAT_MN_GLYPHS)
+_SEALED_DROP_GLYPHS = frozenset(_DROP_GLYPHS)
+_SEALED_PATH_BRACKET = frozenset(IDENTIFIER_PATH_BRACKET_LOOKALIKES)
+_SEALED_BOX = frozenset(MODEL_SEPARATOR_BOX_LOOKALIKES)
+_SEALED_COLON = frozenset(IDENTIFIER_COLON_LOOKALIKES)
+_SEALED_SEPARATOR = frozenset(IDENTIFIER_SEPARATOR_LOOKALIKES)
+_SEALED_PIPE_BACKSLASH = frozenset(IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES)
+_SEALED_DOT_LOOKALIKES = frozenset(IDENTIFIER_DOT_LOOKALIKES)
+_SEALED_IDENTITY_SKELETON = MappingProxyType(dict(_IDENTITY_SKELETON))
+_SEALED_IDENTITY_SKELETON_UPPER = MappingProxyType(
+    dict(_IDENTITY_SKELETON_UPPER))
+_SEALED_IDENTITY_SAME_SCRIPT = MappingProxyType(dict(_IDENTITY_SAME_SCRIPT))
+_SEALED_SEPARATOR_TWIN_FOLD = MappingProxyType(dict(_SEPARATOR_TWIN_FOLD))
+_SEALED_DOT_TWIN_FOLD = MappingProxyType(dict(_DOT_TWIN_FOLD))
+_SEALED_HAS_DOT_LOOKALIKE = has_identifier_dot_lookalike
+_SEALED_IS_MIXED_SCRIPT = is_mixed_script_identifier
+_SEALED_NORMALIZE = unicodedata.normalize
+_SEALED_CATEGORY = unicodedata.category
+_SEALED_SHA256 = hashlib.sha256
+_SEALED_UUID4 = uuid.uuid4
+_SEALED_DEQUE = deque
+_SEALED_DATETIME = datetime
+_SEALED_UTC = timezone.utc
+_SEALED_TZ_TYPES = (timezone, ZoneInfo)
+_SEALED_ISFINITE = math.isfinite
+
+
+def _max_message_chars() -> int:
+    value = MAX_MESSAGE_CHARS
+    if type(value) is int and len(_SEALED_TRUNCATED) < value \
+            <= _SEALED_MAX_MESSAGE_CHARS:
+        return value
+    return _SEALED_MAX_MESSAGE_CHARS
+
+
+def _max_buffers() -> int:
+    value = MAX_BUFFERS
+    if type(value) is int and 1 <= value <= _SEALED_MAX_BUFFERS:
+        return value
+    return _SEALED_MAX_BUFFERS
+
+
+def _idle_evict_hours():
+    value = IDLE_EVICT_HOURS
+    if type(value) is int and 0 <= value <= _SEALED_IDLE_EVICT_HOURS:
+        return value
+    if type(value) is float and _SEALED_ISFINITE(value) \
+            and 0 <= value <= _SEALED_IDLE_EVICT_HOURS:
+        return value
+    return _SEALED_IDLE_EVICT_HOURS
+
+
+def _registry(*, fail_closed: bool = False):
+    """Exact registry dict, hostile keys purged by identity.
+
+    A planted mapping subclass (raising/always-True __contains__/get)
+    attested or leaked at every boundary, and an always-True/raising
+    __eq__ key whose hash collides with a user id attested that
+    victim's buffer as the caller's (or leaked the secret). Exact
+    dict only; non-exact-str keys are deleted by identity (iteration
+    and identity deletion call no __eq__/__hash__), so every later
+    hash lookup compares exact strs only. Dirty exact-str keys stay:
+    twin/cleanup paths already handle them.
+    """
+    reg = _conversation_buffers
+    if type(reg) is not dict:
+        if fail_closed:
+            raise ValueError("conversation registry unavailable")
+        return None
+    for key in list(reg):
+        if type(key) is not str:
+            del reg[key]
+    return reg
+
+
+def _is_exact_buffer(buffer) -> bool:
+    # Exact class + exact instance dict with exact-str keys: a
+    # subclass property or a hostile __dict__ key (hash-colliding
+    # __eq__) must not attest or leak when state is read.
+    if type(buffer) is not ConversationBuffer:
+        return False
+    state = buffer.__dict__
+    return type(state) is dict and len(state) <= 64 and all(
+        type(key) is str for key in list(state))
+
+
 
 def _has_visible_base(text: str) -> bool:
     # L/N/So only: punctuation-only "..." / "---" / "$" attested a
     # phantom user partition and a phantom turn that never happened.
     # Emoji (So), café, Cyrillic and "$100" (digits) keep their base.
     return any(
-        ch not in _INVISIBLE_BLANKS
-        and (unicodedata.category(ch)[0] in "LN"
-             or unicodedata.category(ch) == "So")
+        ch not in _SEALED_INVISIBLE_BLANKS
+        and (_SEALED_CATEGORY(ch)[0] in "LN"
+             or _SEALED_CATEGORY(ch) == "So")
         for ch in text
     )
 
@@ -229,12 +336,12 @@ def _strip_invisible(text: str) -> str:
     if "\r" in text or "\u2028" in text or "\u2029" in text:
         text = (text.replace("\r\n", "\n").replace("\r", "\n")
                 .replace("\u2028", "\n").replace("\u2029", "\n"))
-    if _SAFE_TEXT.fullmatch(text):
+    if _SEALED_SAFE_TEXT.fullmatch(text):
         return text
-    category = unicodedata.category
+    category = _SEALED_CATEGORY
     return "".join(
         ch for ch in text
-        if ch not in _DROP_GLYPHS
+        if ch not in _SEALED_DROP_GLYPHS
         and category(ch) not in ("Co", "Cn", "Zl", "Zp")
         and not (category(ch) == "Cc" and ch not in "\t\n")
         and not (category(ch) == "Cf" and ch not in "\u200c\u200d")
@@ -261,44 +368,44 @@ def _clean_id(value) -> str | None:
     # "personal\u2044x" rendered as "personal/x" and "[personal]"
     # forged a bracketed partition erasure calls inert. Checked before
     # the ASCII fast path, which would wave / \ [] through.
-    if any(ch in "/\\[]" or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+    if any(ch in "/\\[]" or ch in _SEALED_PATH_BRACKET
         # Box/colon separator twins (central registries): render as
         # "velan|x"/"velan:x" yet keyed a parallel id beside it.
-        or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
-        or ch in IDENTIFIER_COLON_LOOKALIKES
+        or ch in _SEALED_BOX
+        or ch in _SEALED_COLON
         # Dash/underscore/apostrophe/quote twins and pipe/backslash
         # twins (central registries, as identity/memory_lifecycle):
         # "velan\u2010x"/"velan\u00a6x" rendered as the honest
         # "velan-x"/"velan|x" yet minted a parallel partition (and
         # twin turn_id) beside it; honest "-"/"_"/"'"/"."/"|" and
         # okina U+02BB stay legal (probed 2026-12-16).
-        or ch in IDENTIFIER_SEPARATOR_LOOKALIKES
-        or ch in IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES
+        or ch in _SEALED_SEPARATOR
+        or ch in _SEALED_PIPE_BACKSLASH
            for ch in cleaned) \
-            or has_identifier_dot_lookalike(cleaned):
+            or _SEALED_HAS_DOT_LOOKALIKE(cleaned):
         # Dot twins ("velan\u00b7x" beside "velan.x") likewise;
         # native-context dots (Catalan "l\u00b7l") stay legal.
         return None
-    if _ASCII_ID.fullmatch(cleaned):
+    if _SEALED_ASCII_ID.fullmatch(cleaned):
         # Printable ASCII: NFKC-stable, single script, no invisibles.
         # Fast path keeps per-read turn_id revalidation cheap, but a
         # punctuation-only "..." is still a phantom partition.
         return cleaned if _has_visible_base(cleaned) else None
-    if (unicodedata.normalize("NFKC", cleaned) != cleaned
+    if (_SEALED_NORMALIZE("NFKC", cleaned) != cleaned
             # Non-ASCII Zs is a blank twin of the space in a name:
             # Ogham space U+1680 survives NFKC (the other Zs fold to
             # " " and already fail above), so "velan<U+1680>smith"
             # minted a parallel partition beside "velan smith"
             # (2026-12-16; same refusal as gateway/erasure_guard).
-            or any(unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn",
+            or any(_SEALED_CATEGORY(ch) in ("Cc", "Cf", "Cs", "Co", "Cn",
                                                 "Zl", "Zp", "Me")
-                   or (unicodedata.category(ch) == "Zs" and ch != " ")
-                   or ch in _INVISIBLE_BLANKS or ch in FORMAT_MN_GLYPHS
-                   or ch in _MC_VIRAMAS
+                   or (_SEALED_CATEGORY(ch) == "Zs" and ch != " ")
+                   or ch in _SEALED_INVISIBLE_BLANKS or ch in _SEALED_FORMAT_MN_GLYPHS
+                   or ch in _SEALED_MC_VIRAMAS
                    or "\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef"
                    for ch in cleaned)
             or not _has_visible_base(cleaned)
-            or is_mixed_script_identifier(cleaned)):
+            or _SEALED_IS_MIXED_SCRIPT(cleaned)):
         return None
     return cleaned
 
@@ -339,8 +446,8 @@ def _check_message(role, content, turn_id) -> None:
     if type(content) is not str:
         raise ValueError("content must be a str")
     # Only the kept head is scanned: the tail past the cap is dropped.
-    kept = content[:MAX_MESSAGE_CHARS]
-    if _SURROGATE_RE.search(kept):
+    kept = content[:_max_message_chars()]
+    if _SEALED_SURROGATE_RE.search(kept):
         raise ValueError("content must not contain surrogates")
     # No strip needed for the visible check: every glyph the strip
     # drops is non-L/N/So (blank Lo/So are already excluded inside
@@ -356,10 +463,10 @@ def _check_message(role, content, turn_id) -> None:
 
 
 def _cap_content(content: str) -> str:
-    if len(content) <= MAX_MESSAGE_CHARS:
+    if len(content) <= _max_message_chars():
         return content
-    keep = MAX_MESSAGE_CHARS - len(_TRUNCATED)
-    return content[:keep] + _TRUNCATED
+    keep = _max_message_chars() - len(_SEALED_TRUNCATED)
+    return content[:keep] + _SEALED_TRUNCATED
 
 
 class ConversationBuffer:
@@ -372,11 +479,24 @@ class ConversationBuffer:
             # True used to coerce to a 1-message buffer.
             raise ValueError("max_messages must be between 1 and 10000")
         self.erasure_state = _check_erasure_state(erasure_state)
-        self.conversation_id = str(uuid.uuid4())[:8]
-        self.buffer = deque(maxlen=max_messages)
+        self.conversation_id = str(_SEALED_UUID4())[:8]
+        self.buffer = _SEALED_DEQUE(maxlen=max_messages)
         self.turn_index = 0
         self._message_seq = 0
-        self.last_activity = datetime.now(timezone.utc)
+        self.last_activity = _SEALED_DATETIME.now(_SEALED_UTC)
+
+    def _checked_state(self) -> None:
+        # Subclass/hostile-__dict__ state (raising buffer property,
+        # hash-colliding __eq__ key) must fail closed, never leak or
+        # attest history the exact buffer does not hold.
+        if not _is_exact_buffer(self):
+            raise ValueError("conversation buffer state unavailable")
+
+    def _clean_turn_index(self) -> int:
+        if type(getattr(self, "turn_index", None)) is not int \
+                or not 0 <= self.turn_index <= 10**9:
+            self.turn_index = 0  # mutated counter must not crash/forge
+        return self.turn_index
 
     def add_message(self, role: str, content: str, *, turn_id: str | None = None) -> int:
         """Add message to buffer and return current turn index.
@@ -392,12 +512,13 @@ class ConversationBuffer:
         role+content is an idempotent no-op. An id evicted from the
         bounded buffer is forgotten with its turn.
         """
+        self._checked_state()
         _check_message(role, content, turn_id)
         self._ensure_buffer()
         if turn_id is not None:
             stored = _cap_content(
-                _strip_invisible(content[:MAX_MESSAGE_CHARS])
-                + (_TRUNCATED if len(content) > MAX_MESSAGE_CHARS else ""))
+                _strip_invisible(content[:_max_message_chars()])
+                + (_SEALED_TRUNCATED if len(content) > _max_message_chars() else ""))
             turn_key = _identity_key(turn_id)
             for entry in self._validated_entries(self.buffer):
                 if entry["turn_id"] != turn_id:
@@ -412,7 +533,7 @@ class ConversationBuffer:
                     continue
                 if entry["role"] == role:
                     if entry["content"] == stored:
-                        return self.turn_index
+                        return self._clean_turn_index()
                     raise ValueError(
                         "turn_id already names a different message")
             # Opposite-role entry with this id is the pair half: legal.
@@ -424,19 +545,20 @@ class ConversationBuffer:
             "seq": self._message_seq,
             "role": role,
             "content": _cap_content(
-                _strip_invisible(content[:MAX_MESSAGE_CHARS])
-                + (_TRUNCATED if len(content) > MAX_MESSAGE_CHARS else "")
+                _strip_invisible(content[:_max_message_chars()])
+                + (_SEALED_TRUNCATED if len(content) > _max_message_chars() else "")
             ),
-            "timestamp": datetime.now(timezone.utc),
+            "timestamp": _SEALED_DATETIME.now(_SEALED_UTC),
             "turn_id": turn_id,
         })
-        self.last_activity = datetime.now(timezone.utc)
-        return self.turn_index
+        self.last_activity = _SEALED_DATETIME.now(_SEALED_UTC)
+        return self._clean_turn_index()
 
     def add_turn(self, user_message: str, assistant_response: str) -> int:
         """Add complete turn (user + assistant) and increment turn index."""
         # Validate both halves first: a dirty assistant reply must not
         # leave an orphan user message already stored.
+        self._checked_state()
         _check_message("user", user_message, None)
         _check_message("assistant", assistant_response, None)
         self._ensure_buffer()
@@ -445,12 +567,10 @@ class ConversationBuffer:
             # half and the orphan is dropped on read: reporting success
             # would attest a turn that was never stored readably.
             raise ValueError("buffer too small to hold a turn (max_messages < 2)")
-        turn_id = str(uuid.uuid4())
+        turn_id = str(_SEALED_UUID4())
         self.add_message("user", user_message, turn_id=turn_id)
         self.add_message("assistant", assistant_response, turn_id=turn_id)
-        if type(self.turn_index) is not int \
-                or not 0 <= self.turn_index <= 10**9:
-            self.turn_index = 0  # mutated counter must not crash/forge
+        self._clean_turn_index()
         self.turn_index += 1
         return self.turn_index
 
@@ -460,14 +580,14 @@ class ConversationBuffer:
         # hide history. Rebuild an exact bounded deque, carrying only
         # entries that revalidate; honest buffers pass untouched.
         buf = self.buffer
-        if type(buf) is deque and type(buf.maxlen) is int \
+        if type(buf) is _SEALED_DEQUE and type(buf.maxlen) is int \
                 and 1 <= buf.maxlen <= 10_000 and len(buf) <= buf.maxlen:
             return
-        maxlen = buf.maxlen if type(buf) is deque \
+        maxlen = buf.maxlen if type(buf) is _SEALED_DEQUE \
             and type(buf.maxlen) is int and 1 <= buf.maxlen <= 10_000 else 12
         kept = self._validated_entries(buf)[-maxlen:] \
-            if type(buf) is deque and len(buf) <= 100_000 else []
-        self.buffer = deque(kept, maxlen=maxlen)
+            if type(buf) is _SEALED_DEQUE and len(buf) <= 100_000 else []
+        self.buffer = _SEALED_DEQUE(kept, maxlen=maxlen)
 
     @staticmethod
     def _validated_entry(m) -> dict | None:
@@ -478,25 +598,33 @@ class ConversationBuffer:
         # is re-capped so a mutated megabyte entry cannot replay whole.
         if type(m) is not dict:
             return None
-        role = dict.get(m, "role")
-        content = dict.get(m, "content")
+        # Read fields by iteration over exact-str keys only: a
+        # hash-colliding always-True/raising __eq__ key attested a
+        # forged "system" role (or leaked) through dict.get lookup.
+        fields = {}
+        for key, value in list(dict.items(m))[:128]:
+            if type(key) is str and key in ("role", "content",
+                                            "turn_id", "seq"):
+                fields[key] = value
+        role = fields.get("role")
+        content = fields.get("content")
         if type(role) is not str or role not in ("user", "assistant"):
             return None
         if type(content) is not str:
             return None
-        kept = _strip_invisible(content[:MAX_MESSAGE_CHARS])
-        if _SURROGATE_RE.search(kept) or not _has_visible_content(kept):
+        kept = _strip_invisible(content[:_max_message_chars()])
+        if _SEALED_SURROGATE_RE.search(kept) or not _has_visible_content(kept):
             # A mutated entry bypassed _check_message: a surrogate
             # crashed downstream encode, invisible/punctuation-only
             # attested a turn that never happened. Drop, never replay.
             return None
-        turn_id = dict.get(m, "turn_id")
-        seq = dict.get(m, "seq")
+        turn_id = fields.get("turn_id")
+        seq = fields.get("seq")
         return {
             "seq": seq if type(seq) is int and 0 < seq <= 10**12 else None,
             "role": role,
             "content": _cap_content(
-                kept + (_TRUNCATED if len(content) > MAX_MESSAGE_CHARS else "")
+                kept + (_SEALED_TRUNCATED if len(content) > _max_message_chars() else "")
             ),
             "turn_id": turn_id if _is_clean_id(turn_id) else None,
         }
@@ -552,6 +680,7 @@ class ConversationBuffer:
         whole messages are dropped until the window fits (the newest
         message is kept, truncated in the copy if it alone exceeds it).
         """
+        self._checked_state()
         _check_int(limit, "limit")
         if max_chars is not None:
             _check_int(max_chars, "max_chars")
@@ -570,14 +699,19 @@ class ConversationBuffer:
                 # Truncation must be visible, marker inside the budget.
                 if len(text) <= budget:
                     return text
-                if budget > len(_TRUNCATED):
-                    return text[:budget - len(_TRUNCATED)] + _TRUNCATED
+                if budget > len(_SEALED_TRUNCATED):
+                    return text[:budget - len(_SEALED_TRUNCATED)] + _SEALED_TRUNCATED
                 short = "…[обрезано]"
                 if budget > len(short):
                     return text[:budget - len(short)] + short
                 if budget >= 2:
                     return text[:budget - 1] + "…"
-                return text[:budget]
+                if budget == 1:
+                    # A lone kept character attested a complete
+                    # one-char message; the ellipsis alone at least
+                    # shows truncation happened.
+                    return "…"
+                return ""
             # Front index + running total, not pop(0) + re-sum per
             # dropped message: a full 10k buffer under a small budget
             # was O(n^2), ~1.5-2.1 s per replay read (2026-12-16).
@@ -591,9 +725,14 @@ class ConversationBuffer:
                                                     max_chars)}
                     break
                 if remaining == 2:
+                    if max_chars < 2:
+                        # One char cannot show both halves: the user
+                        # share rounded to 0 and an empty half was
+                        # attested beside a truncated assistant half.
+                        return []
                     # A lone pair over budget used to vanish entirely;
                     # keep both halves, each truncated to its share.
-                    user_share = max_chars // 2
+                    user_share = max(1, max_chars // 2)
                     result[head] = {**result[head],
                                     "content": _cut(result[head]["content"],
                                                     user_share)}
@@ -613,6 +752,7 @@ class ConversationBuffer:
 
     def get_recent_turns(self, num_turns: int = 3) -> List[Dict[str, str]]:
         """Get the most recent complete user/assistant turns in chronological order."""
+        self._checked_state()
         _check_int(num_turns, "num_turns")
         if num_turns < 1:
             return []
@@ -632,7 +772,8 @@ class ConversationBuffer:
 
     def should_create_summary(self) -> bool:
         """Check if we should create a summary (every 10 turns)."""
-        return (type(self.turn_index) is int
+        self._checked_state()
+        return (type(getattr(self, "turn_index", None)) is int
                 and 0 < self.turn_index <= 10**9
                 and self.turn_index % 10 == 0)
 
@@ -645,6 +786,7 @@ class ConversationBuffer:
         deterministic conversation-scoped placeholder is used instead of
         inventing a new identity on every read.
         """
+        self._checked_state()
         _check_int(n, "n")
         if n < 1:
             return []
@@ -668,7 +810,7 @@ class ConversationBuffer:
                     # was: after eviction scope:0 named a new turn).
                     placeholder = f"{scope}:{seq}"
                 else:
-                    digest = hashlib.sha256(
+                    digest = _SEALED_SHA256(
                         (messages[i]["content"] + "\x00"
                          + messages[i + 1]["content"]).encode(
                              "utf-8", "replace")).hexdigest()[:16]
@@ -680,6 +822,34 @@ class ConversationBuffer:
                 i += 2
             else:
                 i += 1
+        # A mutated buffer can carry duplicate seq / duplicate or
+        # twin turn_ids / identical hash-fallback turns: distinct
+        # turns then shared one dedupe identity and a caller
+        # deduplicating on it dropped real history (the read-side
+        # twin of the add_message reuse refusal). Disambiguate only
+        # colliding identities, deterministically by content, then
+        # by occurrence for fully identical turns; honest ids are
+        # handed back untouched.
+        key_counts: dict[str, int] = {}
+        for placeholder, _ in turns:
+            key = _identity_key(placeholder)
+            key_counts[key] = key_counts.get(key, 0) + 1
+        if any(count > 1 for count in key_counts.values()):
+            seen: dict[str, int] = {}
+            unique_turns = []
+            for placeholder, content in turns:
+                if key_counts[_identity_key(placeholder)] > 1:
+                    digest = _SEALED_SHA256(
+                        content.encode("utf-8", "replace")
+                    ).hexdigest()[:16]
+                    placeholder = f"{placeholder}:h{digest}"
+                key = _identity_key(placeholder)
+                occurrence = seen.get(key, 0) + 1
+                seen[key] = occurrence
+                if occurrence > 1:
+                    placeholder = f"{placeholder}:{occurrence}"
+                unique_turns.append((placeholder, content))
+            turns = unique_turns
         return turns[-n:]
 
 
@@ -694,9 +864,11 @@ def get_user_conversation_buffer(
     if not _is_clean_id(user_id):
         raise ValueError("user_id must be a clean identifier")
     _check_erasure_state(erasure_state)
+    _registry(fail_closed=True)
     _maybe_cleanup()
-    existing = _conversation_buffers.get(user_id)
-    if existing is not None and type(existing) is not ConversationBuffer:
+    reg = _registry(fail_closed=True)
+    existing = reg.get(user_id)
+    if existing is not None and not _is_exact_buffer(existing):
         # A mutated registry value (or subclass with forged
         # erasure_state property) is not a live buffer: replace it.
         clear_user_buffer(user_id)
@@ -712,47 +884,52 @@ def get_user_conversation_buffer(
             existing = None
     if erasure_state is not None and existing is not None and existing.erasure_state != erasure_state:
         clear_user_buffer(user_id)
-    if user_id not in _conversation_buffers and _registry_twin_keys(user_id):
+    if user_id not in reg and _registry_twin_keys(user_id):
         # Fail closed, never canonicalise onto the twin's buffer
         # (that would merge two possibly distinct owners' history)
         # and never mint a parallel buffer rendering as the same
         # owner. Erasure via clear_user_buffer removes twins too.
         raise ValueError("user_id must be a clean identifier")
-    if user_id not in _conversation_buffers:
+    if user_id not in reg:
         from core.config import get_config
 
-        _conversation_buffers[user_id] = ConversationBuffer(
+        reg[user_id] = ConversationBuffer(
             max_messages=get_config().app.conversation_buffer_max_messages,
             erasure_state=erasure_state,
         )
         _enforce_registry_cap(keep=user_id)
-    return _conversation_buffers[user_id]
+    return reg[user_id]
 
 
 def _maybe_cleanup() -> None:
     """Evict idle buffers at most hourly; cleanup had no caller before,
     so the registry (and every user's history) lived for the process life."""
     global _last_cleanup
-    now = datetime.now(timezone.utc)
+    now = _SEALED_DATETIME.now(_SEALED_UTC)
     # Revalidate the stamp: a mutated naive datetime crashed every
     # boundary call on subtraction, and a future-dated one compared
     # "< 3600" forever, disabling idle cleanup for the process life
     # (2026-12-16). Only an aware stamp within the last hour (small
     # clock skew allowed, as _activity_stamp) skips the sweep.
-    if type(_last_cleanup) is datetime \
-            and _last_cleanup.tzinfo is not None \
+    # Exact tz type only: a hostile tzinfo utcoffset() leaked
+    # KeyboardInterrupt+secret on subtraction / forged freshness.
+    if type(_last_cleanup) is _SEALED_DATETIME \
+            and type(_last_cleanup.tzinfo) in _SEALED_TZ_TYPES \
             and -60 <= (now - _last_cleanup).total_seconds() < 3600:
         return
     _last_cleanup = now
-    cleanup_inactive_buffers(IDLE_EVICT_HOURS)
+    cleanup_inactive_buffers(_idle_evict_hours())
 
 
 def _enforce_registry_cap(*, keep: str) -> None:
     """Bound the registry: evict least-recently-active buffers over cap."""
-    while len(_conversation_buffers) > MAX_BUFFERS:
+    reg = _registry()
+    if reg is None:
+        return
+    while len(reg) > _max_buffers():
         oldest = min(
-            (uid for uid in _conversation_buffers if uid != keep),
-            key=lambda uid: _activity_stamp(_conversation_buffers[uid]),
+            (uid for uid in list(reg) if uid != keep),
+            key=lambda uid: _activity_stamp(reg[uid]),
             default=None,
         )
         if oldest is None:
@@ -760,24 +937,27 @@ def _enforce_registry_cap(*, keep: str) -> None:
         clear_user_buffer(oldest)
         # A dirty mutated key is refused by clear_user_buffer; pop it
         # directly or this loop would spin on it forever.
-        _conversation_buffers.pop(oldest, None)
+        reg.pop(oldest, None)
 
 
 def _activity_stamp(buffer) -> float:
-    if type(buffer) is not ConversationBuffer:
+    if not _is_exact_buffer(buffer):
         return 0.0  # dirty/mutated registry value evicts first
-    stamp = buffer.last_activity
-    if type(stamp) is not datetime:
+    stamp = getattr(buffer, "last_activity", None)
+    if type(stamp) is not _SEALED_DATETIME:
         # A datetime subclass timestamp() could forge freshness or
         # crash cleanup; exact type + unbound call only.
         return 0.0
     if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=timezone.utc)
+        stamp = stamp.replace(tzinfo=_SEALED_UTC)
+    elif type(stamp.tzinfo) not in _SEALED_TZ_TYPES:
+        # Hostile tzinfo utcoffset() leaked/forged freshness.
+        return 0.0
     try:
-        ts = datetime.timestamp(stamp)
+        ts = _SEALED_DATETIME.timestamp(stamp)
     except (OverflowError, OSError, ValueError):
         return 0.0
-    if ts > datetime.now(timezone.utc).timestamp() + 60:
+    if ts > _SEALED_DATETIME.now(_SEALED_UTC).timestamp() + 60:
         # A future-dated stamp (mutated +10 years) never aged, so idle
         # cleanup could never evict that user's history. Same-process
         # stamps cannot honestly be ahead of this clock; evict first.
@@ -790,16 +970,19 @@ def cleanup_inactive_buffers(max_age_hours: int = 24):
     if (type(max_age_hours) not in (int, float)
             or max_age_hours < 0
             or (type(max_age_hours) is float
-                and not math.isfinite(max_age_hours))):
+                and not _SEALED_ISFINITE(max_age_hours))):
         # NaN used to compare False everywhere and silently clean
         # nothing; a huge int crashed math.isfinite's float
         # conversion (2026-12-16) although "keep everything" is a
         # legal bound and float-vs-int comparison handles it exactly.
         raise ValueError("max_age_hours must be a finite number >= 0")
-    now = datetime.now(timezone.utc).timestamp()
+    now = _SEALED_DATETIME.now(_SEALED_UTC).timestamp()
     to_remove = []
 
-    for user_id, buffer in list(_conversation_buffers.items()):
+    reg = _registry()
+    if reg is None:
+        return 0
+    for user_id, buffer in list(reg.items()):
         age_hours = (now - _activity_stamp(buffer)) / 3600
         if age_hours > max_age_hours:
             to_remove.append(user_id)
@@ -809,8 +992,8 @@ def cleanup_inactive_buffers(max_age_hours: int = 24):
         clear_user_buffer(user_id)
         # Dirty mutated keys are refused by clear_user_buffer; pop
         # directly and count only what actually left the registry.
-        _conversation_buffers.pop(user_id, None)
-        if user_id not in _conversation_buffers:
+        reg.pop(user_id, None)
+        if user_id not in reg:
             removed += 1
 
     return removed
@@ -823,11 +1006,14 @@ def clear_user_buffer(user_id: str) -> int:
     # Erasure is twin-aware: clearing "l1" must not leave the "I1"
     # buffer (minted before this guard, or by mutation) alive
     # rendering as the same owner. Deleting is the fail-safe side.
+    reg = _registry()
+    if reg is None:
+        return 0
     count = 0
     for key in _registry_twin_keys(user_id):
-        buffer = _conversation_buffers.pop(key, None)
-        if type(buffer) is not ConversationBuffer \
-                or type(buffer.buffer) is not deque:
+        buffer = reg.pop(key, None)
+        if not _is_exact_buffer(buffer) \
+                or type(getattr(buffer, "buffer", None)) is not _SEALED_DEQUE:
             continue  # mutated value: removed, erasure must not crash
         count += len(buffer.buffer)
         # Also empty detached references held by an in-flight local request.

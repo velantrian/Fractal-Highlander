@@ -21,9 +21,10 @@ import logging
 import math
 import threading
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 from uuid import uuid4
+from zoneinfo import ZoneInfo as _ZoneInfo
 
 from core.text_utils import (
     IDENTIFIER_COLON_LOOKALIKES,
@@ -41,6 +42,22 @@ from core.text_utils import (
 from core.types import UploadJobStatus, TimingProfile, JobTiming, JobStage  # noqa: F401
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 7/8 sites) escaped
+    # verbatim with its message after the job was already created,
+    # updated, deleted, cleaned up or evicted, so the caller lost the
+    # id/verdict of a state change that had in fact happened. Same
+    # guard as core.memory_ops/core.llm. The logger call itself is
+    # sync with no await point, so no genuine cancellation is
+    # swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
 
 _upload_jobs: Dict[str, UploadJobStatus] = {}
 
@@ -182,12 +199,32 @@ def _has_visible_base(text) -> bool:
                for ch in text)
 
 
+_ASCII_CONTROL_DELETE = {i: None for i in range(32)} | {127: None}
+
+
 def _strip_invisible(text) -> str:
     """Drop glyphs no reader sees from prose instead of storing them.
 
     ZWJ/ZWNJ stay (emoji sequences, Indic shaping); a variation
     selector stays only after an So emoji.
     """
+    if text.isascii():
+        # Every invisible class above is non-ASCII except Cc, so the
+        # ASCII case is exactly "delete controls" at C speed; the
+        # per-char loop cost ~0.15 s per 100 capped warnings.
+        return text.translate(_ASCII_CONTROL_DELETE)
+    # Already-clean text (the common re-validation of a stored
+    # warning, whose "…" truncation marker defeats the ASCII path):
+    # decide per unique glyph at C speed instead of per character.
+    # Variation selectors are context-dependent, so their presence
+    # still takes the exact loop below.
+    if all(not _is_variation_selector(ch)
+           and ch not in _BLANK_GLYPHS and ch not in _MC_VIRAMAS
+           and ch not in _FORMAT_MN
+           and not unicodedata.category(ch).startswith("C")
+           and unicodedata.category(ch) != "Me"
+           for ch in set(text)):
+        return text
     out = []
     prev = ""
     for ch in text:
@@ -233,6 +270,7 @@ def _has_visible_text(text) -> bool:
     return _has_visible_base(_strip_invisible(text))
 
 
+
 def _locked(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -249,16 +287,43 @@ def _plain_str(value, cap):
 
 
 def _plain_datetime(value):
-    """Exact datetime rebuilt from base-class fields, else None."""
+    """Exact datetime rebuilt from base-class fields, else None.
+
+    The tzinfo carrier is not passed through raw: a hostile tzinfo
+    stored verbatim raised KeyboardInterrupt(secret) later at
+    isoformat/str/arithmetic on the read-back job (2026-12-17 probe).
+    Exact timezone/ZoneInfo keep their semantics; any other tzinfo
+    is frozen at the offset validated here (mirror
+    core.custom_entities._aware), and a raising/out-of-range offset
+    refuses the stamp instead of storing a time bomb.
+    """
     if type(value) is not datetime:
         return None
-    return datetime(
+    fields = (
         datetime.year.__get__(value), datetime.month.__get__(value),
         datetime.day.__get__(value), datetime.hour.__get__(value),
         datetime.minute.__get__(value), datetime.second.__get__(value),
-        datetime.microsecond.__get__(value),
-        tzinfo=datetime.tzinfo.__get__(value),
-        fold=datetime.fold.__get__(value))
+        datetime.microsecond.__get__(value))
+    fold = datetime.fold.__get__(value)
+    tz = datetime.tzinfo.__get__(value)
+    if tz is None or type(tz) is timezone or type(tz) is _ZoneInfo:
+        return datetime(*fields, tzinfo=tz, fold=fold)
+    plain = datetime(*fields, tzinfo=tz, fold=fold)
+    try:
+        offset = tz.utcoffset(plain)
+    except BaseException:  # noqa: BLE001 - sync, no await point
+        return None
+    if offset is None:
+        return datetime(*fields, fold=fold)
+    if not issubclass(type(offset), timedelta):
+        return None
+    fixed = timedelta(
+        days=timedelta.days.__get__(offset),
+        seconds=timedelta.seconds.__get__(offset),
+        microseconds=timedelta.microseconds.__get__(offset))
+    if not (timedelta(hours=-24) < fixed < timedelta(hours=24)):
+        return None
+    return datetime(*fields, tzinfo=timezone(fixed), fold=fold)
 
 
 def _evict_for_capacity(owner) -> bool:
@@ -290,7 +355,7 @@ def _evict_for_capacity(owner) -> bool:
         if victim is None:
             return False
         if foreign_terminal:
-            logger.warning(
+            _safe_log("warning", 
                 "Evicting foreign terminal job %s (stage=%s) for "
                 "capacity; its verdict is no longer readable",
                 victim, dict.get(_upload_jobs[victim], "stage"))
@@ -483,8 +548,15 @@ def _validate_fields(fields: dict):
     return cleaned
 
 
-def _safe_copy(value, depth=0):
-    """Bounded plain copy; poisoned legacy values cannot crash a read."""
+def _safe_copy(value, depth=0, _memo=None):
+    """Bounded plain copy; poisoned legacy values cannot crash a read.
+
+    Shared substructures are copied once (memo by id): a legacy DAG
+    [leaf]*50 nested 4 deep expanded to millions of nodes and froze
+    a read for 8.3 s under the job lock (2026-12-17 probe), although
+    the stored object itself is tiny. Aliases in the returned copy
+    share the copy, never the stored original.
+    """
     if value is None or type(value) is bool:
         return value
     if type(value) is str:
@@ -498,13 +570,29 @@ def _safe_copy(value, depth=0):
     if depth >= 8:
         return None
     if type(value) is dict:
+        if _memo is None:
+            _memo = {}
+        hit = _memo.get(id(value))
+        if hit is not None:
+            return hit
         out = {}
+        _memo[id(value)] = out
         for k, v in list(dict.items(value))[:10000]:
             if type(k) is str:
-                out[str.__getitem__(k, slice(0, 512))] = _safe_copy(v, depth + 1)
+                out[str.__getitem__(k, slice(0, 512))] = _safe_copy(
+                    v, depth + 1, _memo)
         return out
     if type(value) in (list, tuple):
-        return [_safe_copy(v, depth + 1) for v in list(value)[:10000]]
+        if _memo is None:
+            _memo = {}
+        hit = _memo.get(id(value))
+        if hit is not None:
+            return hit
+        out = []
+        _memo[id(value)] = out
+        out.extend(_safe_copy(v, depth + 1, _memo)
+                   for v in list(value)[:10000])
+        return out
     return None
 
 
@@ -520,7 +608,7 @@ def create_upload_job(owner_id=None) -> str:
             and _identity_key(dict.get(v, "owner_id"))
             == _identity_key(owner)
             for v in _upload_jobs.values()):
-        logger.warning("Refused skeleton-twin owner partition")
+        _safe_log("warning", "Refused skeleton-twin owner partition")
         return ""
     if not _evict_for_capacity(owner):
         return ""
@@ -541,14 +629,14 @@ def create_upload_job(owner_id=None) -> str:
                    "ingest_started_at": None, "ingest_finished_at": None,
                    "per_chunk": []},
     }
-    logger.debug("Created upload job %s", job_id)
+    _safe_log("debug", "Created upload job %s", job_id)
     return job_id
 
 
 def _apply_update(job_id, owner_id, fields, *, verdict: bool) -> bool:
     if (not _valid_id(job_id) or job_id not in _upload_jobs
             or not _owner_allowed(_upload_jobs.get(job_id), owner_id)):
-        logger.warning("Attempted to update non-existent job")
+        _safe_log("warning", "Attempted to update non-existent job")
         return False
     job = _upload_jobs[job_id]
     if type(job) is dict and dict.get(job, "stage") in _TERMINAL:
@@ -557,7 +645,7 @@ def _apply_update(job_id, owner_id, fields, *, verdict: bool) -> bool:
         return False
     cleaned = _validate_fields(fields)
     if cleaned is None:
-        logger.warning("Rejected invalid job update fields: %s",
+        _safe_log("warning", "Rejected invalid job update fields: %s",
                        sorted(str(k)[:40] for k in fields))
         return False
     if not verdict:
@@ -617,7 +705,7 @@ def _apply_update(job_id, owner_id, fields, *, verdict: bool) -> bool:
                             or new_value < stored_value:
                         return False
     _upload_jobs[job_id].update(cleaned)
-    logger.debug("Updated job %s: %s", job_id, list(cleaned))
+    _safe_log("debug", "Updated job %s: %s", job_id, list(cleaned))
     return True
 
 
@@ -656,9 +744,14 @@ def finish_upload_job(job_id: str, result: dict, owner_id=None, **fields) -> boo
     warnings = _clean_warnings(raw_warnings, strict=False)
     # Unreadable/oversized/non-text warnings were dropped to [] and a
     # clean "done" was attested over them; keep the doubt visible.
+    # No text rescan here: when _clean_warnings returned a list, every
+    # str warning already proved visible inside its truncated form
+    # (a phantom returns None above), so only non-text entries can
+    # still be unreadable. Rescanning full text cost 9.3 s for
+    # 100x200k warnings (2026-12-17 probe) under the job lock.
     warnings_unreadable = warnings is None or (
         type(raw_warnings) in (list, tuple)
-        and any(type(w) is not str or not _has_visible_text(w)
+        and any(type(w) is not str
                 for w in raw_warnings[:_MAX_WARNINGS_IN]))
     if warnings is None:
         warnings = []
@@ -731,7 +824,7 @@ def delete_upload_job(job_id: str, owner_id=None) -> bool:
     if (_valid_id(job_id) and job_id in _upload_jobs
             and _owner_allowed(_upload_jobs.get(job_id), owner_id)):
         del _upload_jobs[job_id]
-        logger.debug("Deleted job %s", job_id)
+        _safe_log("debug", "Deleted job %s", job_id)
         return True
     return False
 
@@ -762,7 +855,7 @@ def cleanup_old_jobs(max_age_hours: int = 24) -> int:
     for job_id in to_remove:
         del _upload_jobs[job_id]
     if to_remove:
-        logger.info("Cleaned up %d old jobs", len(to_remove))
+        _safe_log("info", "Cleaned up %d old jobs", len(to_remove))
     return len(to_remove)
 
 

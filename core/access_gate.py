@@ -37,7 +37,20 @@ _MAX_TEXT = 200_000
 _MAX_PEOPLE = 1_000
 
 
+def _safe_what(what) -> str:
+    # The label is interpolated into every refusal message, so a
+    # hostile label object escaped verbatim via __format__
+    # (KeyboardInterrupt carrying a secret) and a huge label
+    # inflated the error unboundedly (probed 2026-12-17). Only a
+    # short plain label is ever rendered; anything else is "id".
+    if type(what) is str and 1 <= len(what) <= 64 \
+            and all(32 <= ord(ch) < 127 for ch in what):
+        return what
+    return "id"
+
+
 def _plain_id(value, what: str) -> str:
+    what = _safe_what(what)
     if type(value) is not str or not 1 <= len(value) <= _MAX_ID:
         raise ValueError(f"access_gate: {what} must be a plain id")
     if value != value.strip() or unicodedata.normalize("NFKC", value) != value:
@@ -115,6 +128,7 @@ def _identity_key(value: str) -> str:
 
 
 def _people(value, what: str) -> tuple[str, ...]:
+    what = _safe_what(what)
     if type(value) not in (tuple, list) or len(value) > _MAX_PEOPLE:
         raise ValueError(f"access_gate: {what} must be a bounded tuple")
     people = tuple(_plain_id(p, what) for p in value)
@@ -178,9 +192,7 @@ class MemoryFact:
     allowed_recipients: tuple[str, ...] = ()
     observed_by: tuple[str, ...] = ()
 
-    def __post_init__(self) -> None:
-        _plain_id(self.fact_id, "fact_id")
-        _plain_id(self.owner_id, "owner_id")
+    def _validate_text(self) -> None:
         if type(self.text) is not str or not 1 <= len(self.text) <= _MAX_TEXT:
             raise ValueError("access_gate: text must be plain non-empty str")
         # Whitespace/invisible/punctuation-only text attests a phantom
@@ -190,13 +202,25 @@ class MemoryFact:
                    or unicodedata.category(ch) == "So"
                    for ch in self.text):
             raise ValueError("access_gate: text has no visible base")
+
+    def __post_init__(self) -> None:
+        _plain_id(self.fact_id, "fact_id")
+        _plain_id(self.owner_id, "owner_id")
+        self._validate_text()
         object.__setattr__(self, "allowed_recipients",
                            _people(self.allowed_recipients, "allowed_recipients"))
         object.__setattr__(self, "observed_by",
                            _people(self.observed_by, "observed_by"))
         _check_fact_cross(self.fact_id, self.owner_id,
                           self.allowed_recipients, self.observed_by)
-        object.__setattr__(self, "_seal", self._compute_seal())
+        # Mirror AccessRequest/GateResult: a present-but-stale seal
+        # means fields were rewritten after construction; re-running
+        # __post_init__ must refuse, never re-bless the new audience
+        # (probed 2026-12-17: swapped-in "mallory" was granted).
+        seal = self._compute_seal()
+        if getattr(self, "_seal", None) not in (None, seal):
+            raise ValueError("access_gate: fact was tampered after creation")
+        object.__setattr__(self, "_seal", seal)
 
     def _compute_seal(self) -> str:
         # JSON list encoding, never CSV joining: ("wife,travel_agent",)
@@ -212,26 +236,37 @@ class MemoryFact:
     def _validate(self) -> None:
         # Frozen is not tamper-proof against object.__setattr__; a fact
         # whose recipients were rewritten after construction is refused,
-        # never honoured with the new audience.
+        # never honoured with the new audience. The seal is not secret,
+        # so shape is re-validated in full BEFORE sealing: a tampered-
+        # and-resealed invisible/empty/oversize text was honoured and
+        # rendered (probed 2026-12-17), and sealing first would hash
+        # an unbounded hostile text before any bound was checked.
+        try:
+            _plain_id(self.fact_id, "fact_id")
+            _plain_id(self.owner_id, "owner_id")
+            self._validate_text()
+            if type(self.allowed_recipients) is not tuple \
+                    or type(self.observed_by) is not tuple:
+                raise ValueError(
+                    "access_gate: audience must be exact tuples")
+            _people(self.allowed_recipients, "allowed_recipients")
+            _people(self.observed_by, "observed_by")
+            # Re-run cross-field: a tampered-and-resealed twin audience
+            # must not be honoured just because its seal recomputes.
+            _check_fact_cross(self.fact_id, self.owner_id,
+                              self.allowed_recipients, self.observed_by)
+        except ValueError as exc:
+            if str(exc).startswith("access_gate:"):
+                raise
+            raise ValueError("access_gate: forged fact") from None
+        except BaseException:
+            raise ValueError("access_gate: forged fact") from None
         try:
             seal = self._compute_seal()
-        except (AttributeError, TypeError):
+        except BaseException:
             raise ValueError("access_gate: forged fact") from None
         if getattr(self, "_seal", None) != seal:
             raise ValueError("access_gate: fact was tampered after creation")
-        _plain_id(self.fact_id, "fact_id")
-        _plain_id(self.owner_id, "owner_id")
-        if type(self.text) is not str:
-            raise ValueError("access_gate: text must be plain str")
-        if type(self.allowed_recipients) is not tuple \
-                or type(self.observed_by) is not tuple:
-            raise ValueError("access_gate: audience must be exact tuples")
-        _people(self.allowed_recipients, "allowed_recipients")
-        _people(self.observed_by, "observed_by")
-        # Re-run cross-field: a tampered-and-resealed twin audience
-        # must not be honoured just because its seal recomputes.
-        _check_fact_cross(self.fact_id, self.owner_id,
-                          self.allowed_recipients, self.observed_by)
 
 
 @dataclass(frozen=True)
@@ -265,16 +300,26 @@ class AccessRequest:
         # decide() must use this, not __post_init__: deleting _seal
         # made a tampered request look freshly constructed and the
         # re-run re-blessed the swapped requester (checker probe).
+        # Shape before seal, as in MemoryFact._validate: sealing
+        # first hashed an unbounded tampered requester/owner string
+        # before any bound was checked (probed 2026-12-17).
+        try:
+            _plain_id(self.owner_id, "owner_id")
+            _plain_id(self.requester_id, "requester_id")
+            _refuse_twin(self.owner_id, self.requester_id,
+                         "owner_id/requester_id")
+        except ValueError as exc:
+            if str(exc).startswith("access_gate:"):
+                raise
+            raise ValueError("access_gate: forged request") from None
+        except BaseException:
+            raise ValueError("access_gate: forged request") from None
         try:
             seal = self._compute_seal()
-        except (AttributeError, TypeError):
+        except BaseException:
             raise ValueError("access_gate: forged request") from None
         if getattr(self, "_seal", None) != seal:
             raise ValueError("access_gate: request was tampered after creation")
-        _plain_id(self.owner_id, "owner_id")
-        _plain_id(self.requester_id, "requester_id")
-        _refuse_twin(self.owner_id, self.requester_id,
-                     "owner_id/requester_id")
 
 
 # Attestation mint secret, per-process: GateResult/AccessDecision are
@@ -356,7 +401,7 @@ class AccessDecision:
         try:
             self._validate_shape()
             seal = self._compute_seal()
-        except (AttributeError, TypeError):
+        except BaseException:
             raise ValueError("access_gate: forged decision") from None
         if getattr(self, "_seal", None) != seal:
             raise ValueError("access_gate: decision was tampered "
@@ -399,7 +444,12 @@ class GateResult:
     _attestation: str | None = field(default=None, repr=False,
                                      compare=False)
 
-    def __post_init__(self) -> None:
+    def _validate_shape(self) -> tuple[str, ...]:
+        # Bounds/shape only, no sealing: _validate must refuse a
+        # tampered oversize allowed/denied_ids or an unbounded fact
+        # text by shape BEFORE _compute_seal hashes it all (probed
+        # 2026-12-17: 20x8 MB denied_ids took 1.3 s of JSON+SHA-256
+        # before refusal). Returns the plain denied ids.
         if type(self.allowed) is not tuple or len(self.allowed) > 100_000:
             raise ValueError("access_gate: allowed must be a bounded tuple")
         for fact in self.allowed:
@@ -409,7 +459,6 @@ class GateResult:
         if type(self.denied_ids) is not tuple or len(self.denied_ids) > 100_000:
             raise ValueError("access_gate: denied_ids must be a bounded tuple")
         denied = tuple(_plain_id(d, "denied_ids") for d in self.denied_ids)
-        object.__setattr__(self, "denied_ids", denied)
         # Twin identity, not exact strings: allowed "l1" beside
         # denied "I1" (or two allowed twins) reads as one fact
         # both shown and withheld in the packet/audit.
@@ -421,6 +470,11 @@ class GateResult:
         overlap = set(allowed_keys) & set(denied_keys)
         if overlap:
             raise ValueError("access_gate: fact is both allowed and denied")
+        return denied
+
+    def __post_init__(self) -> None:
+        denied = self._validate_shape()
+        object.__setattr__(self, "denied_ids", denied)
         # Tamper seal: moving a denied fact into allowed after
         # gate_facts() must not render it; render_packet re-checks.
         seal = self._compute_seal()
@@ -447,13 +501,27 @@ class GateResult:
         return self._seal_for(self.allowed, self.denied_ids)
 
     def _validate(self) -> None:
+        # Shape before seal (see _validate_shape), then seal and
+        # attestation exactly as __post_init__ checks them, without
+        # re-running __post_init__ and validating every fact twice.
+        try:
+            self._validate_shape()
+        except ValueError as exc:
+            if str(exc).startswith("access_gate:"):
+                raise
+            raise ValueError("access_gate: forged result") from None
+        except BaseException:
+            raise ValueError("access_gate: forged result") from None
         try:
             seal = self._compute_seal()
-        except (AttributeError, TypeError):
+        except BaseException:
             raise ValueError("access_gate: forged result") from None
         if getattr(self, "_seal", None) != seal:
             raise ValueError("access_gate: result was tampered after creation")
-        self.__post_init__()
+        attestation = getattr(self, "_attestation", None)
+        if type(attestation) is not str or not hmac.compare_digest(
+                attestation, _mint_attestation(seal)):
+            raise ValueError("access_gate: result was not minted by gate_facts")
 
 
 def decide(fact: MemoryFact, request: AccessRequest) -> AccessDecision:
@@ -492,10 +560,13 @@ def render_packet(result: GateResult) -> str:
     """The only text a model may see: allowed facts, nothing denied."""
     if type(result) is not GateResult:
         raise ValueError("access_gate: exact GateResult required")
+    # _validate's shape pass already re-validated every allowed
+    # fact, and no caller code runs between it and rendering
+    # (serialize_prompt_payload is pure on plain str), so a second
+    # per-fact _validate here only taxed the fast-answer path.
     result._validate()
     lines = []
     for fact in result.allowed:
-        fact._validate()
         # Text is data, never structure: raw text after "[id]" let a
         # newline forge a second "[F-OPEN]" header / [access:ALLOW]
         # line, and bidi/tag/control glyphs hid inside it. The

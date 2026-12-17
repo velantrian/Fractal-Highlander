@@ -22,6 +22,23 @@ from core.text_utils import (
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: the edge
+    # is already committed and attested before the success log line,
+    # so a hostile or broken logger raising KeyboardInterrupt/
+    # SystemExit/custom BaseException(secret) must not turn that
+    # success into a caller-visible failure or leak its message
+    # (probed 2026-12-17, HOLES=5/5). Same central guard as
+    # core.embeddings/api.jobs/simple_chat_agent; the logger call is
+    # sync with no await point, so no genuine cancellation is
+    # swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
+
+
 _MAX_ID_CHARS = 512
 # Raw cap before strip: a megabyte padding shell around a short id is
 # refused, not scanned; small honest padding stays the documented
@@ -131,6 +148,28 @@ def _clean_id(value: str, field: str) -> str:
     return cleaned
 
 
+class _SanitisedDriverError(RuntimeError):
+    """Already-sanitised failure; the outer arm must not rewrap it
+    and lose the original exception type name."""
+
+
+def _driver_sync(thunk):
+    # Evaluate a sync driver surface separately from the bounded
+    # await (probed 2026-12-17): inline argument evaluation let a
+    # sync TimeoutError masquerade as budget expiry -- execute_query
+    # raising before returning a coroutine was reported as "whether
+    # the AUTHORED edge committed is unknown" though no query was
+    # ever attempted -- and BaseException escaped verbatim with its
+    # secret-bearing message. No await point here, so even a
+    # CancelledError is forged driver code, not outer cancellation.
+    try:
+        return thunk()
+    except BaseException as exc:
+        raise _SanitisedDriverError(
+            f"authorship driver query failed ({safe_type_name(exc)})"
+        ) from None
+
+
 async def attach_author(episode_uuid: str, user_id: str) -> None:
     episode_uuid = _clean_id(episode_uuid, "episode_uuid")
     user_id = _clean_id(user_id, "user_id")
@@ -156,12 +195,10 @@ async def attach_author(episode_uuid: str, user_id: str) -> None:
         # edge as written in time. The abandoned call is discarded,
         # never attested; outer cancellation still propagates.
         graphiti = await bounded_await(
-            get_graphiti_client().ensure_ready(),
+            _driver_sync(lambda: get_graphiti_client().ensure_ready()),
             timeout=_QUERY_TIMEOUT_SECONDS,
         )
-        query_attempted = True
-        result = await bounded_await(
-            graphiti.driver.execute_query(
+        query_coro = _driver_sync(lambda: graphiti.driver.execute_query(
             """
             MATCH (e:Episodic {uuid:$episode_uuid})
             WITH collect(e) AS episodes
@@ -183,7 +220,10 @@ async def attach_author(episode_uuid: str, user_id: str) -> None:
             """,
             user_id=user_id,
             episode_uuid=episode_uuid,
-            ),
+        ))
+        query_attempted = True
+        result = await bounded_await(
+            query_coro,
             timeout=_QUERY_TIMEOUT_SECONDS,
         )
     except asyncio.CancelledError:
@@ -203,9 +243,20 @@ async def attach_author(episode_uuid: str, user_id: str) -> None:
             "authorship query timed out; whether the AUTHORED edge "
             f"committed is unknown for episode {episode_uuid}"
         ) from None
-    except Exception as exc:
+    except BaseException as exc:
         # Raw driver text can carry the bolt URI with credentials;
         # the type is the honest, safe part of the failure.
+        # BaseException, not Exception (probed 2026-12-17): the sync
+        # surfaces evaluated before bounded_await ever sees a
+        # coroutine -- get_graphiti_client(), ensure_ready(),
+        # graphiti.driver, execute_query() itself -- raised
+        # KeyboardInterrupt/SystemExit/custom BaseException verbatim
+        # with the secret-bearing message, bypassing every caller's
+        # except Exception. bounded_await already converts the same
+        # classes inside the awaited call; genuine outer cancellation
+        # still propagates via the CancelledError arm above.
+        if type(exc) is _SanitisedDriverError:
+            raise
         raise RuntimeError(
             f"authorship driver query failed ({safe_type_name(exc)})"
         ) from None
@@ -215,7 +266,10 @@ async def attach_author(episode_uuid: str, user_id: str) -> None:
     # records iterable must not hang the caller.
     try:
         raw_records = result.records
-    except Exception:
+    except BaseException:
+        # No await point here, so even a CancelledError from this
+        # property is forged driver code, not outer cancellation
+        # (probed 2026-12-17: BaseException escaped verbatim).
         raw_records = None
     # Exact list/tuple only, read through the base class: a list
     # subclass __iter__ invented an attesting row over empty storage.
@@ -235,7 +289,14 @@ async def attach_author(episode_uuid: str, user_id: str) -> None:
             f"quarantined, or already authored by another user: {episode_uuid}"
         )
     record = records[0]
-    if isinstance(record, dict):
+    # Classification by real type, never isinstance: isinstance
+    # consults __class__, so a hostile record property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verbatim with its secret, and a __class__=dict spoof crashed
+    # dict.get with a raw TypeError instead of the clean malformed-
+    # attestation refusal (probed 2026-12-17, HOLES=5/10 x2). A real
+    # dict subclass still reads through the base class below.
+    if issubclass(type(record), dict):
         # Base-class read: a dict subclass __getitem__ forged the uuid.
         returned_uuid = dict.get(record, "uuid")
     else:
@@ -248,12 +309,17 @@ async def attach_author(episode_uuid: str, user_id: str) -> None:
         # loaded, no real Record can exist, so fail closed. Its own
         # data() dict is read through the base class, never a
         # duck-typed __getitem__.
-        module = sys.modules.get("neo4j._data")
-        record_type = getattr(module, "Record", None) if module else None
+        try:
+            module = sys.modules.get("neo4j._data")
+            record_type = getattr(module, "Record", None) if module else None
+        except BaseException:
+            # A hostile module object in sys.modules raised verbatim
+            # through getattr (probed 2026-12-17); fail closed.
+            record_type = None
         if record_type is not None and type(record) is record_type:
             try:
                 data = record.data()
-            except Exception:
+            except BaseException:
                 data = None
             returned_uuid = dict.get(data, "uuid") \
                 if type(data) is dict else None
@@ -265,4 +331,4 @@ async def attach_author(episode_uuid: str, user_id: str) -> None:
             "authorship driver returned a malformed attestation for "
             f"episode {episode_uuid}"
         )
-    logger.info("Attached author to episode %s", episode_uuid)
+    _safe_log("info", "Attached author to episode %s", episode_uuid)

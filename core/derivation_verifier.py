@@ -39,6 +39,20 @@ _MAX_EVIDENCE_CHARS = 1_000_000
 _MAX_PARAPHRASE_WINDOWS = 2000
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verify_with_derivation verbatim with its secret (2026-12-17
+    # probe: claim, evidence container, evidence item). Sync pure
+    # classification, no await point: a forged BaseException is just
+    # "not that type", i.e. an honest UNKNOWN abstention. Same mirror
+    # as core.dedupe_review / core.memory_lifecycle.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 @dataclass(frozen=True)
 class SourceLine:
     index: int  # 1-based, in the evidence as supplied
@@ -96,30 +110,43 @@ def _plain_str(value, max_chars: int) -> str | None:
     A str subclass can lie in __len__/strip()/splitlines() and invent
     evidence lines that were never supplied; base-class reads cannot.
     """
-    if not isinstance(value, str):
+    if not _isinstance_safe(value, str):
         return None
-    if str.__len__(value) > max_chars:
+    try:
+        # A stateful __class__ can pass the check above and stop
+        # being a str by the base-class read; that is "not text",
+        # an honest refusal, not an escaping TypeError.
+        if str.__len__(value) > max_chars:
+            return None
+        return str.__getitem__(value, slice(None))
+    except TypeError:
         return None
-    return str.__getitem__(value, slice(None))
 
 
 def _lines(evidence) -> list[SourceLine] | None:
-    if isinstance(evidence, str):
+    if _isinstance_safe(evidence, str):
         plain = _plain_str(evidence, _MAX_EVIDENCE_CHARS)
         if plain is None:
             return None
         raw = plain.splitlines()
-    elif isinstance(evidence, (list, tuple)):
+    elif _isinstance_safe(evidence, (list, tuple)):
         # Snapshot through the base class: a list subclass __iter__ can
         # yield invented lines, and an endless one would hang the check.
-        base = list if isinstance(evidence, list) else tuple
-        count = base.__len__(evidence)
+        base = list if _isinstance_safe(evidence, list) else tuple
+        try:
+            count = base.__len__(evidence)
+        except TypeError:
+            return None
         if count > _MAX_LINES:
             return None
         raw = []
         budget = _MAX_EVIDENCE_CHARS
         for i in range(count):
-            item = _plain_str(base.__getitem__(evidence, i), budget)
+            try:
+                stored = base.__getitem__(evidence, i)
+            except (TypeError, IndexError):
+                return None
+            item = _plain_str(stored, budget)
             if item is None:
                 return None
             budget -= len(item)
@@ -1275,8 +1302,8 @@ def _solve_numeric_pipeline(claim, lines, evidence_text):
     initial = _parse_number(m.group(1))
     rows = _json_rows(lines)
     if rows is None or any(
-            not (isinstance(row, list) and len(row) == 2
-                 and isinstance(row[0], str) and isinstance(row[1], str)
+            not (_isinstance_safe(row, list) and len(row) == 2
+                 and _isinstance_safe(row[0], str) and _isinstance_safe(row[1], str)
                  and len(row[1]) <= 64) for row, _line in rows):
         return None
     ops = rows
@@ -1376,20 +1403,20 @@ def _solve_route(claim, lines, evidence_text):
     if len(cm.group(3)) > 12:
         return None
     resource_cap, avoid = int(cm.group(3)), cm.group(4)
-    if (not isinstance(vertices, list) or not 2 <= len(vertices) <= 9
-            or not all(isinstance(v, str) and v for v in vertices)
+    if (not _isinstance_safe(vertices, list) or not 2 <= len(vertices) <= 9
+            or not all(_isinstance_safe(v, str) and v for v in vertices)
             or len(set(vertices)) != len(vertices)
             or source not in vertices or target not in vertices
             or source == target
-            or not isinstance(checkpoints, list)
-            or not all(isinstance(c, str) for c in checkpoints)
+            or not _isinstance_safe(checkpoints, list)
+            or not all(_isinstance_safe(c, str) for c in checkpoints)
             or len(set(checkpoints)) != len(checkpoints)
             or not set(checkpoints) <= set(vertices)
             or (avoid is not None and avoid not in vertices)):
         return None
     rows = _json_rows(lines)
     if rows is None or any(
-            not (isinstance(row, list) and len(row) == 4)
+            not (_isinstance_safe(row, list) and len(row) == 4)
             for row, _line in rows):
         return None
     arcs = rows
@@ -1496,11 +1523,11 @@ def _solve_offset_time(claim, lines, evidence_text):
     if rows is None:
         return None
     for row, line in rows:
-        if not (isinstance(row, list) and len(row) == 3):
+        if not (_isinstance_safe(row, list) and len(row) == 3):
             return None
         if True:
-            if (not isinstance(row[0], str)
-                    or not isinstance(row[1], str)
+            if (not _isinstance_safe(row[0], str)
+                    or not _isinstance_safe(row[1], str)
                     or type(row[2]) is not int
                     or not -24 * 60 <= row[2] <= 24 * 60):
                 return None
@@ -1720,8 +1747,8 @@ def _solve_boolean(claim, lines, evidence_text):
         variables = _strict_json(vm.group(1))
     except ValueError:
         return None
-    if (not isinstance(variables, list) or not 1 <= len(variables) <= 8
-            or not all(isinstance(v, str) and len(v) == 1
+    if (not _isinstance_safe(variables, list) or not 1 <= len(variables) <= 8
+            or not all(_isinstance_safe(v, str) and len(v) == 1
                        and "A" <= v <= "Z" for v in variables)
             or len(set(variables)) != len(variables)):
         return None
@@ -1817,7 +1844,7 @@ def verify_with_derivation(claim, evidence) -> DerivationResult:
                 # Every snippet must map to exactly one full evidence
                 # line: a substring hit on the first of several lines,
                 # or a silently unmapped snippet, is not an exact trace.
-                if not isinstance(snippet, str) or "←" not in snippet:
+                if not _isinstance_safe(snippet, str) or "←" not in snippet:
                     complete = False
                     break
                 norm_snippet = _norm(snippet.split("←", 1)[1].strip())

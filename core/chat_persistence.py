@@ -33,6 +33,21 @@ from core.text_utils import (
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 5/5 on the deadline
+    # path) escaped verbatim with its message instead of the honest
+    # incomplete-window return. Same guard as core.llm/core.memory_ops/
+    # core.datetime_utils. The logger call itself is sync with no
+    # await point, so no genuine cancellation is swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001
+        pass
+
+
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # Digest of no context at all: recall derived from it is recall that
 # never happened (same constant as context_guard._EMPTY_CONTEXT_SHA256).
@@ -51,6 +66,20 @@ MAX_WINDOW_ROWS_SCANNED = 10_000
 # A hung driver must not hang allocation/finalization forever: every
 # query here is one small indexed statement, 30s is generous.
 QUERY_TIMEOUT_SECONDS = 30.0
+
+
+def _real_isinstance(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # _require_id/_require_hash/_stored_records/_field verbatim with
+    # its secret, and a spoofed __class__=str/list/dict crashed the
+    # unbound base reads (str.__len__, list.__iter__, dict.get) with
+    # raw TypeError (2026-12-17 probe: 22/28). Real-type
+    # classification never consults __class__: honest subclasses
+    # still pass and read via the base class, anything else is
+    # honestly "not that type" and takes the clean refusal path.
+    # Same mirror as core/context_guard.
+    return issubclass(type(value), types)
 
 
 def _plain(value: str) -> str:
@@ -148,7 +177,7 @@ def _require_id(value: Any, name: str) -> str:
     as the real one. Refuse them; never clean one into the twin it imitates.
     Returns the plain string; callers must use the return value.
     """
-    if not isinstance(value, str):
+    if not _real_isinstance(value, str):
         raise ValueError(f"invalid {name}")
     # Raw length before the plain copy: a 50M-char id must be refused
     # without first duplicating it (str.__len__ bypasses subclass lies).
@@ -221,6 +250,18 @@ async def _execute(graphiti, query: str, timeout: float | None = None,
     to the caller. Timeout or driver error is a clean RuntimeError;
     cancellation still propagates.
     """
+    # Sync evaluation is caller/driver code too (2026-12-17 probe):
+    # a hostile driver/execute_query property or sync raise threw
+    # KeyboardInterrupt/SystemExit/custom BaseException verbatim with
+    # its secret message past except Exception, and a forged sync
+    # CancelledError masqueraded as outer cancellation though no
+    # query was attempted. bounded_await only converts BaseException
+    # inside the awaitable, so evaluate separately; the await arm
+    # below keeps genuine outer cancellation propagating.
+    try:
+        awaitable = graphiti.driver.execute_query(query, **params)
+    except BaseException:
+        raise RuntimeError("graph query failed") from None
     try:
         # bounded_await, not wait_for (2026-12-16 probe): a driver
         # swallowing CancelledError hung turn allocation/finalization
@@ -229,7 +270,7 @@ async def _execute(graphiti, query: str, timeout: float | None = None,
         # abandoned call is discarded, never attested; a timeout here
         # means the write outcome is unknown, not "did not happen".
         return await bounded_await(
-            graphiti.driver.execute_query(query, **params),
+            awaitable,
             QUERY_TIMEOUT_SECONDS if timeout is None else timeout)
     except asyncio.CancelledError:
         raise
@@ -242,18 +283,28 @@ def _stored_records(result: Any):
     # storage (2026-12-16 probe, late_writes/read_receipts);
     # read the stored container via the base class.
     records = result.records
-    if isinstance(records, list):
+    if _real_isinstance(records, list):
         return list.__iter__(records)
-    if isinstance(records, tuple):
+    if _real_isinstance(records, tuple):
         return tuple.__iter__(records)
-    return iter(records)
+    try:
+        return iter(records)
+    except BaseException:
+        # A non-container records value (incl. __class__ spoofs) is
+        # unreadable, not a raw TypeError naming the forged type;
+        # sync surface, no await point, no genuine cancellation.
+        raise RuntimeError("graph query returned unreadable records") from None
 
 
 def _records(result: Any, maximum: int) -> list:
     """Bounded record list; more than ``maximum`` is corruption, not data."""
     try:
         rows = list(islice(_stored_records(result), maximum + 1))
-    except Exception:
+    except BaseException:
+        # Hostile records property / mid-stream iterator threw
+        # KeyboardInterrupt/SystemExit/custom BaseException verbatim
+        # with its secret (2026-12-17 probe); sync surface, no await
+        # point, so no genuine cancellation is swallowed.
         raise RuntimeError("graph query returned unreadable records") from None
     if len(rows) > maximum:
         raise RuntimeError("graph query returned too many records")
@@ -262,9 +313,15 @@ def _records(result: Any, maximum: int) -> list:
 
 def _field(record: Any, key: str) -> Any:
     # dict.get unbound: a dict subclass get() must not forge a field value.
-    if isinstance(record, dict):
+    if _real_isinstance(record, dict):
         return dict.get(record, key)
-    return record.get(key)
+    try:
+        return record.get(key)
+    except BaseException:
+        # Hostile/spoofed record without a working get() is unreadable,
+        # never a raw AttributeError/BaseException carrying its secret;
+        # sync surface, no await point, no genuine cancellation.
+        raise RuntimeError("graph query returned unreadable record") from None
 
 
 def _require_count(value: Any, name: str, maximum: int | None = None) -> int:
@@ -278,7 +335,7 @@ def _require_hash(value: Any, name: str) -> str | None:
     # "a"*64 + "\n" used to certify as a hash.
     if value is None:
         return None
-    if (not isinstance(value, str) or str.__len__(value) != 64
+    if (not _real_isinstance(value, str) or str.__len__(value) != 64
             or not _SHA256.fullmatch(_plain(value))):
         raise ValueError(f"invalid {name}")
     return _plain(value)
@@ -333,7 +390,8 @@ async def allocate_turn_index(graphiti, user_id: str, conversation_id: str) -> i
     # chose one counter and could reissue an already-used turn index.
     try:
         turn_index = _field(rows[0], "turn_index")
-    except Exception:
+    except BaseException:
+        # Hostile row.get BaseException leaked verbatim (2026-12-17).
         raise RuntimeError("turn index allocation returned unreadable record") from None
     # bool is an int subclass: True used to pass as turn 1.
     if type(turn_index) is not int or not 1 <= turn_index <= MAX_TURN_INDEX:
@@ -365,7 +423,8 @@ async def get_conversation_turn_count(graphiti, user_id: str, conversation_id: s
         raise RuntimeError("turn count returned no record")
     try:
         count = _field(rows[0], "turn_count")
-    except Exception:
+    except BaseException:
+        # Hostile row.get BaseException leaked verbatim (2026-12-17).
         raise RuntimeError("turn count returned unreadable record") from None
     return _require_count(count, "turn count", MAX_TURN_INDEX)
 
@@ -468,10 +527,21 @@ async def fetch_persisted_turn_window(
         # a conflict, so an overflowed window certifies nothing.
         try:
             scanned = islice(_stored_records(result), MAX_WINDOW_ROWS_SCANNED + 1)
-        except Exception:
+        except BaseException:
             scanned = iter(())
         scanned_count = 0
-        for record in scanned:
+        scanned_iter = iter(scanned)
+        while True:
+            try:
+                record = next(scanned_iter)
+            except StopIteration:
+                break
+            except BaseException:
+                # Hostile record stream threw BaseException mid-scan
+                # (2026-12-17 probe): the unscanned tail could hide a
+                # conflict, so like overflow this certifies nothing.
+                overflow = True
+                break
             scanned_count += 1
             if scanned_count > MAX_WINDOW_ROWS_SCANNED:
                 overflow = True
@@ -483,13 +553,15 @@ async def fetch_persisted_turn_window(
                 if (type(index) is not int
                         or not start_turn_index <= index <= end_turn_index
                         or not (raw_content is None
-                                or isinstance(raw_content, str))
-                        or (isinstance(raw_content, str)
+                                or _real_isinstance(raw_content, str))
+                        or (_real_isinstance(raw_content, str)
                             and str.__len__(raw_content) > MAX_TURN_CONTENT_CHARS)):
                     continue
                 uuid = _require_id(raw_uuid, "turn uuid")
                 content = _plain(raw_content) if raw_content else ""
-            except Exception:
+            except BaseException:
+                # Hostile row.get BaseException killed the poll and
+                # leaked its secret (2026-12-17 probe); drop the row.
                 continue
             if index in conflicted:
                 continue
@@ -523,7 +595,8 @@ async def fetch_persisted_turn_window(
         if len(turns) == expected_count and [turn["turn_index"] for turn in turns] == list(range(start_turn_index, end_turn_index + 1)) and len({_identity_key(turn["uuid"]) for turn in turns}) == expected_count:
             return turns
         if monotonic() >= deadline:
-            logger.warning(
+            _safe_log(
+                "warning",
                 "Persisted summary window incomplete: conversation=%s expected=%d got=%d range=%d-%d",
                 conversation_id,
                 expected_count,
@@ -594,7 +667,8 @@ async def mark_turns_summarized(
         raise RuntimeError("updated count returned no record")
     try:
         updated = _field(rows[0], "updated")
-    except Exception:
+    except BaseException:
+        # Hostile row.get BaseException leaked verbatim (2026-12-17).
         raise RuntimeError("updated count returned unreadable record") from None
     return _require_count(updated, "updated count", len(turn_uuids))
 
@@ -625,17 +699,17 @@ async def finalize_chat_episode(
     cannot certify a raw write. Summary sources are checked and marked in the
     same transaction; no content lookup or inferred author identity is used.
     """
-    if not isinstance(metadata, dict):
+    if not _real_isinstance(metadata, dict):
         raise ValueError("invalid chat metadata contract")
     # Rebuild from stored items: a dict subclass get() forged
     # episode_kind="chat_turn" over a stored "evil", and the original
     # object was sent verbatim (e += $metadata), certifying the forgery.
     # The sanitised copy also closes mutation during the await below:
     # what was validated is exactly what is written.
-    metadata = {_plain(k) if isinstance(k, str) else k: v
+    metadata = {_plain(k) if _real_isinstance(k, str) else k: v
                 for k, v in dict.items(metadata)}
     kind = metadata.get("episode_kind")
-    if isinstance(kind, str):
+    if _real_isinstance(kind, str):
         kind = _plain(kind)
         metadata["episode_kind"] = kind
     if kind not in _CHAT_FIELDS or set(metadata) != _CHAT_FIELDS[kind]:
@@ -732,7 +806,7 @@ async def finalize_chat_episode(
         # contract refusal, and no real turn index needs 19 digits.
         # fullmatch: "$" let "11-20\n" certify as a covers range.
         covers = (_COVERS.fullmatch(_plain(metadata["covers_turns"]))
-                  if isinstance(metadata["covers_turns"], str)
+                  if _real_isinstance(metadata["covers_turns"], str)
                   and str.__len__(metadata["covers_turns"]) <= 39 else None)
         if covers is None:
             raise ValueError("invalid covers_turns")
@@ -804,7 +878,7 @@ async def finalize_chat_episode(
     try:
         rows = _records(result, 1)
         admitted = _field(rows[0], "uuid") if rows else None
-    except Exception:
+    except BaseException:
         admitted = None
-    if not isinstance(admitted, str) or _plain(admitted) != episode_uuid:
+    if not _real_isinstance(admitted, str) or _plain(admitted) != episode_uuid:
         raise ErasureFenceChanged("chat finalization not admitted at original erasure state")

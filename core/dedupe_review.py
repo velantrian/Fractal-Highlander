@@ -133,6 +133,30 @@ def _has_visible_base(value: str) -> bool:
         for ch in value)
 
 
+def _isinstance_safe(value, types) -> bool:
+    # Classify by real type only: isinstance consults __class__, so a
+    # hostile property raising KeyboardInterrupt/SystemExit/custom
+    # BaseException escaped verbatim with its secret, and a spoofed
+    # __class__=str/list/dict passed the check then crashed the
+    # unbound base-class read with a raw TypeError (2026-12-17 probe:
+    # _clean_id/_nonascii_charge/_RowStream). type() consults neither;
+    # honest subclasses still pass and are read via the base class,
+    # spoofs attest nothing.
+    return issubclass(type(value), types)
+
+
+def _class_claim_is_real(value) -> bool:
+    # Generic-stream arm guard (mirror of core/read_receipts): an
+    # object whose __class__ claim raises or disagrees with its real
+    # type must not fall through to its inventing __iter__ and attest
+    # rows it never stored. Honest generators/iterables claim their
+    # real type and are unchanged.
+    try:
+        return value.__class__ is type(value)
+    except BaseException:
+        return False
+
+
 class _RowStream:
     """Lazy bounded row source: never materialises the whole stream.
 
@@ -144,22 +168,30 @@ class _RowStream:
     """
 
     def __init__(self, items, kind: str) -> None:
-        if isinstance(items, (str, bytes, dict)) or items is None:
+        if _isinstance_safe(items, (str, bytes, dict)) or items is None:
             raise TypeError(f"{kind} must be a list of dicts")
         self.truncated = False
         self.stream_error = False
         self.rows_scanned = 0
         self._stored = None
         self._iterator = None
-        if isinstance(items, (list, tuple)):
-            base = list if isinstance(items, list) else tuple
+        if _isinstance_safe(items, (list, tuple)):
+            base = list if _isinstance_safe(items, list) else tuple
             stored = base.__getitem__(items, slice(None, MAX_ROWS + 1))
             self.truncated = len(stored) > MAX_ROWS
             self._stored = stored[:MAX_ROWS]
         else:
+            if not _class_claim_is_real(items):
+                raise TypeError(f"{kind} must be a list of dicts")
             try:
                 self._iterator = iter(items)
-            except TypeError:
+            except BaseException:
+                # Caller __iter__ is untrusted sync code: a forged
+                # KeyboardInterrupt/SystemExit/custom BaseException
+                # (or a secret-carrying RuntimeError) must not escape
+                # verbatim past the caller's except Exception
+                # (2026-12-17 probe). No await point, so no genuine
+                # cancellation is swallowed.
                 raise TypeError(f"{kind} must be a list of dicts") from None
 
     def __iter__(self):
@@ -173,7 +205,11 @@ class _RowStream:
                 item = next(self._iterator)
             except StopIteration:
                 return
-            except Exception:
+            except BaseException:
+                # Same mirror mid-stream (2026-12-17 probe): forged
+                # BaseException from caller next() degraded to the
+                # honest stream_error/truncated attestation, exactly
+                # like a dying stream's ordinary Exception.
                 self.truncated = True
                 self.stream_error = True
                 return
@@ -219,13 +255,13 @@ def _nonascii_charge(*values) -> int:
     """
     total = 0
     for value in values:
-        if isinstance(value, str) and not str.isascii(value):
+        if _isinstance_safe(value, str) and not str.isascii(value):
             total += min(str.__len__(value), MAX_RAW_ID_CHARS)
     return total
 
 
 def _clean_id(value) -> str | None:
-    if not isinstance(value, str) or str.__len__(value) > MAX_RAW_ID_CHARS:
+    if not _isinstance_safe(value, str) or str.__len__(value) > MAX_RAW_ID_CHARS:
         return None
     plain = _plain(value)
     # Padding is not cleaned into the identity it imitates.
@@ -405,7 +441,7 @@ def episode_candidate_report(episodes: list[dict]) -> dict:
     excluded = _Excluded()
     claims = _Claims()
     for item in stream:
-        if not isinstance(item, dict):
+        if not _isinstance_safe(item, dict):
             excluded.add(None, "NOT_A_DICT")
             continue
         try:
@@ -417,7 +453,7 @@ def episode_candidate_report(episodes: list[dict]) -> dict:
                 continue
             text_probe = _field(item, "text")
             raw_chars = (min(str.__len__(text_probe), MAX_RAW_BODY_CHARS + 1)
-                         if isinstance(text_probe, str) else 0)
+                         if _isinstance_safe(text_probe, str) else 0)
             id_charge = _nonascii_charge(_field(item, "uuid"),
                                          _field(item, "group_id"))
         except Exception:
@@ -442,7 +478,7 @@ def episode_candidate_report(episodes: list[dict]) -> dict:
             group = _clean_id(_field(item, "group_id"))
             text = _field(item, "text")
             body = (_plain(text).strip()
-                    if isinstance(text, str)
+                    if _isinstance_safe(text, str)
                     and str.__len__(text) <= MAX_RAW_BODY_CHARS else "")
             # An invisible-only body is not an episode body; two of
             # them must not attest a duplicate candidate.
@@ -524,7 +560,7 @@ def entity_candidate_report(entities: list[dict]) -> dict:
     excluded = _Excluded()
     claims = _Claims()
     for item in stream:
-        if not isinstance(item, dict):
+        if not _isinstance_safe(item, dict):
             excluded.add(None, "NOT_A_DICT")
             continue
         try:
@@ -557,9 +593,9 @@ def entity_candidate_report(entities: list[dict]) -> dict:
             # strips Co/Cn/blank glyphs (fingerprint dedupe), so checking
             # after it would silently canonicalise a stored twin name
             # "alice<Co>" onto "alice" instead of excluding it here.
-            raw_plain = _plain(raw_name) if isinstance(raw_name, str) else ""
+            raw_plain = _plain(raw_name) if _isinstance_safe(raw_name, str) else ""
             name = (normalize_text(raw_plain)
-                    if isinstance(raw_name, str)
+                    if _isinstance_safe(raw_name, str)
                     and str.__len__(raw_name) <= MAX_NAME_CHARS * 4 else "")
             if (uid is None or group is None or _identity_key(group) == _UNKNOWN_KEY
                     or not name or len(name) > MAX_NAME_CHARS

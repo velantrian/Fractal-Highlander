@@ -2805,6 +2805,20 @@ _CLAUSE_SPLIT = re.compile(
 _SINGLE_LETTER_GRAMMAR = frozenset("вскуоаяг") | frozenset("ai")
 
 
+def _isinstance_safe(value, types) -> bool:
+    # isinstance consults __class__, so a hostile property raising
+    # KeyboardInterrupt/SystemExit/custom BaseException escaped
+    # verify_against_evidence verbatim with its secret (2026-12-17
+    # probe: answer, evidence and extract_claims, 12/12). Sync pure
+    # classification, no await point: a forged BaseException is just
+    # "not that type", i.e. the documented ValueError abstention
+    # (UNKNOWN upstream). Same mirror as core.derivation_verifier.
+    try:
+        return isinstance(value, types)
+    except BaseException:
+        return False
+
+
 def _as_text(value: str | None, name: str) -> str:
     """Text boundary: None is empty, anything non-str abstains.
 
@@ -2815,9 +2829,20 @@ def _as_text(value: str | None, name: str) -> str:
     """
     if value is None:
         return ""
-    if not isinstance(value, str):
+    if not _isinstance_safe(value, str):
         raise ValueError(f"{name} must be text, got {safe_type_name(value)}")
-    return value
+    try:
+        # Plain copy from the stored characters: a str subclass whose
+        # splitlines()/strip()/translate() invent "Alpha is 2" over
+        # stored "Alpha is 3" confirmed a claim the evidence never
+        # stated, and a stateful/spoofed __class__ passing the check
+        # above then crashed downstream with a raw TypeError
+        # (2026-12-17 probe). Base-class reads cannot lie; a flip
+        # between check and read is "not text", an honest abstention.
+        return str.__getitem__(value, slice(None))
+    except TypeError:
+        raise ValueError(
+            f"{name} must be text, got {safe_type_name(value)}") from None
 
 
 # Invisible glyphs: format/private-use/unassigned/surrogate/enclosing
@@ -3715,7 +3740,8 @@ def _near_labels(tokens: list[str], index: int, labels: set[str],
 
 
 def _occurrences(normalised_text: str, raw: str = "",
-                 prefix_labels: frozenset[str] = frozenset()) -> list[tuple]:
+                 prefix_labels: frozenset[str] = frozenset(),
+                 wanted: frozenset[str] | None = None) -> list[tuple]:
     """Every token occurrence with its clause and sentence context.
 
     Returns (token, clause, clause_index, sentence_tokens,
@@ -3724,11 +3750,24 @@ def _occurrences(normalised_text: str, raw: str = "",
     line (see _intro_labels). Clause tokens are a subsequence of the
     sentence tokens (conjunctions drop out), so a walking pointer
     maps each clause token back to its sentence position.
+
+    With ``wanted`` (the normalised numeric claims), only those
+    tokens are returned and a sentence containing none of them as a
+    substring is not tokenised at all: a token equal to a claim
+    necessarily appears verbatim in its sentence, so the substring
+    prefilter can only over-include (``1842`` inside ``11842`` falls
+    through to the full path), never drop a real occurrence. On a
+    500-fact evidence line with one claim this was ~half the verify
+    cost tokenising sentences that could not state the claim
+    (profiled 2026-12-17).
     """
     found = []
     labels = prefix_labels or _intro_labels(normalised_text)
     for segment, segment_labels in _line_segments(normalised_text, labels):
         for sentence, is_question in _sentences(segment):
+            if wanted is not None and not any(
+                    claim in sentence for claim in wanted):
+                continue
             sentence_tokens = _tokenize(sentence)
             pointer = 0
             for clause in _clauses(sentence):
@@ -3738,6 +3777,8 @@ def _occurrences(normalised_text: str, raw: str = "",
                         pointer += 1
                     sentence_index = min(pointer, len(sentence_tokens) - 1)
                     pointer += 1
+                    if wanted is not None and token not in wanted:
+                        continue
                     found.append((token, clause, clause_index,
                                   sentence_tokens, sentence_index,
                                   is_question, raw, segment_labels))
@@ -3921,17 +3962,20 @@ def _verify_against_evidence(
     # was normalised unconditionally yet used only for the proper-name
     # check, ~21-23% of the confirm path on name-free answers
     # (2026-12-16 probe, 50 claims / 912k evidence chars).
-    # Index every whole numeric token occurrence once, with its clause:
-    # a token lookup is O(1), tokens stay whole ("10-12", "-5", "12%"),
-    # and keeping all occurrences lets the anchor check try each
-    # context, not just the first coincidence.
+    # Index the claimed numeric tokens' occurrences once, with their
+    # clause: a token lookup is O(1), tokens stay whole ("10-12",
+    # "-5", "12%"), and keeping all occurrences of a claimed token
+    # lets the anchor check try each context, not just the first
+    # coincidence. Unclaimed tokens were indexed and never read.
+    normalised_claims = [_normalise(claim) for claim in claims]
+    wanted = frozenset(
+        claim for claim in normalised_claims
+        if _NUMERIC_CLAIM.fullmatch(claim))
     token_positions: dict[str, list[tuple]] = {}
     for (raw, norm), intro in zip(normalised_lines, evidence_intro):
-        for occurrence in _occurrences(norm, raw, intro):
-            if not _WORD.match(occurrence[0]) \
-                    and not _is_exotic_token(occurrence[0]):
-                token_positions.setdefault(occurrence[0], []).append(
-                    occurrence)
+        for occurrence in _occurrences(norm, raw, intro, wanted):
+            token_positions.setdefault(occurrence[0], []).append(
+                occurrence)
     answer_occurrences = [
         occurrence
         for norm, intro in zip(answer_norm_lines, answer_intro)
@@ -3962,8 +4006,7 @@ def _verify_against_evidence(
     suffix_cache: dict[tuple, object] = {}
     snippets: list[str] = []
     occurrences = 0
-    for claim in claims:
-        normalised_claim = _normalise(claim)
+    for claim, normalised_claim in zip(claims, normalised_claims):
         if not _NUMERIC_CLAIM.fullmatch(normalised_claim):
             # "Не говорил «рост из малого»" does not support "говорил
             # «рост из малого»", and neither does another person's

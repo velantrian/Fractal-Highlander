@@ -18,6 +18,7 @@ import asyncio
 import math
 import re
 import statistics
+import sys
 import unicodedata
 import time
 import uuid
@@ -29,14 +30,66 @@ from datetime import datetime, timezone
 _SAFE_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
 
 
+def _real_isinstance(value, types) -> bool:
+    # Classify by real type only: isinstance() consults a hostile
+    # __class__ property (raising KeyboardInterrupt/SystemExit with a
+    # secret, or spoofing str/dict/list so unbound base reads crash).
+    return issubclass(type(value), types)
+
+
+def _class_claim_is_real(value) -> bool:
+    # Generic-stream arms must not attest rows invented by an object
+    # whose __class__ claim lies about its real type.
+    try:
+        return value.__class__ is type(value)
+    except BaseException:
+        return False
+
+
+def _base_len(value) -> int:
+    for base in (str, bytes, list, tuple, set, frozenset, dict):
+        if issubclass(type(value), base):
+            return base.__len__(value)
+    return len(value)
+
+
 def safe_type_name(value) -> str:
     try:
-        name = value.__name__ if isinstance(value, type) else type(value).__name__
-    except Exception:
+        name = value.__name__ if _real_isinstance(value, type) else type(value).__name__
+    except BaseException:
         return "object"
     if type(name) is not str or not _SAFE_TYPE_NAME.fullmatch(name):
         return "object"
     return name
+
+
+def safe_stderr_print(text) -> None:
+    # Mirror of core.text_utils.safe_stderr_print: standalone module
+    # (import must not pull core). Best-effort stderr line for error
+    # paths; a broken/hostile sys.stderr must not mask the real error
+    # or the intended exit code (2026-12-17 scripts probe 216/216).
+    # Only the real stored characters of a str are attested (a str
+    # subclass overriding __str__/__format__ forged a fake record
+    # carrying a secret), and the line is capped so a huge error
+    # cannot flood stderr (probed 2026-12-17: mirrors 6/9 holes,
+    # forged record + 5M chars passed through).
+    try:
+        if _real_isinstance(text, str):
+            if type(text) is not str:
+                text = str.__getitem__(text, slice(None))
+        else:
+            # str() of a non-str can itself return a str subclass
+            # overriding __str__/__len__ (probed 2026-12-17: forged
+            # record + lying-len flood, 8/36) -- rebuild plain too.
+            text = str(text)
+            if type(text) is not str:
+                text = str.__getitem__(text, slice(None))
+        if len(text) > 65536:
+            text = (text[:65536]
+                    + f"...[truncated {len(text) - 65536} chars]")
+        print(text, file=sys.stderr)
+    except BaseException:
+        pass
 
 MAX_ITERATIONS = 100
 ADD_TARGET_MS = 1000.0
@@ -114,7 +167,7 @@ def _clean_run_id(run_id) -> str:
 
 
 def _validate_iterations(iterations) -> int:
-    if isinstance(iterations, bool) or not isinstance(iterations, int):
+    if _real_isinstance(iterations, bool) or not _real_isinstance(iterations, int):
         raise TypeError("iterations must be an integer")
     if not 1 <= iterations <= MAX_ITERATIONS:
         raise ValueError(
@@ -126,10 +179,17 @@ def _validate_iterations(iterations) -> int:
 
 def summarize_times(times_ms, *, errors: int = 0) -> dict:
     """Summarise successful-operation timings; empty means no successes."""
-    if isinstance(times_ms,(str,bytes,dict)) or times_ms is None:
+    if _real_isinstance(times_ms, (str, bytes, dict)) or times_ms is None \
+            or not _class_claim_is_real(times_ms):
         raise TypeError("timings must be an iterable of numbers")
+    if _real_isinstance(times_ms, (list, tuple, set, frozenset)):
+        base = next(b for b in (list, tuple, set, frozenset)
+                    if issubclass(type(times_ms), b))
+        iterator = base.__iter__(times_ms)
+    else:
+        iterator = iter(times_ms)
     times = []
-    for value in times_ms:
+    for value in iterator:
         if len(times) >= 10000:
             raise ValueError("too many timings")
         if type(value) not in (int, float):
@@ -178,33 +238,34 @@ def _result_is_empty(result) -> bool:
     """
     if result is None or result is False:
         return True
-    if isinstance(result, (str, bytes, list, tuple, set, frozenset)):
-        return len(result) == 0
-    if isinstance(result, dict):
-        if not result:
+    if _real_isinstance(result, (str, bytes, list, tuple, set, frozenset)):
+        return _base_len(result) == 0
+    if _real_isinstance(result, dict):
+        if dict.__len__(result) == 0:
             return True
-        if result.get("error") or result.get("errors"):
+        if dict.get(result, "error") or dict.get(result, "errors"):
             return True
-        if result.get("success") is False or result.get("ok") is False:
+        if dict.get(result, "success") is False or dict.get(result, "ok") is False:
             return True
         # A wrapper dict whose collections are all empty found nothing.
-        collections = [v for v in result.values()
-                       if isinstance(v, (list, tuple, set, frozenset))]
-        return bool(collections) and all(len(v) == 0 for v in collections) \
-            and not any(not isinstance(v, (list, tuple, set, frozenset, dict))
-                        and v for v in result.values())
+        stored = list(dict.values(result))
+        collections = [v for v in stored
+                       if _real_isinstance(v, (list, tuple, set, frozenset))]
+        return bool(collections) and all(_base_len(v) == 0 for v in collections) \
+            and not any(not _real_isinstance(v, (list, tuple, set, frozenset, dict))
+                        and v for v in stored)
     # SearchResult-shaped objects: every known collection empty = no hits.
     collections = []
     for name in ("episodes", "entities", "edges", "communities",
                  "results", "items"):
         try:
             collections.append(getattr(result, name, None))
-        except Exception:  # hostile property: no evidence either way
+        except BaseException:  # hostile property: no evidence either way
             collections.append(None)
     present = [v for v in collections
-               if isinstance(v, (list, tuple, set, frozenset))]
+               if _real_isinstance(v, (list, tuple, set, frozenset))]
     if present:
-        return all(len(v) == 0 for v in present)
+        return all(_base_len(v) == 0 for v in present)
     return False
 
 
@@ -228,10 +289,10 @@ async def _bounded_await(awaitable, timeout_s: float):
     self-cancel are errors, not budget expiry / caller cancellation.
     """
     seconds = _validate_timeout(timeout_s)
-    if isinstance(awaitable, asyncio.Future) and type(awaitable) not in (
+    if _real_isinstance(awaitable, asyncio.Future) and type(awaitable) not in (
             asyncio.Future, asyncio.Task):
         try:
-            if isinstance(awaitable, asyncio.Task):
+            if _real_isinstance(awaitable, asyncio.Task):
                 asyncio.Task.cancel(awaitable)
             else:
                 asyncio.Future.cancel(awaitable)
@@ -423,8 +484,8 @@ def _stat_inconsistencies(stats) -> list[str]:
             problems.append("count=1 but timing stats differ")
     errors = stats.get("errors", 0)
     error_types = stats.get("error_types")
-    if isinstance(error_types, (list, tuple)):
-        if errors == 0 and len(error_types) > 0:
+    if _real_isinstance(error_types, (list, tuple)):
+        if errors == 0 and _base_len(error_types) > 0:
             problems.append("errors=0 but error_types are present")
     empty = stats.get("empty_results")
     if empty is not None and (type(empty) is not int or not 0 <= empty <= errors):
@@ -433,7 +494,7 @@ def _stat_inconsistencies(stats) -> list[str]:
 
 
 def _section(title: str, stats, target_ms: float) -> str:
-    if not isinstance(stats, dict) or "count" not in stats or "avg_ms" not in stats:
+    if not _real_isinstance(stats, dict) or "count" not in stats or "avg_ms" not in stats:
         raise ValueError(f"results[{title!r}] is malformed")
     avg = stats["avg_ms"]
     _fmt(avg)  # forged avg_ms (str/nan/bool) must not crash or fake a verdict
@@ -458,10 +519,11 @@ def _section(title: str, stats, target_ms: float) -> str:
     error_line = ""
     if errors:
         raw_types = stats.get("error_types") or ["unknown"]
-        if not isinstance(raw_types, (list, tuple)):
+        if not _real_isinstance(raw_types, (list, tuple)):
             raise ValueError(f"results[{title!r}] error_types is malformed")
+        base = list if _real_isinstance(raw_types, list) else tuple
         types = ", ".join(
-            t[:64] for t in raw_types[:10]
+            t[:64] for t in base.__getitem__(raw_types, slice(10))
             if type(t) is str and _has_visible_base(t) and not _is_dirty_label(t)
         ) or "unknown"
         error_line = f"\n      Errors:       {errors} ({types}) — excluded from timings"
@@ -482,7 +544,7 @@ def _section(title: str, stats, target_ms: float) -> str:
 
 async def print_report(results):
     """Print performance report. Kept async for caller compatibility."""
-    if not isinstance(results, dict):
+    if not _real_isinstance(results, dict):
         raise TypeError("results must be a dict from benchmark_operations")
     add = _section("add_episode", results.get("add_episode"), ADD_TARGET_MS)
     search = _section("search", results.get("search"), SEARCH_TARGET_MS)
@@ -556,4 +618,21 @@ async def run_benchmark(iterations: int = 10):
 
 
 if __name__ == "__main__":
-    asyncio.run(run_benchmark())
+    try:
+        asyncio.run(run_benchmark())
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
