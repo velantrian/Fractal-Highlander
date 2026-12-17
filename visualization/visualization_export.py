@@ -3,6 +3,7 @@ import itertools
 import json
 import logging
 import os
+import sys
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -11,9 +12,38 @@ from core import get_graphiti_client
 from core.access_gate import _identity_key
 from core.driver_bounds import bounded_await
 from core.erasure_guard import visible_edge, visible_node
-from core.text_utils import is_mixed_script_identifier, MC_VIRAMA_GLYPHS, safe_type_name
+from core.text_utils import is_mixed_script_identifier, MC_VIRAMA_GLYPHS, safe_type_name, safe_stderr_print
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_log(level: str, *args, **kwargs) -> None:
+    # Logging must never mask the outcome it merely reports: a hostile
+    # or broken logger/handler raising KeyboardInterrupt/SystemExit/
+    # custom BaseException (2026-12-17 probe, 15/15 viz+project-map raw
+    # sites) escaped verbatim with its message -- crashing the export
+    # instead of returning the honest "No driver"/"node export
+    # failed"/"edge export failed" result. Same guard as
+    # core.embeddings/queries.dedupe_entities. The logger call itself
+    # is sync with no await point, so no genuine cancellation is
+    # swallowed here.
+    try:
+        getattr(logger, level)(*args, **kwargs)
+    except BaseException:  # noqa: BLE001 - log never masks outcome
+        pass
+
+
+def _real_isinstance(value, types) -> bool:
+    """isinstance without consulting a hostile __class__ property:
+    a raising __class__ leaked its secret verbatim (RuntimeError/
+    KeyboardInterrupt/SystemExit) through every gate below, and a
+    spoofed __class__ == dict crashed the unbound dict.get read with
+    a raw descriptor TypeError (probed 2026-12-17, 27/39). Classify
+    by real type only; honest subclasses still pass and are read via
+    the base class. os.PathLike keeps its __subclasshook__, so duck
+    __fspath__ classes still classify as before."""
+    return issubclass(type(value), types)
+
 
 PUBLIC_STATIC_DIR = (Path(__file__).resolve().parent.parent / "static").resolve()
 CANONICAL_PUBLIC_GRAPH_DATA = (PUBLIC_STATIC_DIR / "graph_data.json").resolve()
@@ -56,14 +86,14 @@ def validate_export_path(filename: str) -> Path:
     the authenticated visualization route. Exports outside ``static`` remain
     available for operator tooling and are not exposed by the web application.
     """
-    if isinstance(filename, str):
+    if _real_isinstance(filename, str):
         filename = _exact_str(filename)
         if filename is None:
             raise ValueError("filename must be a string path")
-    elif isinstance(filename, os.PathLike):
+    elif _real_isinstance(filename, os.PathLike):
         try:
             filename = os.fspath(filename)
-        except Exception:  # noqa: BLE001 - hostile __fspath__
+        except BaseException:  # noqa: BLE001 - hostile __fspath__ (sync, no await: forged KI/SystemExit must not leak its message)
             raise ValueError("filename must be a string path") from None
         filename = _exact_str(filename)
         if filename is None:
@@ -115,7 +145,7 @@ def _exact_str(value) -> str | None:
     """Exact str copy of a str (subclass methods are never invoked)."""
     if type(value) is str:
         return value
-    if isinstance(value, str):
+    if _real_isinstance(value, str):
         try:
             return str.__str__(value)
         except Exception:  # noqa: BLE001 - hostile subclass
@@ -241,12 +271,15 @@ def _record_get(rec, key):
     a victim uuid and a fake name, 2026-12-15); a real driver Record
     keeps its get(), and every value is exact-validated downstream.
     """
-    if isinstance(rec, dict):
+    if _real_isinstance(rec, dict):
         return dict.get(rec, key)
-    get = getattr(rec, "get", None)
-    if get is None:
+    try:
+        get = getattr(rec, "get", None)
+        if get is None:
+            return None
+        return get(key)
+    except BaseException:  # noqa: BLE001 - hostile get property/callable (sync; forged KI/SystemExit leaked verbatim, 2026-12-17)
         return None
-    return get(key)
 
 
 def _node_from_record(rec) -> tuple[str, dict] | None:
@@ -296,7 +329,7 @@ def _bounded_records(records, scan_cap: int):
         # query indistinguishable from "nothing stored" and let
         # export_to_file overwrite the last good graph with emptiness.
         return [], True
-    if isinstance(records, (str, bytes, dict)):
+    if _real_isinstance(records, (str, bytes, dict)):
         return [], True
     # A container/iterator raising mid-stream keeps the records already
     # read and reports malformed; it must not lose the whole export.
@@ -304,7 +337,7 @@ def _bounded_records(records, scan_cap: int):
     try:
         for rec in itertools.islice(iter(records), scan_cap):
             scanned.append(rec)
-    except Exception:  # noqa: BLE001 - hostile/broken driver iterable
+    except BaseException:  # noqa: BLE001 - hostile/broken driver iterable (sync scan, cap-bounded; forged KI/SystemExit leaked verbatim, 2026-12-17)
         return scanned, True
     return scanned, False
 
@@ -340,7 +373,7 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
         driver = None
     # Identity, not truthiness: a driver __bool__ must not crash export.
     if driver is None or driver is False:
-        logger.error("Graphiti driver not found for export")
+        _safe_log("error", "Graphiti driver not found for export")
         return {
             "nodes": [],
             "edges": [],
@@ -413,7 +446,7 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
             nodes_map[uuid_text] = node
 
     except Exception as e:  # noqa: BLE001
-        logger.error("Error exporting nodes: %s", safe_type_name(e))
+        _safe_log("error", "Error exporting nodes: %s", safe_type_name(e))
         error = "node export failed"
 
     selected_node_uuids = list(nodes_map)
@@ -511,7 +544,7 @@ async def export_graph_for_vis(graphiti, limit: int = 500):
                 skipped += 1
 
     except Exception as e:  # noqa: BLE001
-        logger.error("Error exporting edges: %s", safe_type_name(e))
+        _safe_log("error", "Error exporting edges: %s", safe_type_name(e))
         error = "edge export failed"
 
     nodes_data = list(nodes_map.values())
@@ -587,4 +620,21 @@ async def test_export():
 
 
 if __name__ == "__main__":
-    asyncio.run(test_export())
+    try:
+        asyncio.run(test_export())
+    except KeyboardInterrupt:
+        # Genuine Ctrl-C and a forged interrupt with a secret-bearing
+        # message both end here; the message is never printed.
+        safe_stderr_print("Interrupted")
+        raise SystemExit(130) from None
+    except SystemExit as exc:
+        # Numeric/None exit is intentional; a string/object code is
+        # printed by the interpreter verbatim -- a forged
+        # SystemExit(secret) must not leak through the guard.
+        if exc.code is None or type(exc.code) is int:
+            raise
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
+    except BaseException as exc:  # noqa: BLE001 - no traceback: may embed credentials
+        safe_stderr_print(f"Error: {safe_type_name(exc)}")
+        raise SystemExit(1) from None
