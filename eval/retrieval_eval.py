@@ -8,12 +8,23 @@ separate corpus/provider-backed evaluation.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Iterable
 
+from core.access_gate import _identity_key
 from core.graphrag_policy import RetrievalMode, apply_mode_weights, plan_retrieval
-from core.text_utils import fingerprint, is_mixed_script_identifier
+from core.text_utils import (
+    IDENTIFIER_COLON_LOOKALIKES,
+    IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES,
+    IDENTIFIER_SEPARATOR_LOOKALIKES,
+    MC_VIRAMA_GLYPHS,
+    fingerprint,
+    has_identifier_dot_lookalike,
+    is_mixed_script_identifier,
+)
 from core.types import SearchResult
 
 
@@ -24,10 +35,37 @@ MAX_CASES = 1000
 # a label. The Cf ranges mirror core/text_utils._FORMAT_RE, verified
 # exhaustively against unicodedata.category for this Python.
 _SUSPECT_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+# Invisible/blank glyphs the format/control gates miss: private-use (Co),
+# braille/Hangul blanks, object replacement, variation selectors, CGJ
+# U+034F and the 16 Mc viramas (central registry core.text_utils.MC_VIRAMA_GLYPHS) / musical stems (render as nothing after a
+# base letter; a visible Mc vowel sign such as U+093E stays legal). They
+# mint twin case_ids/queries ("case-1" vs "case-1\u2800",
+# "what\u034f themes") that duplicate detection and reports read as
+# distinct cases, inflating suite evidence.
+_INVISIBLE_RE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\ufe00-\ufe0f\uffa0\ufffc\U00013441\U00013442\U0001d159"
+    + "".join(re.escape(c) for c in sorted(MC_VIRAMA_GLYPHS))
+    + "\ue000-\uf8ff\U000e0100-\U000e01ef\U000f0000-\U000ffffd"
+    "\U00100000-\U0010fffd]"
+)
+_NONSPACE_ZS_RE = re.compile("[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]")
+# Separator twins (dash/dot/apostrophe/slash/colon/backslash/pipe
+# look-alikes, central registries) render as the honest ASCII
+# separator while comparing different: "case\u20101" beside "case-1"
+# passed duplicate detection as a second, distinct case. Honest
+# ASCII -._/:\\| stay legal.
+_SEPARATOR_TWINS = (
+    IDENTIFIER_SEPARATOR_LOOKALIKES
+    | IDENTIFIER_PATH_BRACKET_LOOKALIKES
+    | IDENTIFIER_COLON_LOOKALIKES
+    | IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES
+)
+_VISIBLE_BASE_RE = re.compile(r"[^\W_]", re.UNICODE)
 _FORMAT_RE = re.compile(
     "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2"
     "\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f"
     "\ufeff\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f"
+    "\u180b-\u180d\u180f\U00013440\U00013447-\U00013455\U00016fe4"
     "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001"
     "\U000e0020-\U000e007f]"
 )
@@ -51,7 +89,7 @@ def _plain_str(value, field, max_raw):
 
 
 def _has_bad_chars(text, *, allow_tab=False):
-    if _FORMAT_RE.search(text):
+    if _FORMAT_RE.search(text) or _INVISIBLE_RE.search(text):
         return True
     if not _SUSPECT_RE.search(text):
         return False
@@ -61,8 +99,24 @@ def _has_bad_chars(text, *, allow_tab=False):
 
 
 def _clean_label(value, field, cap=200):
-    cleaned = _plain_str(value, field, cap + 64).strip()
-    if not cleaned or len(cleaned) > cap or _has_bad_chars(cleaned):
+    # NFC first: an NFD spelling is the same label, not a twin case.
+    cleaned = unicodedata.normalize("NFC", _plain_str(value, field, cap + 64)).strip()
+    if (
+        not cleaned
+        or len(cleaned) > cap
+        # NFKC-compatibility twins (fullwidth/math-bold/circled/
+        # ligature/superscript/micro) render as the plain case_id yet
+        # pass duplicate detection as a second, distinct case.
+        or unicodedata.normalize("NFKC", cleaned) != cleaned
+        or _has_bad_chars(cleaned)
+        or _NONSPACE_ZS_RE.search(cleaned)
+        or not _VISIBLE_BASE_RE.search(cleaned)
+        # Cn (unassigned) / Co / enclosing marks render as nothing or an
+        # overlay; labels are short, so a category scan is cheap here.
+        or any(unicodedata.category(ch) in ("Cn", "Co", "Me") for ch in cleaned)
+        or any(ch in _SEPARATOR_TWINS for ch in cleaned)
+        or has_identifier_dot_lookalike(cleaned)
+    ):
         raise ValueError(f"{field} must be a clean non-empty label")
     return cleaned
 
@@ -101,8 +155,23 @@ class EvalCase:
             # would pass duplicate detection as a second, distinct case.
             raise ValueError("case_id must not mix confusable scripts")
         object.__setattr__(self, "case_id", case_id)
-        query = _plain_str(self.query, "query", 10000)
-        if not query.strip() or _has_bad_chars(query, allow_tab=True):
+        # NFC + plain-space folding: NBSP/NFD spellings are the same query
+        # in reports as fingerprint() already treats them in signatures.
+        query = _NONSPACE_ZS_RE.sub(
+            " ", unicodedata.normalize("NFC", _plain_str(self.query, "query", 10000))
+        )
+        if (
+            not query.strip()
+            or _has_bad_chars(query, allow_tab=True)
+            # Cn (unassigned) glyphs render as nothing: the same query
+            # +/- U+0378/U+2065/U+FFF0 was attested as two distinct
+            # measurements. Distinct-char scan, so a long query costs
+            # its alphabet, not its length (as in _clean_label's Cn gate).
+            or any(unicodedata.category(ch) == "Cn" for ch in set(query))
+            # Invisible/combining-only query measures nothing yet would be
+            # attested with a routing verdict.
+            or not _VISIBLE_BASE_RE.search(query)
+        ):
             # Newlines/control/line-separators in a query forge extra lines
             # in any log or report that embeds the row verbatim.
             raise ValueError("query must be a non-empty single-line string up to 10000 chars")
@@ -196,8 +265,16 @@ def _revalidated(case) -> EvalCase:
     """
     if not isinstance(case, EvalCase):
         raise ValueError("case must be an EvalCase")
-    fields = object.__getattribute__(case, "__dict__")
-    if not isinstance(fields, dict):
+    # Read the real instance dict through EvalCase's own getset
+    # descriptor: object.__getattribute__(case, "__dict__") invokes a
+    # subclass @property __dict__, which attested an invented case
+    # from an object.__new__ shell (case_id="forged", shape 1.0) and
+    # leaked its raw RuntimeError when the property raised.
+    try:
+        fields = EvalCase.__dict__["__dict__"].__get__(case, EvalCase)
+    except Exception:
+        raise ValueError("case must be an EvalCase") from None
+    if type(fields) is not dict:
         raise ValueError("case must be an EvalCase")
     try:
         return EvalCase(
@@ -209,6 +286,12 @@ def _revalidated(case) -> EvalCase:
         )
     except KeyError:
         raise ValueError("case is missing required fields") from None
+    except ValueError:
+        raise
+    except Exception:
+        # A stored field whose hooks raise must not leak its raw error
+        # into the evaluation report path.
+        raise ValueError("case fields could not be revalidated") from None
 
 
 def evaluate_case(case: EvalCase, requested_mode: str = "auto") -> dict:
@@ -278,19 +361,57 @@ def evaluate_suite(cases: Iterable[EvalCase] = CASES) -> dict:
         # URIs) into the evaluation report path.
         raise ValueError("cases iterable failed while reading") from None
     validated = [_revalidated(case) for case in case_list]
-    ids = [case.case_id.casefold() for case in validated]
+    ids = [_identity_key(case.case_id) for case in validated]
     if len(set(ids)) != len(ids):
         # Repeating one case is not more evidence; it would inflate accuracy.
-        # Case variants ("CASE-1" vs "case-1") are the same identifier.
+        # Case variants ("CASE-1" vs "case-1") are the same identifier, and
+        # so are visual twins ("case-1"/"case-l", "case-0"/"case-o",
+        # Latin "ace" beside Cyrillic "асе"): the mixed-script check on a
+        # single id cannot see a pure-script homoglyph beside its twin
+        # (probed 2026-12-17). Central identity key, no local copy.
         raise ValueError("duplicate case_id in suite")
+    def query_fingerprint(case):
+        # Mn/Me fold: "connected\u0301" / "connected\u20dd" route
+        # identically to "connected" (the policy drops Me outright),
+        # so fingerprinting the raw query let one measurement pose as
+        # two cases. Composable accents already NFC-folded into base
+        # letters at construction ("Why\u0301" -> "Whý"), so NFD first
+        # to expose them again before folding. ASCII queries cannot
+        # carry Mn/Me, skip the scan.
+        return fingerprint(
+            case.query
+            if case.query.isascii()
+            else "".join(
+                ch
+                for ch in unicodedata.normalize("NFD", case.query)
+                if unicodedata.category(ch) not in ("Mn", "Me")
+            )
+        )
+
+    query_fingerprints = [query_fingerprint(case) for case in validated]
+    modes_by_query = {}
+    for fp, case in zip(query_fingerprints, validated):
+        previous = modes_by_query.setdefault(fp, case.expected_mode)
+        if previous is not case.expected_mode:
+            # The same query expecting LOCAL in one case and GLOBAL in
+            # another is a contradiction in the suite, not two cases:
+            # counting both inflates the denominator and guarantees one
+            # fake "failure" (or lets a suite pad its size with
+            # self-contradicting rows). Refuse so the conflict is fixed,
+            # not averaged over. (Same query + same mode measuring a
+            # different collection shape stays a distinct measurement;
+            # an exact repeat is refused by the signature check below.)
+            raise ValueError(
+                "duplicate query in suite with conflicting expected_mode"
+            )
     signatures = [
         (
-            fingerprint(case.query),
+            query_fingerprints[index],
             case.expected_mode,
             tuple(sorted(case.required_collections)),
             tuple(sorted(case.forbidden_collections)),
         )
-        for case in validated
+        for index, case in enumerate(validated)
     ]
     if len(set(signatures)) != len(signatures):
         # The same measurement under a fresh id (even re-cased/re-spaced)
@@ -314,7 +435,9 @@ def evaluate_suite(cases: Iterable[EvalCase] = CASES) -> dict:
             "measures_answer_quality": False,
             "measures_truth": False,
             "measures_live_db_latency": False,
-            "measures_policy_routing": True,
-            "measures_context_shape": True,
+            # An empty suite measured nothing: claiming routing/shape
+            # measurement at case_count=0 attested evidence never read.
+            "measures_policy_routing": count > 0,
+            "measures_context_shape": count > 0,
         },
     }

@@ -4,18 +4,33 @@ A plan is only READY when its sources are real: a stored string or dict in
 the source field is corrupt lineage, not a list of one-letter sources, and
 non-string entries are never coerced into ids that never existed. Applying
 a plan re-derives the provenance id from its kind, sources, activity, agent
-and payload digest, so a hand-assembled "READY" plan cannot stamp forged
-provenance onto an episode, and the write itself is conditional on the
-episode still having no provenance.
+and payload digest and verifies the process-local signature minted when
+the plan was derived from a scanned record, so a hand-assembled "READY"
+plan cannot stamp forged provenance onto an episode (re-derivation alone
+only checks the plan's arithmetic, and provenance_id() is public), and the
+write itself is conditional on the episode still having no provenance.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
+import secrets
 import unicodedata
 
+from core.driver_bounds import bounded_await
 from core.provenance import build_provenance_record, provenance_id
 from core.provenance_persistence import persist_provenance_metadata
-from core.text_utils import is_mixed_script_identifier
+from core.text_utils import (
+    MC_VIRAMA_GLYPHS,
+    safe_type_name,
+    FORMAT_MN_GLYPHS,
+    IDENTIFIER_COLON_LOOKALIKES,
+    IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    MODEL_SEPARATOR_BOX_LOOKALIKES,
+    is_mixed_script_identifier,
+)
 
 # A scan that silently truncates would report a partial migration as the
 # whole picture; exceeding the bound fails closed instead.
@@ -28,10 +43,54 @@ MAX_RAW_LABEL_CHARS = 4_096
 MAX_CONTENT_CHARS = 1_000_000
 
 # kind -> (source field in the legacy record, activity, agent)
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc"
+    # Egyptian full/half blank + null notehead (2026-12-16 probe).
+    "\U00013441\U00013442\U0001d159"
+)
+# Mc-class viramas (plus musical combining stems) render as nothing after
+# a base letter, so "ep-1"+U+A9C0 minted an invisible twin uuid/source and
+# a twin existing provenance_id was falsely reported ALREADY_MIGRATED.
+# Visible Mc vowel signs (e.g. Devanagari) stay legitimate.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+# A hung driver must not hang the migration gate forever.
+_DRIVER_TIMEOUT_SECONDS = 180.0
+
 _KINDS = {
     "chat_summary": ("summarized_turns", "chat_summary_synthesis", "fractal:summary"),
     "l3_profile": ("derived_source_ids", "l3_semantic_synthesis", "fractal:l3"),
 }
+
+# Process-local plan signing key (2026-12-16 probe): a hand-assembled
+# READY plan with ghost sources and a digest of content the episode
+# never had re-derived cleanly through the public provenance_id() and
+# stamped forged lineage. Only plans minted here from a scanned record
+# carry a signature apply_ready_plan accepts; a plan tampered with
+# between scan and apply, or carried into another process, fails closed
+# and must be re-scanned.
+_PLAN_SIGNING_KEY = secrets.token_bytes(32)
+
+
+def _plan_signature(uuid, kind, source_ids, activity, agent,
+                    payload_digest, recorded_id) -> str:
+    material = "\x1f".join(
+        [uuid, kind, activity, agent, payload_digest, recorded_id,
+         *source_ids]
+    )
+    return hmac.new(
+        _PLAN_SIGNING_KEY, material.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def _has_visible_base(text: str) -> bool:
+    # Blank glyphs carry L/So categories (U+3164 Lo, U+2800 So) yet render
+    # as nothing, so they never count as the readable base.
+    return any(
+        unicodedata.category(ch)[0] in "LN"
+        or unicodedata.category(ch) == "So"
+        for ch in text
+        if ch not in _BLANK_GLYPHS and ch not in _MC_VIRAMAS
+    )
 
 
 def _clean_label(value, *, identifier: bool = False) -> str | None:
@@ -43,13 +102,34 @@ def _clean_label(value, *, identifier: bool = False) -> str | None:
     cleaned = str.strip(value)
     if not cleaned or len(cleaned) > 512:
         return None
-    # Cc/Cf/Cs, matching the persistence layer: a bidi/zero-width uuid
-    # planned READY here used to crash at apply time, and bidi existing
-    # provenance was falsely reported ALREADY_MIGRATED.
-    if any(unicodedata.category(ch) in {"Cc", "Cf", "Cs"} for ch in cleaned):
+    # Cc/Cf/Cs plus Co/Cn and blank glyphs: a private-use/noncharacter/
+    # braille-blank/Hangul-filler/object-replacement suffix minted an
+    # invisible twin uuid/source, and an invisible-only existing
+    # provenance_id was falsely reported ALREADY_MIGRATED.
+    if any(
+        unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Co", "Cn"}
+        or ch in _BLANK_GLYPHS
+        or ch in FORMAT_MN_GLYPHS
+        or ch in _MC_VIRAMAS
+        for ch in cleaned
+    ):
         return None
     if identifier:
         if any(ch.isspace() for ch in cleaned):
+            return None
+        # Path/bracket/box/colon twins: "ep<U+2044>1" planned READY and
+        # "p<U+2236>1" as existing provenance_id read ALREADY_MIGRATED,
+        # while provenance.py refuses the same glyphs in source ids --
+        # a twin uuid/provenance is never the stored episode it renders
+        # as. ASCII / \ [] mint the same partition escape. Honest
+        # chat:0123 / a|b / (owner) stay legal.
+        if any(
+            ch in "/\\[]"
+            or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+            or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
+            or ch in IDENTIFIER_COLON_LOOKALIKES
+            for ch in cleaned
+        ):
             return None
         # A decomposed/compatibility form is a twin of its NFKC form;
         # canonicalising would point the plan at a different stored key
@@ -57,6 +137,11 @@ def _clean_label(value, *, identifier: bool = False) -> str | None:
         if unicodedata.normalize("NFKC", cleaned) != cleaned:
             return None
         if is_mixed_script_identifier(cleaned):
+            return None
+        # An identifier needs a visible letter/number/So base;
+        # punctuation/combining/math-symbol-only text ("...", "$", "+")
+        # attests nothing readable.
+        if not _has_visible_base(cleaned):
             return None
     return cleaned
 
@@ -132,11 +217,22 @@ def plan_legacy_artifact(record: dict) -> dict:
         content = ""
     if type(content) is not str or len(content) > MAX_CONTENT_CHARS:
         return _plan(uuid, kind, "BLOCKED_INVALID_RECORD")
+    if content and not _has_visible_base(content):
+        # Non-empty but uninspectable payload (punctuation/combining/blank
+        # glyphs only) would mint READY with a digest attesting content no
+        # reader can see. Empty stays a real, honestly-empty payload.
+        return _plan(uuid, kind, "BLOCKED_INVALID_RECORD")
 
     source_field, activity, agent = _KINDS[kind]
     source_ids, error = _source_ids(dict.get(record, source_field))
     if error:
         return _plan(uuid, kind, error)
+    if uuid in source_ids:
+        # Self-derivation is a loop, not lineage: the episode cannot be
+        # its own source (padding is already stripped on both sides, so
+        # " ep-1 " cannot disguise it). derived_graph refuses the same
+        # self-loop; stamping it here would attest a cycle as provenance.
+        return _plan(uuid, kind, "BLOCKED_INVALID_SOURCE_IDS")
     try:
         provenance = build_provenance_record(
             kind=kind, source_ids=source_ids,
@@ -144,11 +240,26 @@ def plan_legacy_artifact(record: dict) -> dict:
         )
     except (TypeError, ValueError):
         return _plan(uuid, kind, "BLOCKED_INVALID_SOURCE_IDS")
-    return _plan(uuid, kind, "READY", source_ids=source_ids, provenance=provenance)
+    return _plan(
+        uuid, kind, "READY", source_ids=source_ids, provenance=provenance,
+        plan_signature=_plan_signature(
+            uuid, kind, source_ids, activity, agent,
+            provenance["payload_sha256"], provenance["provenance_id"],
+        ),
+    )
 
 
 async def scan_legacy_derived(graphiti) -> list[dict]:
-    result = await graphiti.driver.execute_query(
+    try:
+        # bounded_await, not wait_for (2026-12-16 probe): a driver
+        # swallowing CancelledError and returning after the budget
+        # attested its forged/late scan as a READY migration plan, and
+        # a driver-raised TimeoutError leaked its raw message while
+        # masquerading as budget expiry. The abandoned call is
+        # discarded, never attested; only a real budget expiry raises
+        # TimeoutError here.
+        result = await bounded_await(
+            graphiti.driver.execute_query(
         """
         MATCH (e:Episodic)
         WHERE e.episode_kind IN ['chat_summary','l3_profile']
@@ -158,10 +269,19 @@ async def scan_legacy_derived(graphiti) -> list[dict]:
                e.summarized_turns AS summarized_turns,
                e.derived_source_ids AS derived_source_ids,
                e.provenance_id AS provenance_id
-        ORDER BY coalesce(e.created_at,e.valid_at) ASC
+        ORDER BY coalesce(e.created_at,e.valid_at) ASC, e.uuid ASC
         """
-    )
-    records = getattr(result, "records", None)
+            ),
+            timeout=_DRIVER_TIMEOUT_SECONDS,
+        )
+        records = getattr(result, "records", None)
+    except (asyncio.CancelledError, TimeoutError):
+        raise
+    except Exception as exc:
+        # Raw driver text can carry bolt URIs/secrets; type only.
+        raise RuntimeError(
+            f"provenance scan driver failed: {safe_type_name(exc)}"
+        ) from None
     if type(records) not in (list, tuple):
         raise ValueError("driver returned malformed records for provenance scan")
     if len(records) > MAX_SCAN_RECORDS:
@@ -173,7 +293,7 @@ async def scan_legacy_derived(graphiti) -> list[dict]:
     for record in iterator:
         try:
             plans.append(plan_legacy_artifact(dict(record)))
-        except (TypeError, ValueError):
+        except Exception:
             # One corrupt row must not kill the whole scan, and must not
             # vanish silently either: it stays visible as blocked.
             plans.append(_plan("", "", "BLOCKED_INVALID_RECORD"))
@@ -200,6 +320,11 @@ async def apply_ready_plan(graphiti, plan: dict) -> dict:
     source_ids, error = _source_ids(dict.get(plan, "source_ids"))
     if error or source_ids is None:
         raise ValueError("READY plan source_ids are missing or invalid")
+    if uuid in source_ids:
+        # A hand-assembled READY plan re-derives cleanly even for a
+        # self-loop, so refuse it here before any write: an episode
+        # must not list itself as a source.
+        raise ValueError("READY plan must not list itself as a source")
 
     provenance = dict.get(plan, "provenance")
     if type(provenance) is not dict:
@@ -229,15 +354,45 @@ async def apply_ready_plan(graphiti, plan: dict) -> dict:
     recorded_id = dict.get(provenance, "provenance_id")
     if type(recorded_id) is not str or recorded_id != expected_id:
         raise ValueError("READY plan provenance_id does not match its derivation")
+    # Re-derivation only proves the plan's arithmetic (provenance_id is
+    # public): require the signature minted when this plan was derived
+    # from a scanned record in this process, so ghost sources/digests
+    # assembled by hand are refused before any write.
+    signature = dict.get(plan, "plan_signature")
+    expected_signature = _plan_signature(
+        uuid, kind, source_ids, activity, agent, payload_digest, recorded_id
+    )
+    if type(signature) is not str or not hmac.compare_digest(
+        signature, expected_signature
+    ):
+        raise ValueError(
+            "READY plan signature is missing or invalid; re-scan before applying"
+        )
 
-    outcome = await persist_provenance_metadata(graphiti, uuid, {
+    try:
+        # bounded_await, not wait_for (2026-12-16 probe, same class as
+        # the scan above): a cancellation-swallowing write path must
+        # not attest APPLIED after the budget. A timeout here means
+        # the write outcome is unknown, not "did not happen" -- the
+        # conditional only_if_absent write makes a re-scan/re-apply
+        # reconcile honestly (ALREADY_MIGRATED) instead of overwriting.
+        outcome = await bounded_await(
+            persist_provenance_metadata(graphiti, uuid, {
         "provenance_id": expected_id,
         "provenance_activity": activity,
         "provenance_agent": agent,
         "payload_sha256": payload_digest,
         "derived_source_ids": source_ids,
         "authoritative_fact": False,
-    }, only_if_absent="provenance_id")
+            }, only_if_absent="provenance_id"),
+            timeout=_DRIVER_TIMEOUT_SECONDS,
+        )
+    except (asyncio.CancelledError, TimeoutError, ValueError, LookupError):
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"provenance write driver failed: {safe_type_name(exc)}"
+        ) from None
     outcome_status = dict.get(outcome, "status") if type(outcome) is dict else None
     if type(outcome_status) is not str or outcome_status not in {
         "updated", "already_present",

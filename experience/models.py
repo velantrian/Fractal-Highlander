@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import copy as _copy
+import math
 import unicodedata
+from itertools import islice
+from zoneinfo import ZoneInfo
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
@@ -8,7 +12,13 @@ from pydantic import (
     BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator,
 )
 
-from core.text_utils import is_mixed_script_identifier
+from core.access_gate import _identity_key
+from core.text_utils import (
+    IDENTIFIER_SEPARATOR_LOOKALIKES,
+    is_mixed_script_identifier,
+    MC_VIRAMA_GLYPHS,
+    MODEL_SEPARATOR_BOX_LOOKALIKES,
+)
 
 from .redaction import redact_value
 
@@ -56,12 +66,67 @@ def _plain_str(value: str, field: str, max_raw: int) -> str:
     return str.__getitem__(value, slice(None))
 
 
-_INVISIBLE = ("Cc", "Cf", "Cs", "Zl", "Zp")
+_INVISIBLE = ("Cc", "Cf", "Cs", "Zl", "Zp", "Cn", "Co")
+# Blank glyphs render as nothing but are not Cf: braille blank, Hangul
+# fillers, object replacement etc. minted invisible identifier twins
+# ("shell" vs "shell\u2800") beside the honest spelling.
+# Egyptian full/half blank (U+13441/U+13442, Lo) and musical null
+# notehead (U+1D159, So) included: a blank alone attested a tool/project.
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc"
+    "\U00013441\U00013442\U0001d159"
+)
+# Invisible format-Mn (same set as core/types): Mongolian FVS, Egyptian
+# mirror/damaged modifiers, Khitan filler. Category Mn, so the Cc/Cf
+# refusal missed them; twins were refused only incidentally by the
+# mixed-script check, which is a heuristic, not this guarantee.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+# Mc viramas render as nothing after a base letter, so "owner" + U+A9C0
+# minted an invisible twin identifier/name past the blank-glyph refusal
+# (same nine read_receipts/authorship already refuse; visible Mc vowel
+# signs such as Devanagari stay legitimate).
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
 
 
-def _refuse_invisible(value: str, field: str) -> str:
-    if any(unicodedata.category(ch) in _INVISIBLE for ch in value):
-        raise ValueError(f"{field} must not contain control or invisible characters")
+def _has_visible_base(value: str) -> bool:
+    return any(
+        ch not in _BLANK_GLYPHS
+        and (
+            unicodedata.category(ch)[0] in "LN"
+            or unicodedata.category(ch) == "So"
+        )
+        for ch in value
+    )
+
+
+def _refuse_invisible(value: str, field: str, *, identifier: bool = False) -> str:
+    previous = ""
+    for ch in value:
+        category = unicodedata.category(ch)
+        if (
+            category in _INVISIBLE or category == "Me"
+            or ch in _BLANK_GLYPHS or ch in _MC_VIRAMAS or ch in _FORMAT_MN
+            # Variation selector after a letter/digit is an invisible
+            # twin suffix; after a symbol it is emoji presentation.
+            or (
+                ("\ufe00" <= ch <= "\ufe0f" or "\U000e0100" <= ch <= "\U000e01ef")
+                and previous
+                and unicodedata.category(previous)[0] in "LN"
+            )
+        ):
+            raise ValueError(f"{field} must not contain control or invisible characters")
+        # Internal non-ASCII space (NBSP/ideographic) is an invisible twin
+        # separator in an identifier; in names/paths it can be typography.
+        if identifier and category == "Zs" and ch != " ":
+            raise ValueError(f"{field} must not contain control or invisible characters")
+        previous = ch
+    # L/N/So only: bare "$"/"€"/"+" (Sc/Sm) attested a phantom
+    # run/tool identity no reader can name ("$100"/"☀" kept).
+    if identifier and value and not _has_visible_base(value):
+        raise ValueError(f"{field} must contain a visible character")
     return value
 
 
@@ -85,6 +150,109 @@ def _bounded_list(value: Any, field: str, max_scan: int) -> Any:
     return value
 
 
+def _bounded_iterable(value: Any, field: str, max_scan: int) -> Any:
+    """Bounded snapshot for list fields fed by a generator/set.
+
+    _bounded_list alone let a generator through to pydantic, which
+    consumed it whole (200k items in probe; endless hung validation)
+    before the field cap was ever checked.
+    """
+    if isinstance(value, (list, tuple)):
+        return _bounded_list(value, field, max_scan)
+    if isinstance(value, (str, bytes, dict)) or value is None:
+        return value
+    try:
+        iterator = iter(value)
+    except TypeError:
+        return value
+    items = list(islice(iterator, max_scan + 1))
+    if len(items) > max_scan:
+        raise ValueError(f"{field} has too many items")
+    return items
+
+
+class _FrozenDict(dict):
+    """Dict that refuses mutation: a validated payload stays validated.
+
+    Nested mutation used to bypass every model guarantee after
+    construction (req.stack["api_key"] = secret re-entered the redacted
+    payload; args grew past their caps). Reads, equality, JSON encoding
+    and dict.items() behave as a plain dict; writes raise TypeError.
+    """
+
+    def _refuse(self, *args, **kwargs):
+        raise TypeError("validated experience payload is immutable")
+
+    __setitem__ = _refuse
+    __delitem__ = _refuse
+    __ior__ = _refuse
+    clear = _refuse
+    pop = _refuse
+    popitem = _refuse
+    setdefault = _refuse
+    update = _refuse
+
+    # Copying stays legitimate (writer/model_copy paths deepcopy):
+    # a copy is a new frozen container, never a mutable back door.
+    def __copy__(self):
+        return _FrozenDict(dict.items(self))
+
+    def __deepcopy__(self, memo):
+        copied = _FrozenDict()
+        memo[id(self)] = copied
+        dict.update(copied, _copy.deepcopy(dict(self), memo))
+        return copied
+
+    def __reduce__(self):
+        return (_FrozenDict, (dict(self),))
+
+
+class _FrozenList(list):
+    """List twin of _FrozenDict (tool_calls.append past max_length)."""
+
+    def _refuse(self, *args, **kwargs):
+        raise TypeError("validated experience payload is immutable")
+
+    __setitem__ = _refuse
+    __delitem__ = _refuse
+    __iadd__ = _refuse
+    __imul__ = _refuse
+    append = _refuse
+    clear = _refuse
+    extend = _refuse
+    insert = _refuse
+    pop = _refuse
+    remove = _refuse
+    reverse = _refuse
+    sort = _refuse
+
+    def __copy__(self):
+        return _FrozenList(list.__iter__(self))
+
+    def __deepcopy__(self, memo):
+        copied = _FrozenList()
+        memo[id(self)] = copied
+        list.extend(copied, _copy.deepcopy(list(self), memo))
+        return copied
+
+    def __reduce__(self):
+        return (_FrozenList, (list(self),))
+
+
+def _freeze(value: Any) -> Any:
+    """Deep-freeze plain containers; scalars and child models pass."""
+    if isinstance(value, dict):
+        return _FrozenDict(
+            (key, _freeze(item)) for key, item in dict.items(value))
+    if isinstance(value, list):
+        return _FrozenList(_freeze(item) for item in list.__iter__(value))
+    if isinstance(value, tuple):
+        return tuple(_freeze(item) for item in tuple.__iter__(value))
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze(item) for item in value)
+    return value
+
+
 def _plain_data(
     value: Any, field: str, *, max_nodes: int, max_depth: int,
     max_str: int, max_total_str: int, _depth: int = 0,
@@ -95,8 +263,13 @@ def _plain_data(
     Caller mutation after construction must not rewrite a validated
     request, a 200k-entry or 5000-deep args dict must not be accepted
     whole, and a hostile dict/list/str subclass must not forge content.
-    Cycles become "[CYCLE]" (the redaction layer's existing marker);
-    non-container objects pass through unchanged.
+    Cycles become "[CYCLE]" (the redaction layer's existing marker).
+    Anything that is not plain JSON-shaped data (str/number/bool/None,
+    dict/list/tuple/set) is refused: a Box()/bytearray passed through
+    as a live caller reference, mutated after validation, and crashed
+    model_dump_json with a raw PydanticSerializationError. Returned
+    containers are frozen so the validated copy cannot be mutated
+    back into an unvalidated (or secret-bearing, or over-cap) payload.
     """
     if _budget is None:
         _budget = [max_nodes, max_total_str]
@@ -109,8 +282,15 @@ def _plain_data(
         if _budget[1] < 0:
             raise ValueError(f"{field} text is too large")
         return plain
-    if isinstance(value, bool) or value is None or isinstance(value, float):
+    if isinstance(value, bool) or value is None:
         return value
+    if isinstance(value, float):
+        # NaN/inf attested here became invalid JSON tokens downstream
+        # (writer json.dumps); a float subclass must not forge either.
+        plain_float = float.__float__(value)
+        if not math.isfinite(plain_float):
+            raise ValueError(f"{field} number must be finite")
+        return plain_float
     if isinstance(value, int):
         if not -(10**100) < value < 10**100:
             raise ValueError(f"{field} integer is too large")
@@ -127,29 +307,43 @@ def _plain_data(
         if isinstance(value, dict):
             if dict.__len__(value) > max_nodes:
                 raise ValueError(f"{field} has too many entries")
-            return {
-                _plain_data(key, field, **kwargs):
-                    _plain_data(dict.__getitem__(value, key), field, **kwargs)
-                for key in dict.keys(value)
-            }
+            copied: dict = {}
+            for key in dict.keys(value):
+                plain_key = _plain_data(key, field, **kwargs)
+                if plain_key in copied:
+                    # A forged-eq key shadowed the honest key after the
+                    # plain rebuild; refuse instead of last-wins.
+                    raise ValueError(f"{field} has duplicate keys")
+                copied[plain_key] = _plain_data(
+                    dict.__getitem__(value, key), field, **kwargs)
+            return _FrozenDict(copied)
         if isinstance(value, (set, frozenset)):
-            if type(value) not in (set, frozenset):
-                return value
-            if len(value) > max_nodes:
+            # A set returned as-is stayed caller-mutable: adding an
+            # item after validation rewrote the validated request.
+            # frozenset keeps equality with the caller's set.
+            base = frozenset if isinstance(value, frozenset) else set
+            if base.__len__(value) > max_nodes:
                 raise ValueError(f"{field} has too many entries")
-            items = [_plain_data(item, field, **kwargs) for item in value]
-            return type(value)(items)
+            items = [_plain_data(item, field, **kwargs)
+                     for item in base.__iter__(value)]
+            return frozenset(items)
         items = _bounded_list(value, field, max_nodes)
         copied = [_plain_data(item, field, **kwargs) for item in items]
-        return tuple(copied) if isinstance(value, tuple) else copied
-    return value
+        return tuple(copied) if isinstance(value, tuple) else _FrozenList(copied)
+    raise ValueError(
+        f"{field} must contain only plain data "
+        "(str, number, bool, None, dict, list, tuple, set)")
 
 
 # Strict boundary shared by every experience model: a misspelled field is a
 # caller bug, not data to silently drop (statuz="failure" must not record a
 # success), and assignment after construction re-validates, so a validated
 # request cannot be mutated into status="hacked"/quality_score=nan.
-_STRICT = ConfigDict(extra="forbid", validate_assignment=True)
+# frozen=True: assignment re-validation alone still let a caller swap
+# in a whole new unredacted stack/tool_calls list after construction;
+# a validated request is a record, not a draft. Container fields are
+# additionally deep-frozen by after-validators below.
+_STRICT = ConfigDict(extra="forbid", validate_assignment=True, frozen=True)
 
 
 def _clean_identifier(value: Any, field: str) -> Any:
@@ -166,7 +360,14 @@ def _clean_identifier(value: Any, field: str) -> Any:
         # Zl/Zp refused like Cc/Cf/Cs (they forge log lines visually).
         value = _plain_str(value, field, 8192).strip()
         value = unicodedata.normalize("NFC", value)
-        _refuse_invisible(value, field)
+        _refuse_invisible(value, field, identifier=True)
+        # Separator twins (central registry): "velan\u2034x" beside
+        # honest "velan'''x" minted a parallel tool/run identity here
+        # while every registry-consuming guard refused it (probed
+        # 2026-12-16); NFC alone waves the whole prime family through.
+        if any(ch in IDENTIFIER_SEPARATOR_LOOKALIKES for ch in value):
+            raise ValueError(
+                f"{field} must not contain separator look-alikes")
         if is_mixed_script_identifier(value):
             raise ValueError(f"{field} must not mix Cyrillic and Latin letters")
     return value
@@ -182,6 +383,25 @@ def _clean_name(value: Any, field: str) -> Any:
     if isinstance(value, str):
         value = unicodedata.normalize("NFC", _plain_str(value, field, 16384))
         _refuse_invisible(value, field)
+        # Blank stays for writer accounting, but a non-blank name with
+        # no visible base ("...", combining-only) attests a phantom
+        # project/repo/file the reader cannot inspect.
+        if value.strip() and not _has_visible_base(value):
+            raise ValueError(f"{field} must contain a visible character")
+    return value
+
+
+def _clean_prose(value: Any, field: str) -> Any:
+    """Phantom prose refusal: goal/command/summary/message.
+
+    Blank stays (absent content), but "..." or combining-only text
+    attested a recorded goal/command/result nobody can inspect.
+    Raw stdout/stderr/stack text is not prose and stays verbatim.
+    """
+    if isinstance(value, str):
+        value = _plain_str(value, field, 262_144)
+        if value.strip() and not _has_visible_base(value):
+            raise ValueError(f"{field} must contain a visible character")
     return value
 
 
@@ -190,16 +410,48 @@ def _clean_optional_identifier(value: Any, field: str) -> Any:
     return value or None if isinstance(value, str) else value
 
 
+def _tag_identity_key(item: str) -> str:
+    """Visual-twin key for capability/permission tags only.
+
+    Central skeleton (core.access_gate._identity_key, the registry
+    retrieval/search_strategies/dedupe use) before and after NFKC, so
+    fullwidth/ligature spellings meet the honest tag; non-ASCII decimal
+    digits fold to their value and box/block separators onto the dash
+    (search_strategies mirror). Stored tags stay verbatim; the key only
+    refuses a second, differently-spelled twin in the same list, so
+    "she11" cannot attest beside "shell" as a separate capability and
+    "Shell"/"shell" cannot double-count one permission. S/5, Z/2, B/8
+    and rn/m stay distinct.
+    """
+    key = _identity_key(unicodedata.normalize("NFKC", _identity_key(item)))
+    return "".join(
+        str(unicodedata.decimal(ch))
+        if unicodedata.category(ch) == "Nd"
+        else "-" if ch in MODEL_SEPARATOR_BOX_LOOKALIKES
+        else ch
+        for ch in key)
+
+
 def _clean_tag_list(value: Any, field: str) -> Any:
+    value = _bounded_iterable(value, field, 1024)
     if isinstance(value, (list, tuple)):
         # Bounded index snapshot + set dedupe: 20k tags took 4.7s in the
         # old O(n^2) `not in cleaned` scan before the 64-item field cap
         # was ever checked; an endless list subclass hung forever.
         cleaned: list[str] = []
         seen: set[str] = set()
+        seen_keys: dict[str, str] = {}
         for item in _bounded_list(value, field, 1024):
             item = _clean_identifier(item, field)
             if isinstance(item, str) and item and item not in seen:
+                # Exact repeat dedupes above; a differently-spelled
+                # visual twin of an earlier tag is refused, not
+                # attested as a second capability/permission.
+                key = _tag_identity_key(item)
+                if key in seen_keys:
+                    raise ValueError(
+                        f"{field} must not contain visual-twin tags")
+                seen_keys[key] = item
                 seen.add(item)
                 cleaned.append(item)
         return cleaned
@@ -237,6 +489,25 @@ class ToolCallProvenance(BaseModel):
     def _tags_clean(cls, value, info):
         return _clean_tag_list(value, info.field_name)
 
+    @field_validator("capabilities", "permission_scope", mode="after")
+    @classmethod
+    def _tags_frozen(cls, value):
+        return _freeze(value)
+
+    @model_validator(mode="after")
+    def _complete_needs_key_fields(self):
+        # "complete" with every field None attested a fully recorded
+        # provenance that recorded nothing.
+        if self.provenance_state == "complete":
+            missing = [name for name in (
+                "canonical_tool_id", "tool_version", "tool_schema_digest")
+                if getattr(self, name) is None]
+            if missing:
+                raise ValueError(
+                    "complete tool provenance requires "
+                    + ", ".join(missing))
+        return self
+
 
 class ExperienceProvenance(BaseModel):
     model_config = _STRICT
@@ -265,6 +536,20 @@ class ExperienceProvenance(BaseModel):
     def _ids_clean(cls, value, info):
         return _clean_optional_identifier(value, info.field_name)
 
+    @model_validator(mode="after")
+    def _complete_needs_key_fields(self):
+        # "complete" with every field None attested a fully recorded
+        # provenance that recorded nothing; the key identity of the
+        # run (who ran what, where) must actually be present.
+        if self.provenance_state == "complete":
+            missing = [name for name in (
+                "provider", "model", "runtime_id", "environment_id")
+                if getattr(self, name) is None]
+            if missing:
+                raise ValueError(
+                    "complete provenance requires " + ", ".join(missing))
+        return self
+
 
 class ToolCallEvent(BaseModel):
     model_config = _STRICT
@@ -291,6 +576,11 @@ class ToolCallEvent(BaseModel):
     def _numbers_not_bool(cls, value, info):
         return _exact_int(value, info.field_name)
 
+    @field_validator("command", mode="before")
+    @classmethod
+    def _command_prose(cls, value):
+        return _clean_prose(value, "command")
+
     @field_validator("args", mode="before")
     @classmethod
     def _args_owned_bounded(cls, value):
@@ -298,6 +588,11 @@ class ToolCallEvent(BaseModel):
             return _plain_data(value, "args", max_nodes=10_000, max_depth=32,
                                max_str=100_000, max_total_str=1_000_000)
         return value
+
+    @field_validator("args", mode="after")
+    @classmethod
+    def _args_frozen(cls, value):
+        return _freeze(value)
 
 
 class TestRunEvent(BaseModel):
@@ -313,6 +608,11 @@ class TestRunEvent(BaseModel):
     def _duration_not_bool(cls, value):
         return _exact_int(value, "duration_ms")
 
+    @field_validator("command", "summary", mode="before")
+    @classmethod
+    def _prose_clean(cls, value, info):
+        return _clean_prose(value, info.field_name)
+
     @field_validator("framework", mode="before")
     @classmethod
     def _framework_clean(cls, value):
@@ -325,6 +625,15 @@ class TestRunEvent(BaseModel):
         if value is not None and type(value) is not bool:
             raise ValueError("passed must be a boolean")
         return value
+
+    @model_validator(mode="after")
+    def _verdict_needs_command(self):
+        # passed=True/False for an empty command attests a test run
+        # nobody can identify or reproduce.
+        if self.passed is not None and not self.command.strip():
+            raise ValueError(
+                "test run with a passed verdict requires a command")
+        return self
 
 
 class ErrorEvent(BaseModel):
@@ -349,6 +658,11 @@ class ErrorEvent(BaseModel):
     def _line_not_bool(cls, value):
         return _exact_int(value, "line")
 
+    @field_validator("message", mode="before")
+    @classmethod
+    def _message_prose(cls, value):
+        return _clean_prose(value, "message")
+
     @field_validator("file", mode="before")
     @classmethod
     def _file_clean(cls, value):
@@ -371,6 +685,11 @@ class ExperienceIngestRequest(BaseModel):
     affected_files: list[Annotated[str, StringConstraints(max_length=4096)]] = Field(
         default_factory=list, max_length=1000
     )
+
+    @field_validator("goal", mode="before")
+    @classmethod
+    def _goal_prose(cls, value):
+        return _clean_prose(value, "goal")
 
     @field_validator("run_id", mode="before")
     @classmethod
@@ -398,8 +717,8 @@ class ExperienceIngestRequest(BaseModel):
     @classmethod
     def _affected_files_clean(cls, value):
         # Bounded snapshot; blanks/duplicates kept for writer accounting.
-        return [_clean_name(item, "affected_files")
-                for item in _bounded_list(value, "affected_files", 2000)] \
+        value = _bounded_iterable(value, "affected_files", 2000)
+        return [_clean_name(item, "affected_files") for item in value] \
             if isinstance(value, (list, tuple)) else value
 
     @field_validator("stack", mode="before")
@@ -444,10 +763,18 @@ class ExperienceIngestRequest(BaseModel):
         # Endless/oversized child lists must refuse before pydantic
         # iterates them item by item.
         caps = {"tool_calls": 2000, "test_runs": 1000, "errors": 1000}
-        return _bounded_list(value, info.field_name, caps[info.field_name])
+        return _bounded_iterable(value, info.field_name, caps[info.field_name])
 
     @model_validator(mode="after")
     def _ended_not_before_started(self):
+        # A foreign tzinfo can lie in utcoffset() (inverting the order
+        # check) or raise raw errors out of validation; only the stdlib
+        # timezone/ZoneInfo implementations are trusted, as elsewhere.
+        for stamp in (self.started_at, self.ended_at):
+            if stamp is not None and stamp.tzinfo is not None and not isinstance(
+                stamp.tzinfo, (timezone, ZoneInfo)
+            ):
+                raise ValueError("timestamps must use a standard timezone")
         if self.started_at is not None and self.ended_at is not None:
             started = self.started_at
             ended = self.ended_at
@@ -455,8 +782,42 @@ class ExperienceIngestRequest(BaseModel):
                 started = started.replace(tzinfo=timezone.utc)
             if ended.tzinfo is None:
                 ended = ended.replace(tzinfo=timezone.utc)
-            if ended < started:
+            try:
+                out_of_order = ended < started
+            except Exception:
+                raise ValueError("timestamps are not comparable") from None
+            if out_of_order:
                 raise ValueError("ended_at must not be before started_at")
+        return self
+
+    @field_validator(
+        "stack", "affected_files", "tool_calls", "test_runs", "errors",
+        mode="after",
+    )
+    @classmethod
+    def _containers_frozen(cls, value):
+        # Pydantic hands back plain list/dict copies; freeze deep so
+        # post-validation mutation cannot re-enter a secret into the
+        # redacted stack or append past the child caps.
+        return _freeze(value)
+
+    @model_validator(mode="after")
+    def _success_must_not_contradict_children(self):
+        # status="success" beside a failed tool/test or recorded
+        # errors is a dishonest record retrieval later trusts as an
+        # observed success; recovered failures are "partial".
+        if self.status == "success":
+            if any(call.exit_code not in (None, 0)
+                   for call in self.tool_calls):
+                raise ValueError(
+                    "status success contradicts a tool call with "
+                    "non-zero exit_code")
+            if any(run.passed is False for run in self.test_runs):
+                raise ValueError(
+                    "status success contradicts a failed test run")
+            if self.errors or self.error_type is not None:
+                raise ValueError(
+                    "status success contradicts recorded errors")
         return self
 
     @model_validator(mode="after")
@@ -464,15 +825,45 @@ class ExperienceIngestRequest(BaseModel):
         # Per-field caps alone allowed 1000 tool calls x 100k stdout
         # (100M chars) in one request; the writer persists only a capped
         # prefix, so refuse absurd totals honestly instead of holding them.
-        total = len(self.goal or "")
+        # args/stack/affected_files count too: 200 calls x 90k of args
+        # text (18M, ceiling ~1B at 1000 calls) walked past this budget
+        # while stdout was counted (probed 2026-12-16). Numeric/bool
+        # args carry no text and stay free.
+        limit = 16_000_000
+
+        def text_len(value) -> int:
+            # Iterative with early exit: args is already node-bounded
+            # per call, but 1000 calls must not be walked whole once
+            # the budget is blown.
+            total = 0
+            pending = [value]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, str):
+                    total += str.__len__(item)
+                    if total > limit:
+                        return total
+                elif isinstance(item, dict):
+                    for key in dict.keys(item):
+                        pending.append(key)
+                        pending.append(dict.__getitem__(item, key))
+                elif isinstance(item, (list, tuple, set, frozenset)):
+                    pending.extend(item)
+            return total
+
+        total = len(self.goal or "") + text_len(self.stack) \
+            + sum(len(name) for name in self.affected_files)
         for call in self.tool_calls:
-            total += len(call.command or "") + len(call.stdout or "") \
-                + len(call.stderr or "")
+            total += len(call.tool) + len(call.command or "") \
+                + len(call.stdout or "") + len(call.stderr or "") \
+                + text_len(call.args)
+            if total > limit:
+                raise ValueError("experience payload text is too large")
         for run in self.test_runs:
             total += len(run.command) + len(run.summary or "")
         for error in self.errors:
             total += len(error.message or "") + len(error.stack or "")
-        if total > 16_000_000:
+        if total > limit:
             raise ValueError("experience payload text is too large")
         return self
 
@@ -509,8 +900,14 @@ class ExperienceResult(BaseModel):
         # with a raw RecursionError instead of a validation refusal.
         # Mutating the caller's dicts afterwards still cannot rewrite a
         # result that was already handed out.
+        value = _bounded_iterable(value, "items", 1000)
         if isinstance(value, (list, tuple)):
             items = _bounded_list(value, "items", 1000)
             return _plain_data(items, "items", max_nodes=200_000, max_depth=64,
                                max_str=1_000_000, max_total_str=16_000_000)
         return value
+
+    @field_validator("items", mode="after")
+    @classmethod
+    def _items_frozen(cls, value):
+        return _freeze(value)

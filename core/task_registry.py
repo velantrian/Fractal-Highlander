@@ -24,10 +24,27 @@ from collections import Counter
 from collections.abc import Coroutine
 from typing import Any
 
-from core.text_utils import is_mixed_script_identifier
+from core.text_utils import (
+    IDENTITY_RARE_GLYPH_SKELETON,
+    MC_VIRAMA_GLYPHS,
+    IDENTIFIER_COLON_LOOKALIKES,
+    IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES,
+    MODEL_SEPARATOR_BOX_LOOKALIKES,
+    is_mixed_script_identifier,
+)
 
 logger = logging.getLogger(__name__)
 _tasks: set[asyncio.Task[Any]] = set()
+# Overlapping drains on one loop share a claim pool: a task is counted
+# (finished or forced) by the first overlapping drain to report it and
+# by no other, so two concurrent shutdown paths cannot double-count
+# one task — or relabel another drain's forced cancel as its own
+# clean finish (2026-12-16 probe). Claims live exactly as long as at
+# least one drain on that loop is active; a later, non-overlapping
+# drain starts from a clean pool and recounts only what it observes.
+_active_drains: dict[asyncio.AbstractEventLoop, int] = {}
+_drain_claimed: set[asyncio.Task[Any]] = set()
 
 MAX_TASK_NAME_CHARS = 160
 CANCEL_GRACE_SECONDS = 5.0
@@ -54,6 +71,31 @@ def _validate_seconds(name: str, value: float) -> float:
     return float(value)
 
 
+# Glyphs that render blank but carry ordinary letter/symbol categories, so
+# a category check alone would let them mint invisible twin categories
+# ("verify" vs "verify<blank>") or an invisible-only category.
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180e\u2800\u303f"
+    "\u3164\uffa0\ufffc"
+    # Egyptian full/half blank + null notehead (2026-12-16 probe).
+    "\U00013441\U00013442\U0001d159"
+)
+# Categories with no trustworthy visible identity in a log label:
+# controls, format (bidi/zero-width), surrogates, line/paragraph and
+# space separators (NBSP/ideographic space are visual twins of " "),
+# unassigned, private-use (renders as whatever the font invents), and
+# non-spacing/enclosing marks (variation selectors, enclosing circles,
+# combining grapheme joiner: invisible twins of the base label; NFC
+# above already composed legitimate accents into their base letter).
+_INVISIBLE_CATEGORIES = frozenset(
+    ("Cc", "Cf", "Cs", "Zl", "Zp", "Zs", "Cn", "Co", "Mn", "Me")
+)
+# Mc-class viramas render as nothing on their own (unlike Mc vowel
+# signs, which are visible): "verify" + U+A9C0 minted a twin category
+# and a virama-only label attested a category no reader can name.
+_MC_VIRAMAS = MC_VIRAMA_GLYPHS  # central registry, core.text_utils
+
+
 def _clean_label(text: str) -> str:
     # Bounded plain copy first: a str subclass can override
     # __getitem__/__iter__ so the "bounded" slice returns megabytes or
@@ -62,13 +104,54 @@ def _clean_label(text: str) -> str:
     plain = str.__getitem__(text, slice(0, MAX_TASK_NAME_CHARS * 4))
     # NFC so a decomposed twin cannot mint a second visual category.
     plain = unicodedata.normalize("NFC", plain)
-    # Control/format/surrogate/line-separator chars (incl. bidi overrides
-    # and zero-width marks) become "_" so a name cannot forge or visually
-    # reorder log lines.
+    # Invisible/control chars become "_" so a name cannot forge or
+    # visually reorder log lines. The log delimiters "=", "," and
+    # whitespace do too: categories are logged as "name=count" pairs
+    # joined by ", ", so a raw "verify=999, admin" would forge counts
+    # for categories that never ran.
+    # NFKC-compatibility glyphs (circled/parenthesized/superscript/
+    # micro/fullwidth/math-bold/ligature) render as the plain category
+    # yet log as a second one; degrade to "_" like mixed-script
+    # spoofs, never fold into the category they imitate.
+    # Path/bracket/box look-alikes (central registries, same glyphs
+    # every identity surface refuses) minted categories rendering as
+    # "verify/admin" / "[verify]"; colon twins (U+2236 ratio, U+A789,
+    # U+02F8, U+0589) render as the category:id delimiter while the
+    # ASCII split in _category never fires, leaking the identifier
+    # suffix into the logged category. Degrade all to "_" like the
+    # log delimiters; honest "upload:job-1" keeps its ASCII colon.
     cleaned = "".join(
-        "_" if unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp") else char
+        "_"
+        if char in _BLANK_GLYPHS
+        or char in _MC_VIRAMAS
+        or char in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+        or char in IDENTIFIER_PIPE_BACKSLASH_LOOKALIKES
+        # Non-ASCII decimal digits render as ASCII digits ("owner١"
+        # beside "owner1") yet log as a second category; degrade
+        # like the pipe twins above (central registry, 2026-12-16).
+        or (ord(char) > 127 and unicodedata.category(char) == "Nd")
+        or char in MODEL_SEPARATOR_BOX_LOOKALIKES
+        or char in "/\\[]"
+        or char in IDENTIFIER_COLON_LOOKALIKES
+        or char in "=,"
+        or char.isspace()
+        or unicodedata.category(char) in _INVISIBLE_CATEGORIES
+        or unicodedata.normalize("NFKC", char) != char
+        else char
         for char in plain
     )[:MAX_TASK_NAME_CHARS]
+    if not any(
+        unicodedata.category(char)[0] in "LN"
+        or unicodedata.category(char) == "So"
+        for char in cleaned
+    ):
+        # No visible base survives (invisible-only, delimiter-only or
+        # punctuation/currency/math-only "..."/"---"/"$"/"+" label):
+        # callers fall back
+        # to "background-task" instead of attesting a phantom category
+        # a reader cannot name. Blank glyphs and private-use/unassigned
+        # chars were already replaced above despite L/S categories.
+        return ""
     if is_mixed_script_identifier(cleaned):
         # A Cyrillic а inside "task" would spoof another category in
         # logs; pure single-script names (incl. pure Cyrillic) are kept.
@@ -90,13 +173,79 @@ def _sanitize_name(name: str | None) -> str | None:
 def _category(task: asyncio.Task[Any]) -> str:
     """Diagnostic category without identifier suffixes such as user/answer IDs."""
     # Names can be replaced via task.set_name() after spawn, so the label
-    # is re-cleaned here before it reaches a log line.
-    return _clean_label(task.get_name().split(":", 1)[0]) or "background-task"
+    # is re-cleaned here before it reaches a log line. Bound before the
+    # split: set_name() accepts an arbitrarily long string, and splitting
+    # it whole would copy megabytes just to keep a 160-char category.
+    bounded = str.__getitem__(task.get_name(), slice(0, MAX_TASK_NAME_CHARS * 4))
+    return _clean_label(bounded.split(":", 1)[0]) or "background-task"
+
+
+# Visual-twin identity for category counting only (same registries as
+# Observer/access_gate/recall_telemetry, probed 2026-12-16): "ace"
+# beside Cyrillic "асе", "log1" beside "logl", "Verify" beside
+# "verify" logged as two categories rendering as one, splitting the
+# shutdown/failure counts a reader sums. Mixed-script twins are
+# already degraded in _clean_label; pure-script, same-script l/I/1,
+# O/0 and case twins were not. S/5, Z/2, B/8, rn/m, cl/d stay
+# distinct, honest pure-Cyrillic names stay their own category, and
+# a singleton twin-shaped category is logged verbatim.
+_IDENTITY_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "у": "y", "х": "x", "ѕ": "s",
+    "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t",
+    "υ": "u", "χ": "x", "ι": "i", "κ": "k",
+    "ν": "v", "ω": "w", "ε": "e", "η": "n",
+})
+_IDENTITY_SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
+    "А": "A", "В": "B", "Е": "E", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
+    "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z",
+})
+_IDENTITY_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
+
+
+def _identity_key(value: str) -> str:
+    # Upper/rare fold before NFKC (lunate sigma), as in recall_telemetry.
+    return unicodedata.normalize(
+        "NFKC", value.translate(_IDENTITY_SKELETON_UPPER)
+    ).translate(_IDENTITY_SKELETON_UPPER).casefold() \
+        .translate(_IDENTITY_SKELETON).translate(_IDENTITY_SAME_SCRIPT)
+
+
+MAX_CATEGORIES_LOGGED = 20
 
 
 def _categories(tasks: set[asyncio.Task[Any]]) -> str:
-    counts = Counter(_category(task) for task in tasks)
-    return ", ".join(f"{name}={count}" for name, count in sorted(counts.items()))
+    counts: Counter[str] = Counter()
+    display: dict[str, str] = {}
+    for task in tasks:
+        name = _category(task)
+        key = _identity_key(name)
+        counts[key] += 1
+        # Deterministic display spelling regardless of set order.
+        if key not in display or name < display[key]:
+            display[key] = name
+    if len(display) <= MAX_CATEGORIES_LOGGED:
+        return ", ".join(
+            f"{display[key]}={counts[key]}"
+            for key in sorted(display, key=lambda k: display[k])
+        )
+    # A spawn flood at the pending cap minted ~1.6 MB of distinct
+    # 160-char categories in one shutdown log line (2026-12-17 probe:
+    # 2000 tasks -> 324K chars). Log the largest categories and count
+    # the rest honestly instead of flooding the log a reader sums.
+    ranked = sorted(display, key=lambda k: (-counts[k], display[k]))
+    shown, rest = ranked[:MAX_CATEGORIES_LOGGED], ranked[MAX_CATEGORIES_LOGGED:]
+    return ", ".join(
+        [f"{display[key]}={counts[key]}" for key in shown]
+        + [f"+{len(rest)} more categories ({sum(counts[k] for k in rest)} tasks)"]
+    )
 
 
 def _on_done(task: asyncio.Task[Any]) -> None:
@@ -111,14 +260,33 @@ def _on_done(task: asyncio.Task[Any]) -> None:
         # secrets into logs; the awaiting caller still sees the full error.
         # __name__ is assignable ("Boom\nFORGED category=admin"), so the
         # error type goes through the same label cleaning as the category.
-        error_type = type(exception).__name__
+        try:
+            error_type = type(exception).__name__  # cleaned by _clean_label below
+        except BaseException:  # noqa: BLE001 - a hostile metaclass must not kill the callback
+            # __name__ can be a metaclass property that raises; the
+            # done-callback must still log the failure by category
+            # instead of dying as an unretrieved callback exception.
+            error_type = None
         logger.error(
             "Background task failed: category=%s error_type=%s",
             _category(task),
-            _clean_label(error_type).replace(" ", "_")
+            _clean_label(error_type) or "Exception"
             if isinstance(error_type, str)
             else "Exception",
         )
+
+
+def _snapshot() -> list:
+    # pending_count() is documented for use outside async code, i.e.
+    # plausibly from a health/shutdown thread while the loop spawns:
+    # iterating the live set there crashed with "Set changed size
+    # during iteration". Snapshot with retry; the GIL guarantees a
+    # quiet moment eventually.
+    while True:
+        try:
+            return list(_tasks)
+        except RuntimeError:
+            continue
 
 
 def _prune_dead() -> None:
@@ -130,7 +298,7 @@ def _prune_dead() -> None:
     """
     dead = {
         task
-        for task in _tasks
+        for task in _snapshot()
         if task.done() or task.get_loop().is_closed()
     }
     if dead:
@@ -148,7 +316,13 @@ def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio
     try:
         if not inspect.iscoroutine(coro):
             raise TypeError("spawn() requires a coroutine object")
-        _prune_dead()
+        # _on_done already discards finished tasks; a full prune scan
+        # on every spawn made filling the registry O(n^2) (~10s of
+        # synchronous loop block at the cap). Prune only when the cap
+        # decision needs an exact count (stranded closed-loop tasks
+        # must not make a live registry read as full).
+        if len(_tasks) >= MAX_PENDING_TASKS:
+            _prune_dead()
         if len(_tasks) >= MAX_PENDING_TASKS:
             raise RuntimeError(
                 f"background task registry is full ({MAX_PENDING_TASKS} pending)"
@@ -172,12 +346,18 @@ def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio
     return task
 
 
-def _pending(loop: asyncio.AbstractEventLoop | None = None) -> set[asyncio.Task[Any]]:
+def _pending(
+    loop: asyncio.AbstractEventLoop | None = None,
+    *,
+    exclude: asyncio.Task[Any] | None = None,
+) -> set[asyncio.Task[Any]]:
     _prune_dead()
     return {
         task
-        for task in _tasks
-        if not task.done() and (loop is None or task.get_loop() is loop)
+        for task in _snapshot()
+        if task is not exclude
+        and not task.done()
+        and (loop is None or task.get_loop() is loop)
     }
 
 
@@ -201,6 +381,16 @@ async def drain(
     be cancelled after ``timeout`` plus any still unresolved after the
     bounded ``cancel_grace`` period. Tasks belonging to another event loop
     are never awaited or cancelled from here.
+
+    The calling task itself is never awaited or cancelled: a registered
+    background task that triggers shutdown used to wait the full timeout
+    on itself, then cancel itself, losing the counts and aborting the
+    grace wait for every other task (2026-12-16 probe). If the caller is
+    cancelled from outside mid-drain, pending tasks still receive the
+    cancellation signal before the CancelledError propagates, so a
+    force-cancelled shutdown does not orphan background writes silently.
+    Overlapping drains on the same loop report disjoint counts: each
+    task is claimed by the first of them to report it.
     """
     timeout_seconds = _validate_seconds("timeout", timeout)
     grace_seconds = _validate_seconds(
@@ -208,12 +398,68 @@ async def drain(
         CANCEL_GRACE_SECONDS if cancel_grace is None else cancel_grace,
     )
     loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    _active_drains[loop] = _active_drains.get(loop, 0) + 1
+    own_claims: set[asyncio.Task[Any]] = set()
+    try:
+        return await _drain(
+            loop, current, timeout_seconds, grace_seconds, own_claims)
+    except asyncio.CancelledError:
+        # This drain will never report its claims; release them so an
+        # overlapping drain still running can count those tasks itself.
+        _drain_claimed.difference_update(own_claims)
+        stranded = _pending(loop, exclude=current)
+        if stranded:
+            logger.warning(
+                "Drain cancelled from outside; signalling %d background "
+                "tasks instead of orphaning them: %s",
+                len(stranded),
+                _categories(stranded),
+            )
+            for task in stranded:
+                task.cancel()
+        raise
+    finally:
+        remaining = _active_drains.get(loop, 1) - 1
+        if remaining > 0:
+            _active_drains[loop] = remaining
+        else:
+            _active_drains.pop(loop, None)
+            # Last overlapping drain on this loop is done: release its
+            # claims so the pool cannot leak or suppress a later drain.
+            _drain_claimed.difference_update(
+                task for task in list(_drain_claimed)
+                if task.get_loop() is loop
+            )
+
+
+async def _drain(
+    loop: asyncio.AbstractEventLoop,
+    current: asyncio.Task[Any] | None,
+    timeout_seconds: float,
+    grace_seconds: float,
+    own_claims: set[asyncio.Task[Any]],
+) -> tuple[int, int]:
+    if current is not None and current in _snapshot():
+        logger.warning(
+            "Drain called from a registered background task; "
+            "the caller is excluded from its own drain"
+        )
     observed: set[asyncio.Task[Any]] = set()
     forced: set[asyncio.Task[Any]] = set()
 
+    def claim(task: asyncio.Task[Any]) -> None:
+        # Claim at cancel time, not only at report time: a longer
+        # overlapping drain returns as soon as the cancelled task
+        # settles and would otherwise relabel this forced cancel as
+        # its own clean finish.
+        if task not in _drain_claimed:
+            _drain_claimed.add(task)
+            own_claims.add(task)
+
     deadline = loop.time() + timeout_seconds
     while True:
-        pending = _pending(loop)
+        pending = _pending(loop, exclude=current)
         observed.update(pending)
         if not pending:
             break
@@ -226,7 +472,7 @@ async def drain(
         # task may have spawned follow-up background work (for example a
         # verifier or persistence step) that shutdown must also account for.
 
-    pending = _pending(loop)
+    pending = _pending(loop, exclude=current)
     observed.update(pending)
     if pending:
         logger.warning(
@@ -237,13 +483,14 @@ async def drain(
         )
         grace_deadline = loop.time() + grace_seconds
         while True:
-            pending = _pending(loop)
+            pending = _pending(loop, exclude=current)
             observed.update(pending)
             if not pending:
                 break
             for task in pending:
                 if task not in forced:
                     forced.add(task)
+                    claim(task)
                     task.cancel()
             remaining = grace_deadline - loop.time()
             if remaining <= 0:
@@ -253,13 +500,14 @@ async def drain(
             # Cleanup code may spawn children too; the next iteration cancels
             # those as well instead of letting them escape shutdown.
 
-    unresolved = _pending(loop)
+    unresolved = _pending(loop, exclude=current)
     observed.update(unresolved)
     for task in unresolved:
         # A child can appear after the last grace wait; at least deliver the
         # cancellation signal even though shutdown no longer waits for it.
         if task not in forced:
             forced.add(task)
+            claim(task)
             task.cancel()
     if unresolved:
         logger.error(
@@ -269,7 +517,7 @@ async def drain(
         )
 
     other_loop_pending = {
-        task for task in _pending() if task.get_loop() is not loop
+        task for task in _pending(exclude=current) if task.get_loop() is not loop
     }
     if other_loop_pending:
         logger.warning(
@@ -278,5 +526,21 @@ async def drain(
             _categories(other_loop_pending),
         )
 
-    finished = sum(1 for task in observed if task.done() and task not in forced)
-    return finished, len(forced | unresolved)
+    # Claim before counting, with no await in between: overlapping
+    # drains report disjoint task sets whose union is the honest total.
+    mine = set(own_claims)
+    for task in observed:
+        if task not in _drain_claimed:
+            _drain_claimed.add(task)
+            own_claims.add(task)
+            mine.add(task)
+    # A task that ended cancelled did not finish, whoever cancelled it
+    # (an overlapping drain whose claim was released, or outside code):
+    # counting it as finished would attest a clean shutdown that never
+    # happened.
+    cancelled = {task for task in mine if task.cancelled()}
+    finished = sum(
+        1 for task in mine
+        if task.done() and task not in forced and task not in cancelled
+    )
+    return finished, len((forced | unresolved | cancelled) & mine)

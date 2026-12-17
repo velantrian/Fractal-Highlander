@@ -7,19 +7,28 @@ post-Graphiti fingerprint/group/authorship/origin finalization atomic.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from neo4j.exceptions import ConstraintError
 
+from core.driver_bounds import bounded_await
 from core.erasure_guard import (
     ErasureFenceChanged, LOCK_ERASURE_CONTROL, OPEN_TOMBSTONE,
     UNSETTLED_INGEST, ensure_erasure_constraints, recall_group_hold,
 )
 from core.read_receipts import MAX_SOURCES as _MAX_RECEIPT_SOURCES
 from core.read_receipts import SOURCES_STILL_HOLD, VerifiedReceipt
-from core.text_utils import is_mixed_script_identifier
+from core.text_utils import (
+    IDENTITY_RARE_GLYPH_SKELETON,
+    MC_VIRAMA_GLYPHS,
+    IDENTIFIER_COLON_LOOKALIKES, IDENTIFIER_PATH_BRACKET_LOOKALIKES,
+    IDENTIFIER_SEPARATOR_LOOKALIKES, MODEL_SEPARATOR_BOX_LOOKALIKES,
+    has_identifier_dot_lookalike, is_mixed_script_identifier,
+)
 
 
 VALID_ORIGIN_CLASSES = {"owner", "agent_derived", "untrusted", "system"}
@@ -32,35 +41,188 @@ _ORIGIN_RANK_CYPHER = (
     "WHEN 'agent_derived' THEN 1 WHEN 'untrusted' THEN 0 ELSE -1 END"
 )
 _MAX_ID_CHARS = 512
+# Raw cap BEFORE NFC/plain-copy: a multi-megabyte id was normalised whole
+# before the 512-char cap ever saw it (probed 2026-12-16). 4096 raw chars
+# still admits every honest decomposed spelling of a 512-char id and
+# absurd-but-harmless padding; beyond that is a scan, not an identity.
+_MAX_RAW_ID_CHARS = 4096
+# A hung driver must not hang claim/finalize forever: every query here is
+# one small indexed statement, 30s is generous (chat_persistence pattern).
+QUERY_TIMEOUT_SECONDS = 30.0
+
+# Glyphs that render blank but are neither whitespace nor Cf, so the
+# category check below alone let "personal"+U+2800 mint a parallel
+# claim namespace rendering as "personal" (same set as config /
+# memory_ops). Co (private use) and Cn (noncharacters/unassigned)
+# render as blank or .notdef boxes and twin the same way.
+# Mc viramas / musical stems are category Mc yet render as nothing on
+# a Latin/Cyrillic base, so they twin a claim/user id the same way.
+# Egyptian full/half blank (U+13441/U+13442, Lo) and musical null
+# notehead (U+1D159, So) render as nothing too (probed 2026-12-16:
+# "personal"+blank attested as a claim namespace, blank alone as id).
+_BLANK_GLYPHS = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u2800\u303f\u3164\uffa0\ufffc"
+    "\U00013441\U00013442\U0001d159") | MC_VIRAMA_GLYPHS
+# Invisible Mn modifiers (Mongolian FVS, Egyptian mirror/damaged,
+# Khitan filler) render as nothing: same parallel twin.
+_FORMAT_MN = frozenset(
+    "\u180b\u180c\u180d\u180f\U00013440\U00016fe4"
+    + "".join(chr(cp) for cp in range(0x13447, 0x13456)))
+
+# Visual-twin identity (same registries as access_gate/memory_ops/
+# persist_outcomes, probed 2026-12-16): exact claim keys let
+# "Personal"/"personal", "l1"/"I1", "ace"/all-Cyrillic "асе" (group
+# or fingerprint) acquire two claims for one visually identical
+# ingest, bypassing dedupe, and twin group spellings attested in one
+# receipt. Upper twins fold before casefold so В/B, Н/H survive;
+# same-script l/i->1, o->0 fold too. S/5, Z/2, B/8, rn/m, cl/d stay
+# distinct; a single twin-shaped id stays valid. Stored group /
+# fingerprint / claim_key stay verbatim -- folding claim_key itself
+# would change every real stored key ("personal:..." ->
+# "pers0na1:...") and orphan existing PENDING/COMMITTED claims, so
+# only an auxiliary claim_skeleton_key folds, under its own unique
+# constraint (persist_outcomes pattern: folded dedupe key, verbatim
+# stored spelling, twin never operates the stored claim).
+_SKELETON = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "у": "y", "х": "x", "ѕ": "s",
+    "і": "i", "ј": "j", "һ": "h",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t",
+    "υ": "u", "χ": "x", "ι": "i", "κ": "k",
+    "ν": "v", "ω": "w", "ε": "e", "η": "n",
+})
+_SKELETON_UPPER = str.maketrans({**IDENTITY_RARE_GLYPH_SKELETON,
+    "А": "A", "В": "B", "Е": "E", "К": "K",
+    "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
+    "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z",
+})
+_SAME_SCRIPT = str.maketrans({"l": "1", "i": "1", "o": "0"})
+
+
+def _identity_key(value: str) -> str:
+    return unicodedata.normalize("NFKC", value.translate(_SKELETON_UPPER)) \
+        .translate(_SKELETON_UPPER).casefold() \
+        .translate(_SKELETON).translate(_SAME_SCRIPT)
 
 
 def _has_forbidden_chars(value: str) -> bool:
     # Cc/Cf/Cs/Zl/Zp: newline log forging, bidi/zero-width look-alike
     # identities and lone surrogates must never mint a distinct
     # claim/user/episode id (Zl/Zp render as line breaks in logs).
-    return any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in value)
+    return any(ch in _BLANK_GLYPHS or ch in _FORMAT_MN
+               or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp", "Co", "Cn"}
+               for ch in value)
+
+
+def _has_visible_base(value: str) -> bool:
+    # An id needs a visible letter/number/symbol base: invisible-only
+    # and punctuation-only ids attest a phantom identity. Emoji (So)
+    # and Cyrillic/accented letters stay legit.
+    # L/N/So only: a bare currency/math symbol («$», «+») is a phantom
+    # identity, while $100 and ☀ stay legal.
+    return any(ch not in _BLANK_GLYPHS
+               and (unicodedata.category(ch)[0] in "LN"
+                    or unicodedata.category(ch) == "So")
+               for ch in value)
+
+
+async def _execute(graphiti, query: str, **params):
+    """One bounded driver query; failure attests nothing, leaks nothing.
+
+    Raw driver errors can carry the bolt URI with credentials, and a hung
+    (or cancellation-swallowing) driver hung claim/finalize forever
+    (probed 2026-12-16). bounded_await bounds even a swallowing driver;
+    timeout/driver error is a clean RuntimeError. ConstraintError keeps
+    its type -- acquire_ingest_claim relies on it as "existing claim"
+    evidence -- but not its raw message. Cancellation propagates.
+    """
+    try:
+        return await bounded_await(
+            graphiti.driver.execute_query(query, **params),
+            timeout=QUERY_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        raise
+    except ConstraintError:
+        raise ConstraintError("graph query failed") from None
+    except Exception:
+        raise RuntimeError("graph query failed") from None
 
 
 async def ensure_ingest_claim_constraint(graphiti) -> None:
-    await graphiti.driver.execute_query(
+    await _execute(graphiti,
         """
         CREATE CONSTRAINT fractal_ingest_claim_unique IF NOT EXISTS
         FOR (c:FractalIngestClaim)
         REQUIRE c.claim_key IS UNIQUE
         """
     )
+    # Skeleton twin of an existing claim must not acquire a second
+    # claim for the same visually identical ingest: the folded key
+    # is unique, claim_key/group/fingerprint stay verbatim. Legacy
+    # claims minted before this property existed carry no
+    # claim_skeleton_key (null is unconstrained), so a twin of a
+    # legacy COMMITTED claim can still acquire until a backfill
+    # migration stamps existing claims -- named open, not hidden.
+    await _execute(graphiti,
+        """
+        CREATE CONSTRAINT fractal_ingest_claim_skeleton_unique IF NOT EXISTS
+        FOR (c:FractalIngestClaim)
+        REQUIRE c.claim_skeleton_key IS UNIQUE
+        """
+    )
+
+
+def _plain(value) -> str:
+    # A str subclass can lie in strip()/__contains__/__iter__/__len__:
+    # EvilStr("a:b c") validated as "clean" while its stored characters
+    # (what the driver receives) carried the separator. Rebuild the
+    # exact stored characters as a plain str before any check, and
+    # only ever hand the plain value downstream.
+    return str.__str__(value)
 
 
 def _clean_part(value, field: str) -> str:
     # ":" is the key separator: allowing it inside a part makes
     # ("a:b", "c") and ("a", "b:c") the same claim, so one namespace
     # could block or release another namespace's ingest.
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a non-empty string")
+    # Raw length before the plain copy/NFC (str.__len__ bypasses subclass
+    # lies): a 5M-char part was normalised whole before any cap saw it.
+    if str.__len__(value) > _MAX_RAW_ID_CHARS:
+        raise ValueError(f"{field} exceeds {_MAX_ID_CHARS} characters")
+    # NFC first: decomposed "cafe\u0301" stored raw was a parallel
+    # claim namespace twin of composed "caf\u00e9"; fold to canonical.
+    value = unicodedata.normalize("NFC", _plain(value))
+    if not value.strip() or not _has_visible_base(value):
         raise ValueError(f"{field} must be a non-empty string")
     if len(value) > _MAX_ID_CHARS:
         raise ValueError(f"{field} exceeds {_MAX_ID_CHARS} characters")
     if ":" in value or any(ch.isspace() for ch in value) or _has_forbidden_chars(value):
         raise ValueError(f"{field} must not contain ':' or whitespace")
+    if any(ch in "/\\[]" or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+        # Box/colon separator twins (central registries): render as
+        # "velan|x"/"velan:x" yet keyed a parallel id beside it.
+        or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
+        or ch in IDENTIFIER_COLON_LOOKALIKES
+        # Dash/underscore/apostrophe twins: "personal"+U+2010+"x" minted
+        # a parallel claim namespace beside "personal-x", which identity/
+        # config already refuse (probed 2026-12-16). ASCII "-"/"_"/"'"
+        # stay legal; dot twins likewise ("fp"+U+00B7+"1" beside "fp.1",
+        # native orthography kept by the predicate).
+        or ch in IDENTIFIER_SEPARATOR_LOOKALIKES
+           for ch in value) or has_identifier_dot_lookalike(value):
+        # Path/bracket shapes (and their fraction-slash / lenticular /
+        # bracket-piece look-alikes) render as a partition escape in
+        # logs, URLs and Cypher text; authorship/erasure_guard refuse
+        # them for the same group ids, so a claim minted here could
+        # never be erased there.
+        raise ValueError(f"{field} must not contain path or bracket characters")
     if is_mixed_script_identifier(value):
         # Cyrillic look-alike inside a Latin group/fingerprint mints a
         # parallel claim namespace that renders as the real one.
@@ -72,12 +234,37 @@ def claim_key(group_id: str, fingerprint: str) -> str:
     return f"{_clean_part(group_id, 'group_id')}:{_clean_part(fingerprint, 'fingerprint')}"
 
 
+def _claim_skeleton_key(group_id: str, fingerprint: str) -> str:
+    # Parts cannot contain ":", and folding never mints one from a
+    # clean part, so the joined folded key is unambiguous; any
+    # residual collision only refuses a claim (fail closed).
+    return (f"{_identity_key(_clean_part(group_id, 'group_id'))}:"
+            f"{_identity_key(_clean_part(fingerprint, 'fingerprint'))}")
+
+
 def _clean_id(value, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a non-empty string")
+    # Raw cap before plain copy/NFC/strip: 100k chars of padding around a
+    # short id were normalised and scanned whole, then accepted.
+    if str.__len__(value) > _MAX_RAW_ID_CHARS:
+        raise ValueError(f"{field} must be a clean id of at most {_MAX_ID_CHARS} characters")
+    value = unicodedata.normalize("NFC", _plain(value))
+    if not value.strip() or not _has_visible_base(value.strip()):
         raise ValueError(f"{field} must be a non-empty string")
     cleaned = value.strip()
     if (len(cleaned) > _MAX_ID_CHARS or _has_forbidden_chars(cleaned)
             or any(ch.isspace() for ch in cleaned)
+            or any(ch in "/\\[]" or ch in IDENTIFIER_PATH_BRACKET_LOOKALIKES
+                # Box/colon separator twins (central registries): render as
+                # "velan|x"/"velan:x" yet keyed a parallel id beside it.
+                or ch in MODEL_SEPARATOR_BOX_LOOKALIKES
+                or ch in IDENTIFIER_COLON_LOOKALIKES
+                # Dash/dot twins mint the same parallel id beside the
+                # honest "ep-1"/"ep.1" (probed 2026-12-16).
+                or ch in IDENTIFIER_SEPARATOR_LOOKALIKES
+                   for ch in cleaned)
+            or has_identifier_dot_lookalike(cleaned)
             or is_mixed_script_identifier(cleaned)):
         # Internal whitespace / Zl/Zp / homoglyph variants of a user id
         # MERGE a parallel User node in finalize; padding strip is the
@@ -88,6 +275,30 @@ def _clean_id(value, field: str) -> str:
 
 def _clean_token(value) -> str:
     return _clean_id(value, "token")
+
+
+def _clean_choice(value, valid: set, field: str) -> str:
+    # An EqStr with lying __hash__/__eq__ once matched "owner" in the
+    # valid set (and took its rank) while its stored characters —
+    # what the driver persists — said something else entirely.
+    if not isinstance(value, str) or _plain(value) not in valid:
+        raise ValueError(f"invalid {field}")
+    return _plain(value)
+
+
+def _inert_error_type(value) -> str:
+    # Slice the stored characters, not a subclass __getitem__ lie,
+    # and only the first 120: a 20M-char error type once scanned for
+    # 2.6s to keep 120 chars. Zl/Zp are line breaks in logs, so they
+    # are inerted like Cc/Cf/Cs.
+    stored = str.__getitem__(value, slice(0, 120))
+    return "".join(
+        ch if ch not in _BLANK_GLYPHS and ch not in _FORMAT_MN
+        and unicodedata.category(ch) not in
+        {"Cc", "Cf", "Cs", "Zl", "Zp", "Co", "Cn", "Me"}
+        and not (0xFE00 <= ord(ch) <= 0xFE0F or 0xE0100 <= ord(ch) <= 0xE01EF)
+        else " "
+        for ch in stored)
 
 
 def _receipt_params(read_receipt) -> tuple[list, str | None, int | None, list]:
@@ -101,39 +312,74 @@ def _receipt_params(read_receipt) -> tuple[list, str | None, int | None, list]:
     """
     if read_receipt is None:
         return [], None, None, []
-    if not isinstance(read_receipt, VerifiedReceipt):
+    # Exact type: a VerifiedReceipt subclass overriding checks() once
+    # injected lineage text that was never verified into the atomic
+    # statement, with empty sources. Only the real class's own
+    # re-validation of its sources may attest.
+    if type(read_receipt) is not VerifiedReceipt:
         raise ValueError("read_receipt must be a VerifiedReceipt")
     receipt_id = read_receipt.receipt_id
-    if not isinstance(receipt_id, str) or receipt_id != receipt_id.strip():
+    if not isinstance(receipt_id, str) or _plain(receipt_id) != _plain(receipt_id).strip():
         raise ValueError("invalid read_receipt receipt_id")
-    _clean_id(receipt_id, "receipt_id")
+    receipt_id = _clean_id(receipt_id, "receipt_id")
     revision = read_receipt.revision
     if type(revision) is not int or not 0 <= revision <= 10**12:
         raise ValueError("invalid read_receipt revision")
     source_ids = read_receipt.source_ids
-    if (not isinstance(source_ids, (tuple, list)) or not source_ids
-            or len(source_ids) > _MAX_RECEIPT_SOURCES
-            or len(set(source_ids)) != len(source_ids)):
+    # Exact tuple/list: a list subclass lying in __len__/__iter__ hid
+    # extra source ids from the bound and the coverage check.
+    if (type(source_ids) not in (tuple, list) or not source_ids
+            or len(source_ids) > _MAX_RECEIPT_SOURCES):
         raise ValueError("invalid read_receipt source_ids")
+    plain_ids = []
     for source_id in source_ids:
-        if not isinstance(source_id, str) or source_id != source_id.strip():
+        if not isinstance(source_id, str) or _plain(source_id) != _plain(source_id).strip():
             raise ValueError("invalid read_receipt source_id")
-        _clean_id(source_id, "source_id")
-    checks = read_receipt.checks()
-    if not isinstance(checks, list) or len(checks) != len(source_ids):
+        plain_ids.append(_clean_id(source_id, "source_id"))
+    # Skeleton-distinct, not only exact: twin source ids attested one
+    # source twice (checks() already dedupes them, so coverage would
+    # refuse too -- refuse here with the real reason).
+    if len({_identity_key(i) for i in plain_ids}) != len(plain_ids):
+        raise ValueError("invalid read_receipt source_ids")
+    checks = VerifiedReceipt.checks(read_receipt)
+    if type(checks) is not list or len(checks) != len(plain_ids):
         raise ValueError("read_receipt checks do not cover its source_ids")
     seen = set()
+    # Skeleton key -> exact group spelling: the same exact group for
+    # many sources is honest, but twin spellings ("Personal" beside
+    # "personal") in one receipt attested two visually identical
+    # scopes as distinct lineage (probed 2026-12-16).
+    group_spellings: dict[str, str] = {}
+    plain_checks = []
     for check in checks:
-        if not isinstance(check, dict) or set(check) != {"uuid", "type", "group_id", "text"}:
+        if type(check) is not dict or set(check) != {"uuid", "type", "group_id", "text", "sha256"}:
             raise ValueError("invalid read_receipt check")
-        if check["type"] not in {"Episodic", "Entity"} or not isinstance(check["text"], str):
+        kind = _plain(check["type"]) if isinstance(check["type"], str) else None
+        if kind not in {"Episodic", "Entity"} or not isinstance(check["text"], str):
             raise ValueError("invalid read_receipt check")
-        _clean_id(check["uuid"], "source_id")
-        _clean_part(check["group_id"], "group_id")
-        seen.add(check["uuid"])
-    if seen != set(source_ids):
+        # group_id may legitimately be None (receipts attest such
+        # sources); anything else must be a clean plain part.
+        group_id = None if check["group_id"] is None else _clean_part(
+            check["group_id"], "group_id")
+        if group_id is not None:
+            spelling = group_spellings.setdefault(
+                _identity_key(group_id), group_id)
+            if spelling != group_id:
+                raise ValueError("read_receipt source groups are skeleton twins")
+        uuid = _clean_id(check["uuid"], "source_id")
+        seen.add(uuid)
+        plain_text = _plain(check["text"])
+        # sha256 recomputed from the exact plain text, never trusted
+        # from the check dict: the atomic statement binds it against
+        # the digest stored at receipt issue, proving this source and
+        # this delivered text were in that receipt.
+        plain_checks.append({"uuid": uuid, "type": kind,
+                             "group_id": group_id, "text": plain_text,
+                             "sha256": hashlib.sha256(
+                                 plain_text.encode("utf-8")).hexdigest()})
+    if seen != set(plain_ids):
         raise ValueError("read_receipt checks do not cover its source_ids")
-    return checks, receipt_id, revision, list(source_ids)
+    return plain_checks, receipt_id, revision, plain_ids
 
 
 async def acquire_ingest_claim(
@@ -150,6 +396,8 @@ async def acquire_ingest_claim(
         raise ValueError("invalid expected erasure revision")
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 30 <= ttl_seconds <= 7 * 24 * 3600:
         raise ValueError("ttl_seconds must be an int between 30 seconds and 7 days")
+    group_id = _clean_part(group_id, "group_id")
+    fingerprint = _clean_part(fingerprint, "fingerprint")
     key = claim_key(group_id, fingerprint)
     await ensure_ingest_claim_constraint(graphiti)
     await ensure_erasure_constraints(graphiti)
@@ -167,12 +415,13 @@ async def acquire_ingest_claim(
         try:
             # Admitted only if no erasure *in this group* happened since the caller observed
             # revision `expected_revision`; erasures in other groups do not affect this write.
-            result = await graphiti.driver.execute_query(
+            result = await _execute(graphiti,
                 LOCK_ERASURE_CONTROL + """
                 WHERE $expected_revision IS NULL OR NOT EXISTS {
                     MATCH (t:FractalErasure {group_id:$group_id}) WHERE t.revision > $expected_revision }
                 CREATE (c:FractalIngestClaim {
                     claim_key:$claim_key,
+                    claim_skeleton_key:$claim_skeleton_key,
                     group_id:$group_id,
                     fingerprint:$fingerprint,
                     token:$token,
@@ -185,6 +434,7 @@ async def acquire_ingest_claim(
                 RETURN c.token AS token
                 """,
                 claim_key=key,
+                claim_skeleton_key=_claim_skeleton_key(group_id, fingerprint),
                 group_id=group_id,
                 fingerprint=fingerprint,
                 token=token,
@@ -200,8 +450,12 @@ async def acquire_ingest_claim(
                 raise RuntimeError("ingest claim token mismatch: claim not attested")
             return token
         except ConstraintError:
-            # Only a uniqueness conflict is evidence of an existing claim.
-            # Database outages, auth errors, and query failures must propagate.
+            # Only a uniqueness conflict is evidence of an existing claim
+            # (exact claim_key or its skeleton twin). Database outages,
+            # auth errors, and query failures must propagate. Discard
+            # stays exact-key only: a twin spelling never replaces the
+            # stored claim, even an expired unattempted one -- the
+            # honest spelling can still discard and re-acquire it.
             if not await _discard_unattempted_expired_claim(graphiti, key, now):
                 return None
     return None
@@ -213,7 +467,7 @@ async def _discard_unattempted_expired_claim(graphiti, key: str, now: datetime) 
     The SET takes the node's write lock first, so the conditions below are read
     after any concurrent write-attempt marker has committed.
     """
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MATCH (c:FractalIngestClaim {claim_key:$claim_key})
         SET c.lock_serial = coalesce(c.lock_serial, 0) + 1
@@ -255,10 +509,12 @@ async def mark_ingest_claim_write_attempt(
     number of attempts recorded (rate-limit retries call Graphiti again).
     """
     token = _clean_token(token)
+    group_id = _clean_part(group_id, "group_id")
+    fingerprint = _clean_part(fingerprint, "fingerprint")
     if user_id is not None:
         user_id = _clean_id(user_id, "user_id")
     checks, receipt_id, receipt_revision, _source_ids = _receipt_params(read_receipt)
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         LOCK_ERASURE_CONTROL + """
         MATCH (c:FractalIngestClaim {claim_key:$claim_key})
         SET c.lock_serial = coalesce(c.lock_serial, 0) + 1
@@ -317,7 +573,7 @@ async def release_ingest_claim(
     token = _clean_token(token)
     if confirmed_no_write is not True:
         raise PermissionError("claim release requires confirmed no-write evidence")
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MATCH (c:FractalIngestClaim {claim_key:$claim_key})
         SET c.lock_serial = coalesce(c.lock_serial, 0) + 1
@@ -343,7 +599,7 @@ async def mark_ingest_claim_episode_created(
 ) -> None:
     token = _clean_token(token)
     episode_uuid = _clean_id(episode_uuid, "episode_uuid")
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MATCH (c:FractalIngestClaim {claim_key:$claim_key, token:$token, state:'PENDING'})
         SET c.episode_uuid=$episode_uuid, c.episode_created_at=datetime()
@@ -373,13 +629,8 @@ async def mark_ingest_claim_failed(
     token = _clean_token(token)
     if not isinstance(error_type, str):
         raise ValueError("error_type must be a string")
-    # Slice before cleaning (one-for-one replacement): a 20M-char error
-    # type once scanned for 2.6s to keep 120 chars. Zl/Zp are line
-    # breaks in logs, so they are inerted like Cc/Cf/Cs.
-    error_type = "".join(
-        ch if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"} else " "
-        for ch in error_type[:120])
-    result = await graphiti.driver.execute_query(
+    error_type = _inert_error_type(error_type)
+    result = await _execute(graphiti,
         """
         MATCH (c:FractalIngestClaim {claim_key:$claim_key, token:$token, state:'PENDING'})
         SET c.state='RECONCILIATION_REQUIRED',
@@ -403,7 +654,7 @@ async def read_ingest_claim(graphiti, *, group_id: str, fingerprint: str) -> dic
     No replay, release, promotion or repair is authorized by this receipt.
     Absence of a claim is not proof that no upstream write happened.
     """
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MATCH (c:FractalIngestClaim {claim_key:$claim_key})
         OPTIONAL MATCH (e:Episodic {uuid:c.episode_uuid})
@@ -427,25 +678,30 @@ async def read_ingest_claim(graphiti, *, group_id: str, fingerprint: str) -> dic
             cleaned = _clean_id(value, "id")
         except ValueError:
             return None
-        return cleaned if cleaned == value else None
+        return cleaned if isinstance(value, str) and cleaned == _plain(value) else None
 
     sha = raw.get("content_sha256")
-    if not (isinstance(sha, str) and len(sha) == 64
-            and all(ch in "0123456789abcdef" for ch in sha)):
+    # Stored subclass strings can lie in len/__iter__/__eq__: judge
+    # and echo only the plain stored characters, bounded first.
+    if isinstance(sha, str) and str.__len__(sha) == 64:
+        sha = _plain(sha)
+        if not all(ch in "0123456789abcdef" for ch in sha):
+            sha = None
+    else:
         sha = None
     error_type = raw.get("error_type")
-    if isinstance(error_type, str):
-        error_type = "".join(
-            ch if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"} else " "
-            for ch in error_type[:120])
-    else:
-        error_type = None
+    error_type = _inert_error_type(error_type) if isinstance(error_type, str) else None
+
+    def _stored_choice(value, valid):
+        return _plain(value) if isinstance(value, str) and str.__len__(value) <= 32 \
+            and _plain(value) in valid else None
+
     row = {
-        "state": raw.get("state") if raw.get("state") in {
-            "PENDING", "COMMITTED", "RECONCILIATION_REQUIRED"} else None,
+        "state": _stored_choice(raw.get("state"), {
+            "PENDING", "COMMITTED", "RECONCILIATION_REQUIRED"}),
         "episode_uuid": _inert_id(raw.get("episode_uuid")),
-        "ingest_quality": raw.get("ingest_quality") if raw.get("ingest_quality") in {
-            "complete", "degraded", "unknown"} else None,
+        "ingest_quality": _stored_choice(raw.get("ingest_quality"), {
+            "complete", "degraded", "unknown"}),
         "content_sha256": sha,
         "error_type": error_type,
         "episode_live": raw.get("episode_live") is True,
@@ -472,13 +728,12 @@ async def classify_episode_origin(
     claim workflow (for example persisted chat turns/summaries). Unknown origin
     is never inferred. Non-owner taint is monotonic and therefore fail-closed.
     """
-    if not isinstance(origin_class, str) or origin_class not in VALID_ORIGIN_CLASSES:
-        raise ValueError("invalid origin_class")
+    origin_class = _clean_choice(origin_class, VALID_ORIGIN_CLASSES, "origin_class")
     episode_uuid = _clean_id(episode_uuid, "episode_uuid")
     if not isinstance(authoritative_fact, bool):
         raise ValueError("authoritative_fact must be a bool")
 
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         """
         MATCH (e:Episodic {uuid:$episode_uuid})
         WHERE e.origin_class IS NULL
@@ -532,26 +787,35 @@ async def finalize_episode_identity(
     untrusted episode can therefore never silently become trusted merely because
     Graphiti merges its extracted entity with an owner-derived entity later.
     """
-    if not isinstance(origin_class, str) or origin_class not in VALID_ORIGIN_CLASSES:
-        raise ValueError("invalid origin_class")
+    origin_class = _clean_choice(origin_class, VALID_ORIGIN_CLASSES, "origin_class")
+    group_id = _clean_part(group_id, "group_id")
+    fingerprint = _clean_part(fingerprint, "fingerprint")
     episode_uuid = _clean_id(episode_uuid, "episode_uuid")
     claim_token = _clean_id(claim_token, "claim_token")
     if user_id is not None:
         user_id = _clean_id(user_id, "user_id")
-    if not isinstance(ingest_quality, str) or ingest_quality not in {"complete", "degraded", "unknown"}:
-        raise ValueError("invalid ingest quality")
-    if content_sha256 is not None and (
-        not isinstance(content_sha256, str) or len(content_sha256) != 64
-        or any(ch not in "0123456789abcdef" for ch in content_sha256)
-    ):
-        # A garbage digest must not be persisted even at unknown quality:
-        # later readers would treat the stored value as a real digest.
-        raise ValueError("content_sha256 must be a lowercase sha256 hex digest")
+    ingest_quality = _clean_choice(
+        ingest_quality, {"complete", "degraded", "unknown"}, "ingest quality")
+    if content_sha256 is not None:
+        # Plain stored characters only: a subclass lying in
+        # len/__iter__ once attested a digest the driver never stored.
+        content_sha256 = _plain(content_sha256) if isinstance(content_sha256, str) \
+            and str.__len__(content_sha256) == 64 else None
+        if content_sha256 is None or any(
+                ch not in "0123456789abcdef" for ch in content_sha256):
+            # A garbage digest must not be persisted even at unknown
+            # quality: later readers would treat it as a real digest.
+            raise ValueError("content_sha256 must be a lowercase sha256 hex digest")
     if ingest_quality != "unknown" and content_sha256 is None:
         raise ValueError("exact content digest required for known ingest quality")
     checks, receipt_id, _receipt_revision, source_ids = _receipt_params(read_receipt)
+    # Self-derived lineage is cyclic: the episode among its own
+    # receipt sources (exact or skeleton twin) would chase itself
+    # through erasure/derivation walks, as in chat recall.
+    if _identity_key(episode_uuid) in {_identity_key(s) for s in source_ids}:
+        raise ValueError("episode cannot be its own recall source")
 
-    result = await graphiti.driver.execute_query(
+    result = await _execute(graphiti,
         LOCK_ERASURE_CONTROL + """
         MATCH (e:Episodic {uuid:$episode_uuid})
         MATCH (c:FractalIngestClaim {claim_key:$claim_key, token:$claim_token, state:'PENDING'})
