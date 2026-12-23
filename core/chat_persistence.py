@@ -688,7 +688,7 @@ _CHAT_FIELDS = {
     },
 }
 # context_guard.recall_guard_fields states when it capped the source ids. The
-# contract refused that key, so no live chat turn was ever finalized. Optional:
+# contract refused that key, so no live chat turn was finalized. Optional:
 # a caller with nothing capped may leave it out, but it is never dropped.
 _CHAT_OPTIONAL_FIELDS = {
     "chat_turn": {"recall_source_ids_truncated"},
