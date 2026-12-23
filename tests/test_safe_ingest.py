@@ -45,6 +45,58 @@ def test_filter_graphiti_results_with_malformed_data():
     assert filtered["dropped_edges"] == 2
 
 
+def _real_graphiti_result():
+    """What graphiti_core's add_episode really returns: ``nodes``/``edges``."""
+    from datetime import datetime, timezone
+
+    from graphiti_core.edges import EntityEdge
+    from graphiti_core.graphiti import AddEpisodeResults
+    from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+
+    now = datetime.now(timezone.utc)
+    mira, cabinet = (
+        EntityNode(name=name, group_id="g", labels=["Entity"], created_at=now)
+        for name in ("Mira", "Шкаф")
+    )
+    edge = EntityEdge(
+        group_id="g", source_node_uuid=mira.uuid, target_node_uuid=cabinet.uuid,
+        created_at=now, name="KEEPS_IN", fact="Mira keeps it in the cabinet.",
+    )
+    episode = EpisodicNode(
+        name="e", group_id="g", source=EpisodeType.text, source_description="t",
+        content="c", valid_at=now, created_at=now,
+    )
+    return AddEpisodeResults(
+        episode=episode, episodic_edges=[], nodes=[mira, cabinet], edges=[edge],
+        communities=[], community_edges=[],
+    )
+
+
+def test_real_graphiti_result_is_read_without_loss():
+    result = _real_graphiti_result()
+    out = filter_graphiti_results(result)
+    assert out["status"] == "OK"
+    assert [e["name"] for e in out["entities"]] == ["Mira", "Шкаф"]
+    assert out["edges"][0]["relationship_type"] == "KEEPS_IN"
+    assert out["dropped_entities"] == out["dropped_edges"] == 0
+    assert out["errored_entities"] == out["errored_edges"] == 0
+
+
+def test_real_graphiti_result_still_reports_a_broken_element():
+    result = _real_graphiti_result()
+    result.nodes[0].name = ""
+    result.edges[0].name = ""
+    out = filter_graphiti_results(result)
+    assert out["status"] == "PARTIAL"
+    assert (out["dropped_entities"], out["dropped_edges"]) == (1, 1)
+
+
+def test_result_with_neither_spelling_is_not_an_empty_extraction():
+    out = filter_graphiti_results(object())
+    assert out["status"] == "DEGRADED_ERROR"
+    assert (out["errored_entities"], out["errored_edges"]) == (1, 1)
+
+
 @pytest.mark.asyncio
 async def test_ingest_validation_failure_is_fail_closed():
     """Malformed provider output must not be recovered into a successful ingest."""

@@ -306,6 +306,26 @@ def _field(item: Any, key: str) -> Any:
     return getattr(item, key, None)
 
 
+def _result_field(results: Any, extracted: str, native: str, missing: Any) -> Any:
+    """One side of an extraction, or ``missing`` when it is not stated.
+
+    graphiti_core's own AddEpisodeResults calls the two sides ``nodes`` and
+    ``edges``; it never had the ``extracted_*`` names, so every real ingest
+    was attested as errored on both sides although nothing was lost.
+    """
+    found = getattr(results, extracted, missing)
+    return getattr(results, native, missing) if found is missing else found
+
+
+def _edge_relationship_type(item: Any) -> Any:
+    """The stated type; a graphiti_core EntityEdge states it as ``name``."""
+    if _real_isinstance(item, dict):
+        return _field(item, "relationship_type")
+    missing = object()
+    stated = getattr(item, "relationship_type", missing)
+    return getattr(item, "name", None) if stated is missing else stated
+
+
 def safe_entity(item: Any) -> Optional[Dict[str, Any]]:
     """Backward-compatible wrapper: returns None for invalid OR errored items.
 
@@ -399,7 +419,7 @@ def _edge_checked(item: Any) -> Optional[Dict[str, Any]]:
             _field(item, "target_node_uuid"), identifier=True, compact=True
         )
         rel_type = _clean_str(
-            _field(item, "relationship_type"), identifier=True, compact=True
+            _edge_relationship_type(item), identifier=True, compact=True
         )
         if source is None or target is None or rel_type is None:
             _safe_log("warning", 
@@ -513,7 +533,8 @@ def filter_graphiti_results(results: Any) -> Dict[str, List]:
         _safe_log("error", "Malformed Graphiti results object: %s", safe_type_name(results))
     else:
         try:
-            found_entities = getattr(results, "extracted_entities", _missing)
+            found_entities = _result_field(
+                results, "extracted_entities", "nodes", _missing)
             if found_entities is _missing:
                 raw_entities, min_dropped_entities = None, 1
             else:
@@ -522,7 +543,8 @@ def filter_graphiti_results(results: Any) -> Dict[str, List]:
             _safe_log("error", "Error reading extracted_entities: %s", safe_type_name(e))
             raw_entities, min_dropped_entities = None, 1
         try:
-            found_edges = getattr(results, "extracted_edges", _missing)
+            found_edges = _result_field(
+                results, "extracted_edges", "edges", _missing)
             if found_edges is _missing:
                 raw_edges, min_dropped_edges = None, 1
             else:
