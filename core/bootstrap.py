@@ -134,7 +134,22 @@ import zipimport
 import zlib
 import zoneinfo
 
+from core.cancellation import cancel_requests, note_outer_cancellation
 from core.graphiti_client import get_graphiti_client
+
+# Categories added to the standard library after Python 3.10: where the
+# type does not exist, no instance of it can be offered as the graph.
+_NEWER_STDLIB_TYPES = tuple(
+    getattr(module, name)
+    for module, names in (
+        # 3.11
+        (asyncio, ("Barrier", "Runner", "TaskGroup", "Timeout")),
+        (importlib.machinery, ("NamespaceLoader",)),
+        (enum, ("member", "nonmember")),
+        # TypeVarTuple 3.11, TypeAliasType 3.12
+        (typing, ("TypeVarTuple", "TypeAliasType")),
+    )
+    for name in names if hasattr(module, name))
 
 # The client's own ensure_ready bound is 300s by default; this gate adds a
 # small margin and, unlike a bare await, also bounds a wrapper/foreign
@@ -204,7 +219,7 @@ _NOT_A_GRAPH = (numbers.Number, bool, int, float, complex,
                 type(threading.Semaphore()),
                 type(threading.BoundedSemaphore()),
                 asyncio.Lock, asyncio.Event, asyncio.Semaphore,
-                asyncio.Condition, asyncio.Barrier,
+                asyncio.Condition,
                 queue.Queue, queue.SimpleQueue,
                 # Callable helpers: functions above, these spellings
                 # of "a callable, not a store" here.
@@ -279,7 +294,7 @@ _NOT_A_GRAPH = (numbers.Number, bool, int, float, complex,
                 ctypes.CDLL, ctypes._SimpleCData, ctypes.Structure,
                 ctypes.Union, ctypes.Array,
                 logging.Logger, logging.LoggerAdapter, logging.Handler,
-                asyncio.Runner, struct.Struct,
+                struct.Struct,
                 json.JSONEncoder, json.JSONDecoder,
                 pickle.Pickler, pickle.Unpickler,
                 contextlib.ExitStack, contextlib.AsyncExitStack,
@@ -372,7 +387,6 @@ _NOT_A_GRAPH = (numbers.Number, bool, int, float, complex,
                 importlib.machinery.SourceFileLoader,
                 importlib.machinery.SourcelessFileLoader,
                 importlib.machinery.ExtensionFileLoader,
-                importlib.machinery.NamespaceLoader,
                 importlib.machinery.FileFinder,
                 importlib.machinery.BuiltinImporter,
                 importlib.machinery.FrozenImporter,
@@ -408,7 +422,7 @@ _NOT_A_GRAPH = (numbers.Number, bool, int, float, complex,
                 lzma.LZMACompressor, lzma.LZMADecompressor,
                 webbrowser.BaseBrowser,
                 typing.TypeVar, typing.ParamSpec,
-                typing.TypeVarTuple, typing.ForwardRef,
+                typing.ForwardRef,
                 dataclasses.Field, dataclasses.InitVar,
                 contextlib.AbstractContextManager,
                 contextlib.AbstractAsyncContextManager,
@@ -430,8 +444,8 @@ _NOT_A_GRAPH = (numbers.Number, bool, int, float, complex,
                 email.feedparser.FeedParser,
                 email.contentmanager.ContentManager,
                 wave.Wave_read, wave.Wave_write,
-                asyncio.TaskGroup, asyncio.AbstractEventLoop,
-                asyncio.Timeout,
+                asyncio.AbstractEventLoop,
+                *_NEWER_STDLIB_TYPES,
                 multiprocessing.managers.BaseManager,
                 multiprocessing.context.BaseContext,
                 logging.config.BaseConfigurator,
@@ -458,8 +472,7 @@ _NOT_A_GRAPH = (numbers.Number, bool, int, float, complex,
                 tarfile.TarInfo, xml.etree.ElementTree.QName,
                 email.headerregistry.Address,
                 email.headerregistry.Group, contextvars.Token,
-                ctypes.LibraryLoader, typing.TypeAliasType,
-                enum.auto, enum.member, enum.nonmember,
+                ctypes.LibraryLoader, enum.auto,
                 type(dataclasses.dataclass(
                     type("_P", (), {"__annotations__": {}}))
                     .__dataclass_params__),
@@ -563,7 +576,7 @@ def _fresh_cancellation(entry_cancelling):
     (and rejects an honest graph) for such a caller.
     """
     current = asyncio.current_task()
-    return current is not None and current.cancelling() > entry_cancelling
+    return current is not None and cancel_requests(current) > entry_cancelling
 
 
 # Abandoned work the gate stopped waiting for: a client/cleanup task
@@ -642,6 +655,7 @@ async def _await_until(coro, deadline, loop):
     try:
         done, _ = await asyncio.wait({task}, timeout=remaining)
     except asyncio.CancelledError:
+        note_outer_cancellation()  # wait() never raises the task's own
         asyncio.Task.cancel(task)
         _abandon(task)
         raise
@@ -679,7 +693,11 @@ async def _close_sync_bounded(ready, deadline, loop):
         remaining = deadline - loop.time()
         if remaining <= 0:
             return
-        await asyncio.sleep(min(0.01, remaining))
+        try:
+            await asyncio.sleep(min(0.01, remaining))
+        except asyncio.CancelledError:
+            note_outer_cancellation()  # our own sleep: the caller's
+            raise
 
 
 async def _cleanup_rejected(ready, deadline, loop, entry_cancelling=0):
@@ -759,7 +777,7 @@ async def ensure_graphiti_ready():
     # cancellation (a survived earlier one must not let a
     # self-cancelling client forge it, nor reject an honest graph).
     current = asyncio.current_task()
-    entry_cancelling = current.cancelling() if current is not None else 0
+    entry_cancelling = cancel_requests(current) if current is not None else 0
     try:
         client = get_graphiti_client()
         ensure_ready = (

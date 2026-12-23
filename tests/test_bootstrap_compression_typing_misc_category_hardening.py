@@ -51,6 +51,7 @@ import pstats
 import queue
 import rlcompleter
 import symtable
+import sys
 import tracemalloc
 import types
 import typing
@@ -86,7 +87,6 @@ NON_GRAPHS = [
     object.__new__(webbrowser.BackgroundBrowser),
     typing.TypeVar("T"),
     typing.ParamSpec("P"),
-    typing.TypeVarTuple("Ts"),
     typing.ForwardRef("int"),
     dataclasses.field(),
     dataclasses.InitVar[int],
@@ -132,9 +132,7 @@ NON_GRAPHS = [
     email.contentmanager.raw_data_manager,
     _wave(wave.Wave_read),
     _wave(wave.Wave_write),
-    asyncio.TaskGroup(),
     object.__new__(asyncio.AbstractEventLoop),
-    object.__new__(asyncio.Timeout),
     object.__new__(multiprocessing.managers.BaseManager),
     object.__new__(multiprocessing.managers.SyncManager),
     multiprocessing.context.ForkContext(),
@@ -148,6 +146,12 @@ NON_GRAPHS = [
     xml.etree.ElementTree.XMLPullParser(),
     object.__new__(zipfile.Path),
 ]
+if sys.version_info >= (3, 11):  # the types do not exist before it
+    NON_GRAPHS += [
+        typing.TypeVarTuple("Ts"),
+        asyncio.TaskGroup(),
+        object.__new__(asyncio.Timeout),
+    ]
 
 
 @pytest.mark.parametrize("obj", NON_GRAPHS,

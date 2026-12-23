@@ -14,6 +14,7 @@ import unicodedata
 import weakref
 from typing import Iterable
 
+from core.cancellation import cancel_requests, note_outer_cancellation
 from core.driver_bounds import bounded_await
 from core.text_utils import (
     IDENTITY_RARE_GLYPH_SKELETON,
@@ -510,7 +511,9 @@ async def ensure_recall_constraints(graphiti, *, force: bool = False, _driver=No
             try:
                 await asyncio.shield(task)  # never race an in-flight DDL
             except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
+                if not task.cancelled():
+                    note_outer_cancellation()
+                if cancel_requests(asyncio.current_task()):
                     raise  # caller's own cancellation, not the DDL's
             except Exception:
                 pass  # in-flight attempt failed; force still recreates

@@ -30,6 +30,7 @@ import enum
 import logging
 import plistlib
 import ssl
+import sys
 import tarfile
 import types
 import typing
@@ -62,10 +63,7 @@ NON_GRAPHS = [
     _cv.set(1),
     ctypes.cdll,
     ctypes.pydll,
-    typing.TypeAliasType("X", int),
     enum.auto(),
-    enum.member(1),
-    enum.nonmember(1),
     _StandIn.__dataclass_params__,
     argparse.HelpFormatter("prog"),
     argparse.RawTextHelpFormatter("prog"),
@@ -87,6 +85,15 @@ NON_GRAPHS = [
     ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_bio(
         ssl.MemoryBIO(), ssl.MemoryBIO()),
 ]
+if sys.version_info >= (3, 11):  # the types do not exist before it
+    NON_GRAPHS += [
+        enum.member(1),
+        enum.nonmember(1),
+    ]
+if sys.version_info >= (3, 12):  # the types do not exist before it
+    NON_GRAPHS += [
+        typing.TypeAliasType("X", int),
+    ]
 
 
 @pytest.mark.parametrize("obj", NON_GRAPHS,

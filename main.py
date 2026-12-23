@@ -11,6 +11,7 @@ from pathlib import Path
 
 from benchmarks.benchmark import run_benchmark
 from core import get_graphiti_client
+from core.cancellation import cancel_requests
 from core.driver_bounds import bounded_await
 from core.instance import get_instance_user_id
 from core.memory_doctor import collect_memory_status
@@ -229,7 +230,7 @@ async def cmd_clear(args):
         awaitable = graphiti.driver.execute_query("MATCH (n) DETACH DELETE n")
     except asyncio.CancelledError:
         current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if current is not None and cancel_requests(current) > 0:
             raise
         raise RuntimeError("graph clear failed") from None
     except Exception:
@@ -242,7 +243,7 @@ async def cmd_clear(args):
         ) from None
     except asyncio.CancelledError:
         current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if current is not None and cancel_requests(current) > 0:
             raise
         raise RuntimeError("graph clear failed") from None
     except Exception:

@@ -28,6 +28,7 @@ import selectors
 import ssl
 import string
 import struct
+import sys
 import time
 import xmlrpc.client
 import zipfile
@@ -315,7 +316,8 @@ class _DuckAiter:
 
 def _category_instances():
     selector = selectors.DefaultSelector()
-    runner = asyncio.Runner()
+    # asyncio.Runner exists since Python 3.11.
+    runners = [asyncio.Runner()] if sys.version_info >= (3, 11) else []
     instances = [
         _Set(), _MutableSet(), _AsyncIterator(), _AsyncIterable(),
         _DuckCall(), _DuckGet(), _DuckBuffer(), _DuckAiter(),
@@ -323,7 +325,7 @@ def _category_instances():
         hmac.new(b"k", b"m", hashlib.sha256),
         ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), ssl.MemoryBIO(),
         selector, ctypes.CDLL(None), logging.getLogger("probe"),
-        runner, struct.Struct("i"), json.JSONEncoder(),
+        *runners, struct.Struct("i"), json.JSONEncoder(),
         pickle.Pickler(io.BytesIO()), contextlib.ExitStack(),
         graphlib.TopologicalSorter(), string.Template("x"),
         inspect.signature(len), ast.parse("x = 1"),
@@ -331,7 +333,7 @@ def _category_instances():
         xmlrpc.client.ServerProxy("http://example.com"),
         argparse.Namespace(), ctypes.c_int(3),
     ]
-    return instances, (selector, runner)
+    return instances, (selector, *runners)
 
 
 def test_non_graph_categories_refused(monkeypatch):

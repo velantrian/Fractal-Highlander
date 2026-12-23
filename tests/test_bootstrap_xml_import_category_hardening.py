@@ -29,6 +29,7 @@ import modulefinder
 import netrc
 import pydoc
 import symtable
+import sys
 import tokenize
 import trace
 import tracemalloc
@@ -69,7 +70,6 @@ NON_GRAPHS = [
     importlib.machinery.SourceFileLoader("m", "/tmp/m.py"),
     importlib.machinery.SourcelessFileLoader("m", "/tmp/m.pyc"),
     importlib.machinery.ExtensionFileLoader("m", "/tmp/m.so"),
-    importlib.machinery.NamespaceLoader("m", ["/tmp"], None),
     importlib.machinery.FileFinder("/tmp"),
     importlib.machinery.BuiltinImporter(),
     importlib.machinery.FrozenImporter(),
@@ -96,6 +96,10 @@ NON_GRAPHS = [
     logging.Manager(logging.getLogger()),
     warnings.WarningMessage(UserWarning("x"), UserWarning, "f", 1),
 ]
+if sys.version_info >= (3, 11):  # the types do not exist before it
+    NON_GRAPHS += [
+        importlib.machinery.NamespaceLoader("m", ["/tmp"], None),
+    ]
 
 
 @pytest.mark.parametrize("obj", NON_GRAPHS,

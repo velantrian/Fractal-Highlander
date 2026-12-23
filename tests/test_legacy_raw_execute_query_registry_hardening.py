@@ -10,7 +10,8 @@ silently -- the state the red probe found (20 sites, no registry).
 
 Risk classes (2026-12-16 census, 20 call sites):
 - ``bounded_direct`` (10): the call itself is the argument of
-  ``core.driver_bounds.bounded_await``; values travel as ``$params``
+  ``core.driver_bounds.bounded_await``, or is assigned to a name whose
+  next and only read is that argument; values travel as ``$params``
   or the statement is a constant / validated read-only file statement.
 - ``bounded_enclosing`` (5): the call sits in a closure (``_call`` /
   ``_probe``) that the enclosing function passes to ``bounded_await``.
@@ -38,6 +39,8 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCOPE_ROOTS = ("scripts", "benchmarks", "eval", "visualization", "migrations")
@@ -151,6 +154,34 @@ def _scan(root: Path, scope_roots=SCOPE_ROOTS):
                             == "bounded_await"):
                         bounded_direct = True
                         break
+                # Same call split in two: ``pending = x.execute_query()``
+                # (so a synchronous raise is caught on its own), then
+                # ``bounded_await(pending, ...)``. Only when that is the
+                # very next mention of the name and its only read before
+                # any reassignment: anything else could await or leak
+                # the raw call unbounded.
+                assign = parents.get(node)
+                if (not bounded_direct and isinstance(assign, ast.Assign)
+                        and len(assign.targets) == 1
+                        and isinstance(assign.targets[0], ast.Name)):
+                    func = assign
+                    while func in parents and not isinstance(
+                            func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        func = parents[func]
+                    target = assign.targets[0]
+                    later = sorted(
+                        (n for n in ast.walk(func)
+                         if isinstance(n, ast.Name) and n.id == target.id
+                         and (n.lineno, n.col_offset)
+                         > (target.lineno, target.col_offset)),
+                        key=lambda n: (n.lineno, n.col_offset))
+                    call = parents.get(later[0]) if later else None
+                    bounded_direct = (
+                        isinstance(call, ast.Call)
+                        and getattr(call.func, "id", None) == "bounded_await"
+                        and call.args[:1] == later[:1]
+                        and (len(later) == 1
+                             or isinstance(later[1].ctx, ast.Store)))
                 # enclosing closure passed to bounded_await by name?
                 bounded_enclosing = False
                 if "." in qual:
@@ -353,3 +384,34 @@ def test_scanner_accepts_bounded_parametrised_site(tmp_path):
     sites = _scan(tmp_path)
     assert len(sites) == 1 and sites[0]["bounded_direct"]
     assert _injection_findings(tmp_path) == []
+
+
+def _split_site(tmp_path, *body):
+    pkg = tmp_path / "scripts"
+    pkg.mkdir()
+    (pkg / "split.py").write_text(
+        "async def go(driver):\n"
+        "    try:\n"
+        "        pending = driver.execute_query('MATCH (n) RETURN n')\n"
+        "    except BaseException:\n"
+        "        raise RuntimeError('not started') from None\n"
+        + "".join(f"    {line}\n" for line in body), encoding="utf-8")
+    sites = _scan(tmp_path)
+    assert len(sites) == 1
+    return sites[0]["bounded_direct"]
+
+
+def test_scanner_accepts_a_call_started_then_bounded(tmp_path):
+    assert _split_site(tmp_path, "return await bounded_await(pending, 30.0)")
+
+
+@pytest.mark.parametrize("body", [
+    ("return await pending",),
+    ("await pending", "return await bounded_await(pending, 30.0)"),
+    ("return await bounded_await(other(), pending)",),
+    ("await bounded_await(pending, 30.0)", "return await pending"),
+    ("return pending",),
+    ("pending = driver.other()", "return await bounded_await(pending, 30.0)"),
+])
+def test_scanner_refuses_a_started_call_left_unbounded(tmp_path, body):
+    assert not _split_site(tmp_path, *body)

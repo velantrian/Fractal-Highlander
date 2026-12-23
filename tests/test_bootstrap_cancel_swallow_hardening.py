@@ -105,7 +105,8 @@ async def test_nested_task_subclass_forged_cancel_not_used(monkeypatch):
     with pytest.raises(RuntimeError, match="did not become ready"):
         await bootstrap.ensure_graphiti_ready()
     # Unbound base cancel really cancelled it despite the forged method.
-    assert nested.cancelled() or nested.cancelling() > 0
+    assert nested.cancelled() or (
+        hasattr(nested, "cancelling") and nested.cancelling() > 0)
 
 
 @pytest.mark.asyncio

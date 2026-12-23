@@ -13,9 +13,11 @@ the awaitable through unbound base-class methods plus _consume.
 """
 import asyncio
 import gc
+import sys
 
 import pytest
 
+from core.cancellation import cancel_requests
 from core.driver_bounds import bounded_await
 
 SECRET = "SECRET-VALUE-12345"
@@ -43,7 +45,8 @@ def test_stale_cancelling_count_does_not_forge_outer_cancel():
             await asyncio.sleep(10)
         except asyncio.CancelledError:
             pass  # survived; cancelling() stays 1 without uncancel()
-        assert asyncio.current_task().cancelling() == 1
+        if sys.version_info >= (3, 11):  # 3.10 has no request counter
+            assert asyncio.current_task().cancelling() == 1
         with pytest.raises(RuntimeError, match="driver call cancelled"):
             await bounded_await(_self_cancelling(), 5)
         return "ok"
@@ -131,8 +134,9 @@ def test_invalid_timeout_does_not_cancel_caller_itself():
         current = asyncio.current_task()
         with pytest.raises(ValueError):
             await bounded_await(current, 0)
-        # No cancellation was requested against the caller.
-        assert current.cancelling() == 0
+        # No cancellation was requested against the caller: a pending one
+        # would be raised out of the next await on every Python.
+        assert cancel_requests(current) == 0
         await asyncio.sleep(0)
 
     asyncio.run(main())
@@ -163,3 +167,26 @@ def test_untrusted_subclass_refusal_consumes_late_exception():
         assert msgs == []
 
     asyncio.run(main())
+
+
+def test_only_the_callers_own_cancellation_is_counted():
+    # Python 3.10 keeps no request counter; the bounded await records the
+    # cancellations it can prove, so callers tell the two apart there too.
+    seen = {}
+
+    async def caller(name, awaitable):
+        try:
+            await bounded_await(awaitable, 5)
+        except (asyncio.CancelledError, RuntimeError) as exc:
+            seen[name] = (type(exc), cancel_requests(asyncio.current_task()))
+
+    async def main():
+        await asyncio.ensure_future(caller("driver", _self_cancelling()))
+        task = asyncio.ensure_future(caller("outer", _sleeper()))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await task
+
+    asyncio.run(main())
+    assert seen == {"driver": (RuntimeError, 0),
+                    "outer": (asyncio.CancelledError, 1)}

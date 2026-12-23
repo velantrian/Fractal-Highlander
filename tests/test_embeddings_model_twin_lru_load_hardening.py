@@ -12,10 +12,18 @@ written oldest->newest (LRU order) and the loader broke at the cap.
 """
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from core import embeddings as e
+
+
+
+def _fresh() -> str:
+    """An hour ago: a fixed date outlived the 168 h TTL on 2026-12-23."""
+    return (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+
 
 TWIN_MODELS = [
     "t\u0435xt-embedding-3-small",   # Cyrillic e
@@ -79,7 +87,7 @@ def test_load_keeps_newest_when_cap_shrunk(tmp_path):
     data = {
         f"k{i}|m": {
             "embedding": [float(i + 1), 1.0],
-            "created_at": "2026-12-16T07:00:00+00:00",
+            "created_at": _fresh(),
         }
         for i in range(5)
     }
@@ -101,7 +109,7 @@ def test_load_expired_do_not_crowd_out_newest(tmp_path):
     data.update({
         f"n{i}|m": {
             "embedding": [float(i + 1), 1.0],
-            "created_at": "2026-12-16T07:00:00+00:00",
+            "created_at": _fresh(),
         }
         for i in range(3)
     })

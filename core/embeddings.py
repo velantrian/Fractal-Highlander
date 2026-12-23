@@ -25,6 +25,7 @@ from typing import Dict, List, Optional
 from openai import AsyncOpenAI
 from dotenv import load_dotenv
 
+from core.cancellation import cancel_requests, note_outer_cancellation
 from core.driver_bounds import bounded_await
 from core.text_utils import (
     MC_VIRAMA_GLYPHS,
@@ -808,8 +809,10 @@ class EmbeddingCache:
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
+            if not task.cancelled():
+                note_outer_cancellation()
             current = asyncio.current_task()
-            if current is not None and current.cancelling() > 0:
+            if current is not None and cancel_requests(current) > 0:
                 raise
             # The save task cancelled itself; the removal stands in
             # memory and dirty stays set for the next save.
@@ -1298,8 +1301,10 @@ async def get_embedding(
     try:
         result = await asyncio.shield(task)
     except asyncio.CancelledError:
+        if not task.cancelled():
+            note_outer_cancellation()
         current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if current is not None and cancel_requests(current) > 0:
             raise
         raise RuntimeError("embedding fetch cancelled") from None
     return list(result) if result is not None else None

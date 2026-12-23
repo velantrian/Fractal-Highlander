@@ -14,6 +14,7 @@ import openai
 from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitError
 
 from core.config import get_config
+from core.cancellation import cancel_requests
 from core.driver_bounds import bounded_await
 from core.erasure_guard import (
     GroupWriteRestricted, live_previous_episode_uuids, read_erasure_state, require_erasure_revision,
@@ -128,12 +129,12 @@ async def _bounded_settlement(coro, *, what: str):
     """
     task = asyncio.ensure_future(coro)
     current = asyncio.current_task()
-    cancelling_before = current.cancelling() if current is not None else 0
+    cancelling_before = cancel_requests(current) if current is not None else 0
     try:
         return await bounded_await(asyncio.shield(task), _SETTLEMENT_TIMEOUT_S)
     except asyncio.CancelledError:
         task.add_done_callback(_consume_settlement)
-        if current is not None and current.cancelling() > cancelling_before:
+        if current is not None and cancel_requests(current) > cancelling_before:
             raise
         _safe_log("error", "Ingest %s cancelled itself; outcome unconfirmed", what)
         return None

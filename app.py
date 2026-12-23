@@ -25,6 +25,7 @@ from api.jobs import cleanup_old_jobs, create_upload_job, finish_upload_job, get
 from core.adaptive_answer import AnswerStatus, VerificationLedger, classify, verify_in_background
 from core.answer_verifier import make_evidence_verifier
 from core.conversation_buffer import clear_user_buffer
+from core.cancellation import cancel_requests
 from core.driver_bounds import bounded_await
 from core.graphiti_client import get_graphiti_client
 from core.erasure_guard import erase_node, last_erasure_at, read_erasure_state, visible_node
@@ -84,7 +85,7 @@ async def _bounded_driver_query(graphiti, cypher, timeout, **params):
         awaitable = graphiti.driver.execute_query(cypher, **params)
     except asyncio.CancelledError:
         current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if current is not None and cancel_requests(current) > 0:
             raise
         raise RuntimeError("driver query failed") from None
     except Exception:
@@ -95,7 +96,7 @@ async def _bounded_driver_query(graphiti, cypher, timeout, **params):
         raise
     except asyncio.CancelledError:
         current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if current is not None and cancel_requests(current) > 0:
             raise
         raise RuntimeError("driver query failed") from None
     except Exception:
@@ -1485,7 +1486,7 @@ async def diagnose_memory_conflicts(entity_name: str, limit: int = 20):
             status_code=504, detail="diagnostics query timed out") from None
     except asyncio.CancelledError:
         current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if current is not None and cancel_requests(current) > 0:
             raise
         raise HTTPException(
             status_code=502, detail="diagnostics query failed") from None

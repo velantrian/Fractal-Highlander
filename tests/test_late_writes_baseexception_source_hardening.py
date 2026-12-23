@@ -123,3 +123,29 @@ def test_genuine_outer_cancellation_propagates():
         with pytest.raises(asyncio.CancelledError):
             await task
     asyncio.run(run())
+
+
+def test_live_neo4j_record_is_read_as_a_row():
+    # neo4j.Record subclasses tuple: the pair-sequence refusal rejected
+    # every real row, so against a live database nothing ever settled.
+    from neo4j import Record
+
+    result = type("R", (), {"records": [Record([("id", "a1"), ("n", 1)])]})()
+    rows = asyncio.run(lw._rows(_graphiti(_driver_returning(result)), "q"))
+    assert rows == [{"id": "a1", "n": 1}]
+
+
+def test_tuple_rows_other_than_the_drivers_own_record_stay_refused():
+    from neo4j import Record
+
+    class Forged(Record):
+        def keys(self):
+            return ["id"]
+
+        def __getitem__(self, key):
+            return "never-stored"
+
+    for bad in (Forged(), (("id", "a1"),), [("id", "a1")]):
+        result = type("R", (), {"records": [bad]})()
+        with pytest.raises(ValueError, match="malformed driver record"):
+            asyncio.run(lw._rows(_graphiti(_driver_returning(result)), "q"))
