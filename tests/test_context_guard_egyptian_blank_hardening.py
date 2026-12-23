@@ -24,6 +24,7 @@ from core.context_guard import (
     degraded_context,
 )
 from core.types import ContextResult
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 
@@ -72,7 +73,7 @@ def test_degraded_never_healthy_blank_twin(glyph):
 
 
 def test_visible_egyptian_and_notehead_stay_legal():
-    assert _inert_id("ep\U00013443") == "ep\U00013443"
+    assert _inert_id(f"ep{LOST_SIGN}") == f"ep{LOST_SIGN}"
     assert _inert_id("ep\U0001d158") == "ep\U0001d158"
     assert _clean_failed_scopes(["personal"]) == ["personal"]
     ctx = ContextResult(text="x", token_estimate=5,

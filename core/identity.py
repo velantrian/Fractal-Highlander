@@ -623,7 +623,7 @@ async def ensure_user_identity_entity(
         )
     except asyncio.CancelledError:
         raise
-    except asyncio.TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):
         raise TimeoutError("identity link timed out") from None
     except BaseException as exc:
         if type(exc) is _SanitisedDriverError:
@@ -642,7 +642,7 @@ async def ensure_user_identity_entity(
             )
         except asyncio.CancelledError:
             raise
-        except asyncio.TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             raise TimeoutError("identity link timed out") from None
         except BaseException as exc:
             if type(exc) is _SanitisedDriverError:

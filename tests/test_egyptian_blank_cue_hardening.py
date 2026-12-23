@@ -20,6 +20,7 @@ from core.answer_verifier import verify_against_evidence
 from core.derivation_verifier import verify_with_derivation
 from core.highlander_agent import _strip_invisible as agent_strip
 from core.verifier import HighlanderVerifier, Source, extract_critical
+from tests.support.egyptian import LOST_SIGN, LOST_SIGN_CORNER
 
 GLYPHS = ["\U00013441", "\U00013442", "\U0001d159", "\U00016fe4",
           "\U00013440", "\U00013447", "\U00013455"]
@@ -85,7 +86,7 @@ def test_blank_glyph_agent_v6_label_and_redact(glyph):
 
 def test_visible_egyptian_and_notehead_stay_legal():
     # Lost signs and the real notehead are seen text, not blanks.
-    for glyph in ("\U00013443", "\U00013446", "\U0001d158"):
+    for glyph in (LOST_SIGN, LOST_SIGN_CORNER, "\U0001d158"):
         assert agent_strip(f"a{glyph}b") == f"a{glyph}b"
         status, _snippets, _ = verify_against_evidence(
             ANSWER, f"{ANSWER} {glyph}")

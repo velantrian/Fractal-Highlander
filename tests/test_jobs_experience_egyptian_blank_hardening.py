@@ -14,6 +14,7 @@ import pytest
 
 from api import jobs
 from experience import models, redaction, retrieval, writer
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -80,7 +81,7 @@ def test_visible_neighbours_stay_legal():
     assert jobs._clean_owner("velan") == "velan"
     assert jobs._valid_id("job-1")
     assert models._clean_identifier("café", "tool") == "café"
-    assert models._clean_name("Велан\U00013443", "project") == "Велан\U00013443"
+    assert models._clean_name(f"Велан{LOST_SIGN}", "project") == f"Велан{LOST_SIGN}"
     assert models._clean_name("\U0001d158", "project") == "\U0001d158"
     assert retrieval._clean_tool_name("shell") == "shell"
     assert writer._norm("shell") == "shell"

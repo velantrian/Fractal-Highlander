@@ -12,6 +12,7 @@ sign U+13443, real notehead U+1D158, combining accents) stay legal.
 import pytest
 
 from core.graphrag_policy import RetrievalMode, RetrievalPlan, plan_retrieval
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -50,11 +51,11 @@ def test_glyph_reason_rejected(glyph):
 def test_visible_neighbours_stay_legal():
     # Lost sign / real notehead are visible glyphs, not blanks: a query
     # carrying one is a real (LOCAL) query, and a reason may carry one.
-    assert plan_retrieval("\U00013443").effective_mode is RetrievalMode.LOCAL
+    assert plan_retrieval(LOST_SIGN).effective_mode is RetrievalMode.LOCAL
     assert plan_retrieval("\U0001d158").effective_mode is RetrievalMode.LOCAL
     plan = RetrievalPlan(RetrievalMode.LOCAL, RetrievalMode.LOCAL,
-                         True, True, True, False, 0.0, 1.0, "ok\U00013443")
-    assert plan.reason == "ok\U00013443"
+                         True, True, True, False, 0.0, 1.0, f"ok{LOST_SIGN}")
+    assert plan.reason == f"ok{LOST_SIGN}"
     # Combining accent is visible content, never dropped into a cue.
     assert plan_retrieval("cafe\u0301").effective_mode is RetrievalMode.LOCAL
     assert plan_retrieval("themes").effective_mode is RetrievalMode.GLOBAL

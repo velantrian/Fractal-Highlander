@@ -15,10 +15,11 @@ import importlib.util
 import sys
 
 import pytest
+from tests.support.egyptian import LOST_SIGN
 
 B, H, N = "\U00013441", "\U00013442", "\U0001d159"
 F, M, K = "\u180b", "\U00013440", "\U00016fe4"
-LOST, NOTE = "\U00013443", "\U0001d158"
+LOST, NOTE = LOST_SIGN, "\U0001d158"
 BLANKS = [B, H, N]
 FORMAT = [F, M, K, "\U00013447", "\U00013455"]
 

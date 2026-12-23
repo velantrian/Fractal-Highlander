@@ -25,6 +25,7 @@ from core.ingest_atomicity import (
 )
 from core.memory_doctor import _has_visible_identity, _is_clean_model_name, _safe_text
 from core.memory_ops import _canon_marker, _clean_id, _clean_label, _has_visible, _stored_id
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 _FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -95,7 +96,7 @@ def test_memory_ops_canon_marker_blank_does_not_evade(glyph):
 
 
 def test_visible_egyptian_and_notehead_stay_legitimate():
-    lost, notehead = "\U00013443", "\U0001d158"
+    lost, notehead = LOST_SIGN, "\U0001d158"
     assert _require_id("owner", "user_id") == "owner"
     assert _clean_part("personal", "group_id") == "personal"
     assert _is_clean_model_name("gpt-5") is True

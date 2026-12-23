@@ -200,7 +200,7 @@ def test_analyze_query_timeout_and_cap(monkeypatch, capsys):
         async def execute_query(self, cypher):
             await asyncio.sleep(10)
 
-    with pytest.raises(asyncio.TimeoutError):
+    with pytest.raises(TimeoutError):
         asyncio.run(ag._query(_HungDriver(), "q", 5))
 
     class _EndlessDriver:

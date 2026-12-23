@@ -15,6 +15,7 @@ import json
 import pytest
 
 from core.memory_import import apply_import_plan, build_import_plan
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = (
@@ -57,7 +58,7 @@ def test_blank_content_does_not_hide_sibling_text(tmp_path, glyph):
 
 
 def test_visible_neighbours_stay_legal(tmp_path):
-    entries = ["lost \U00013443 sign", "note \U0001d158 head", "café", "Велан"]
+    entries = [f"lost {LOST_SIGN} sign", "note \U0001d158 head", "café", "Велан"]
     plan = build_import_plan(_write(tmp_path, "a.json", entries))
     assert plan["_payload"] == entries
 

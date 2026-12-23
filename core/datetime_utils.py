@@ -8,6 +8,7 @@ from typing import Optional, Any
 import logging
 import math
 import re
+import sys
 
 from core.text_utils import safe_type_name
 
@@ -74,6 +75,48 @@ _OFFSET_SEPARATOR_TWIN = re.compile(
 # 12:34:56.78, silently dropping further digits past microseconds),
 # attesting a moment the string never stated (2026-12-16 probe).
 _BASIC_TIME_RUN = re.compile(r"[Tt ](\d+)")
+
+
+# Python 3.10's fromisoformat reads only what isoformat() writes: no basic
+# format, no week date, no comma, no 1/2/4/5-digit fraction, no bare "+01".
+# The same honest string must attest the same moment on every supported
+# Python, so on 3.10 the spelling is expanded first. Strict grammar only:
+# what it does not match goes to fromisoformat unchanged and is refused.
+_ISO_SPELLING = re.compile(
+    r"(?P<y>\d{4})(?:"
+    r"(?P<d1>-)?(?P<m>\d{2})(?(d1)-)(?P<d>\d{2})"
+    r"|(?P<d2>-)?W(?P<w>\d{2})(?(d2)-)(?P<wd>\d))"
+    r"(?:[Tt ](?P<hh>\d{2})(?:(?P<c1>:)?(?P<mm>\d{2})"
+    r"(?:(?(c1):)(?P<ss>\d{2})(?:[.,](?P<f>\d{1,6}))?)?)?"
+    r"(?:(?P<sg>[+-])(?P<oh>\d{2})(?:(?P<c2>:)?(?P<om>\d{2})"
+    r"(?:(?(c2):)(?P<os>\d{2}))?)?)?)?",
+    re.ASCII)
+
+
+def _expand_iso_spelling(value: str) -> str:
+    match = _ISO_SPELLING.fullmatch(value)
+    if match is None:
+        return value
+    part = match.groupdict()
+    if part["w"] is not None:
+        day = date.fromisocalendar(
+            int(part["y"]), int(part["w"]), int(part["wd"])).isoformat()
+    else:
+        day = f"{part['y']}-{part['m']}-{part['d']}"
+    if part["hh"] is None:
+        return day
+    text = (f"{day}T{part['hh']}:{part['mm'] or '00'}:{part['ss'] or '00'}"
+            f".{(part['f'] or '').ljust(6, '0')}")
+    if part["sg"] is not None:
+        text += (f"{part['sg']}{part['oh']}:{part['om'] or '00'}"
+                 f":{part['os'] or '00'}")
+    return text
+
+
+def _fromisoformat(value: str) -> datetime:
+    if sys.version_info < (3, 11):
+        value = _expand_iso_spelling(value)
+    return datetime.fromisoformat(value)
 
 
 def _has_bad_basic_time_run(value: str) -> bool:
@@ -300,7 +343,7 @@ def normalize_dt(value: Any, _depth: int = 0) -> Optional[datetime]:
                 return None
             iso = value[:-1] + '+00:00' if value[-1:] in ('Z', 'z') else value
             try:
-                dt = datetime.fromisoformat(iso)
+                dt = _fromisoformat(iso)
                 return normalize_dt(dt)
             except ValueError:
                 pass

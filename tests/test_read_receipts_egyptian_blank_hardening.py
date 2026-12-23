@@ -13,6 +13,7 @@ import asyncio
 import pytest
 
 from core import read_receipts as rr
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -92,7 +93,7 @@ def test_verified_receipt_checks_refuse_blank(blank):
 
 
 def test_honest_ids_and_text_still_pass():
-    for honest in ("owner", "café", "Велан", "\U00013443", "\U0001d158"):
+    for honest in ("owner", "café", "Велан", LOST_SIGN, "\U0001d158"):
         assert rr._clean_id(honest) == honest
     assert rr.delivered_text("shown", None, None) == "shown"
     g = _G()

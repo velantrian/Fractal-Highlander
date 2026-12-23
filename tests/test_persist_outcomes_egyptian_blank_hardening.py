@@ -13,6 +13,7 @@ Lost sign U+13443 / real notehead U+1D158 are visible and stay legal.
 import pytest
 
 from core import persist_outcomes as p
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = (["\u180b", "\u180c", "\u180d", "\u180f",
@@ -69,7 +70,7 @@ def test_legitimate_visible_forms_kept():
     # Lost sign / real notehead render visibly; café/Велан/$100/☀ and
     # a visible combining accent stay legal.
     assert p.record("chat:☀", {"status": "persisted",
-                               "episode_uuid": "\U00013443"},
+                               "episode_uuid": LOST_SIGN},
                     user_id="Велан")
     pid = p.new_persist_id("chat")
     assert p.record(pid, {"status": "failed",

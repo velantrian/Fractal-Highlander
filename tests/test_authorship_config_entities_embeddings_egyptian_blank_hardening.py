@@ -19,6 +19,7 @@ from core.authorship import _clean_id
 from core.config import _clean_required, _clean_secret
 from core.custom_entities import _identity, _prose
 from core.embeddings import _normalise, _has_visible_base, _inert
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 _FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -84,7 +85,7 @@ def test_embeddings_blank_is_not_visible_base_or_text(glyph):
 
 
 def test_visible_egyptian_and_notehead_stay_legitimate():
-    lost, notehead = "\U00013443", "\U0001d158"
+    lost, notehead = LOST_SIGN, "\U0001d158"
     assert _clean_id("owner", "user_id") == "owner"
     assert _clean_required("gpt-5", field="model") == "gpt-5"
     assert _identity("Велан") == "Велан"

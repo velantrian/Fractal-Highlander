@@ -14,6 +14,7 @@ import pytest
 
 from core.instance import get_instance_user_id, require_instance_user_id
 from core.model_policy import default_model_for_context, is_reasoning_model
+from tests.support.egyptian import LOST_SIGN
 
 _BLANK_GLYPHS = ["\U00013441", "\U00013442", "\U0001d159"]
 
@@ -61,5 +62,5 @@ def test_honest_values_still_work(monkeypatch):
 
 def test_visible_egyptian_lost_sign_stays_legitimate(monkeypatch):
     # U+13443 is a visible lost sign, not a blank twin.
-    monkeypatch.setenv("FRACTAL_USER_ID", "velan\U00013443")
-    assert get_instance_user_id() == "velan\U00013443"
+    monkeypatch.setenv("FRACTAL_USER_ID", f"velan{LOST_SIGN}")
+    assert get_instance_user_id() == f"velan{LOST_SIGN}"

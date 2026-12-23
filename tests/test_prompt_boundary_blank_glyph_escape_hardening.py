@@ -18,6 +18,7 @@ from core.prompt_boundary import (
     build_memory_user_content,
     build_summary_user_content,
 )
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = (
     "\U00013440"          # Egyptian mirror horizontally (Mn)
@@ -61,10 +62,10 @@ def test_blank_only_transcript_refused():
 def test_visible_neighbours_stay_raw():
     # Lost sign, a real notehead and a real hieroglyph are readable
     # content: escaping them would be noise, refusing them data loss.
-    memory = "a\U00013443\U0001d158\U00013000b"
+    memory = f"a{LOST_SIGN}\U0001d158\U00013000b"
     rendered = build_memory_user_content("hi", memory)
     for ch in memory[1:-1]:
         assert ch in rendered, hex(ord(ch))
     assert _payload(rendered)["memory_context"] == memory
-    assert _payload(build_memory_user_content("\U00013443"))[
-        "current_user_request"] == "\U00013443"
+    assert _payload(build_memory_user_content(LOST_SIGN))[
+        "current_user_request"] == LOST_SIGN

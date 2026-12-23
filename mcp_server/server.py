@@ -1005,7 +1005,7 @@ async def handle(msg: Any) -> dict[str, Any] | None:
                 "id": req_id,
                 "result": {"content": [{"type": "text", "text": text}]},
             }
-        except asyncio.TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             # Cancellation stops our wait, not necessarily the graph write;
             # say so instead of claiming nothing happened.
             return _error(req_id, -32000,

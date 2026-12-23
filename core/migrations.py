@@ -420,7 +420,7 @@ async def _execute(driver, query, **kw):
         return await bounded_await(awaitable, _DRIVER_TIMEOUT)
     except asyncio.CancelledError:
         raise
-    except asyncio.TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):
         raise RuntimeError("migration driver query timed out") from None
     except Exception as exc:
         # Raw driver text carried the bolt URI with its password into

@@ -13,6 +13,7 @@ and stay legal.
 import pytest
 
 from core.identity import _clean_label, _validated_link_facts
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 
@@ -66,4 +67,4 @@ def test_honest_identity_labels_still_work():
 
 def test_visible_egyptian_lost_sign_stays_legitimate():
     # U+13443 is a visible lost sign, not a blank twin.
-    assert _clean_label("velan\U00013443", "user_id") == "velan\U00013443"
+    assert _clean_label(f"velan{LOST_SIGN}", "user_id") == f"velan{LOST_SIGN}"

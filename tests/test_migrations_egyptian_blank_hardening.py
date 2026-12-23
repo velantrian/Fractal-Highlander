@@ -15,6 +15,7 @@ and the real notehead U+1D158 are visible and stay legal.
 import pytest
 
 from core.migrations import Migration, _is_canonical_migration_id, _plain_or_none
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 _FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -65,5 +66,5 @@ def test_honest_migration_still_works():
 
 def test_visible_egyptian_lost_sign_and_notehead_stay_legitimate():
     # U+13443 lost sign and U+1D158 real notehead are visible.
-    assert _is_canonical_migration_id("001\U00013443.cypher")
+    assert _is_canonical_migration_id(f"001{LOST_SIGN}.cypher")
     assert _plain_or_none("applied\U0001d158", max_len=64)

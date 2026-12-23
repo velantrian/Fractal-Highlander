@@ -21,6 +21,7 @@ from core.graphiti_client import (
     _has_visible,
     _has_visible_base,
 )
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = (
@@ -62,7 +63,7 @@ def test_blank_only_embedding_input_refused(glyph):
 
 
 def test_visible_neighbours_stay_legal():
-    for value in ["bolt://host", "café", "Велан", "\U00013443", "\U0001d158"]:
+    for value in ["bolt://host", "café", "Велан", LOST_SIGN, "\U0001d158"]:
         assert _clean_identity_field(value, what="user", max_chars=512) == value
         assert _clean_password(value) == value
         assert _has_visible(value) and _has_visible_base(value)

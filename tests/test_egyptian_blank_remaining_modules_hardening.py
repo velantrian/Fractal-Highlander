@@ -25,6 +25,7 @@ from core.late_writes import _diagnostic_token, _require_id
 from core.observer import _plain_id, _plain_visible
 from core.recall_telemetry import _clean_id as telemetry_id
 from core.recall_telemetry import query_fingerprint
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 
@@ -95,5 +96,5 @@ def test_honest_labels_still_work():
     assert _plain_visible("essence") == "essence"
     assert telemetry_id("user", "user_id") == "user"
     # Visible neighbours stay legal: lost sign and real notehead.
-    assert _label("sign\U00013443", "label") == "sign\U00013443"
+    assert _label(f"sign{LOST_SIGN}", "label") == f"sign{LOST_SIGN}"
     assert _plain_visible("note\U0001d158") == "note\U0001d158"
