@@ -14,6 +14,7 @@ import pytest
 
 from core.erasure_guard import _clean_id
 from core.erasure_scope import _inert_id, _require_id
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f", "\U00013440",
@@ -40,7 +41,7 @@ def test_guard_refuses_twin_and_blank_only(glyph):
 
 
 @pytest.mark.parametrize("good", ["personal", "привет", "u1", "☀",
-                                  "\U00013443", "\U0001d158"])
+                                  LOST_SIGN, "\U0001d158"])
 def test_honest_ids_still_pass(good):
     assert _inert_id(good) == good
     assert _clean_id(good, "group_id") == good

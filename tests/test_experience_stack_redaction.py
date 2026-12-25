@@ -44,3 +44,21 @@ def test_experience_stack_redacts_embedded_bearer_and_assignment_forms():
     assert "stack-token" not in rendered
     assert "safe text" in rendered
     assert "[REDACTED]" in rendered
+
+
+def test_quoted_header_inside_a_shell_argument_keeps_its_quotes():
+    # The enclosing shell quote sat behind the token's own closing quote,
+    # so the value was replaced together with both of them.
+    from experience.redaction import redact_text
+
+    for text, clean in (
+        ("curl -H 'Authorization: Bearer \"s3cr3t-value\"' https://x",
+         "curl -H 'Authorization: Bearer \"[REDACTED]\"' https://x"),
+        ('curl -H "Authorization: Bearer \'s3cr3t-value\'" https://x',
+         'curl -H "Authorization: Bearer \'[REDACTED]\'" https://x'),
+        ('Authorization: Bearer "s3cr3t"value" x',
+         "Authorization: Bearer [REDACTED] x"),
+    ):
+        once = redact_text(text)
+        assert once == clean
+        assert redact_text(once) == clean

@@ -323,7 +323,10 @@ async def _bounded_await(awaitable, timeout_s: float):
         return task.result()
     except asyncio.CancelledError:
         current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        # Python 3.10 keeps no request counter; there the caller's own
+        # cancellation has already been raised out of wait() above.
+        cancelling = getattr(current, "cancelling", None)
+        if cancelling is not None and cancelling() > 0:
             raise
         raise RuntimeError("operation cancelled") from None
     except TimeoutError:

@@ -16,6 +16,7 @@ from core.contracts_v6 import (
     AtomicClaim, ContradictionEntry, ObserverLedger, OpaqueIdMap,
     RepairFeedback, SearchIndexInput, SentenceSpan, adapt_schema_for_provider,
 )
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = [chr(o) for o in
           (0x13440, 0x13441, 0x13442, 0x1D159, 0x16FE4,
@@ -79,7 +80,7 @@ def test_schema_strip_key_twin_refused(blank):
 def test_honest_controls_stay_legal():
     assert SearchIndexInput("velan memory").query == "velan memory"
     # Lost signs are visible hieroglyphs, not blanks.
-    assert SearchIndexInput("velan" + chr(0x13443)).query.endswith(chr(0x13443))
+    assert SearchIndexInput("velan" + LOST_SIGN).query.endswith(LOST_SIGN)
     assert AtomicClaim("Велан в Гамбурге", "INFERRED", ()).claim
     assert OpaqueIdMap().register("doc-1") == "SRC-001"
     assert adapt_schema_for_provider({"type": "object"}) == {"type": "object"}

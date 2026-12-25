@@ -66,6 +66,7 @@ import asyncio
 import math
 import types
 
+from core.cancellation import cancel_requests, note_outer_cancellation
 from core.text_utils import safe_type_name
 
 # Longest legitimate caller budget is 180s; an hour is generous headroom
@@ -172,7 +173,8 @@ async def bounded_await(
         _get_running_loop=asyncio.get_running_loop,
         _ensure_future=asyncio.ensure_future, _wait=asyncio.wait,
         _future_get_loop=asyncio.Future.get_loop,
-        _task_cancelling=asyncio.Task.cancelling,
+        _task_cancelling=cancel_requests,
+        _note_outer_cancellation=note_outer_cancellation,
         _task_cancel=asyncio.Task.cancel,
         _task_result=asyncio.Task.result,
         _task_add_done_callback=asyncio.Task.add_done_callback,
@@ -271,6 +273,8 @@ async def bounded_await(
                 _consume(task)  # consume, never attest
             raise _TimeoutError("driver call timed out")
     except _CancelledError:
+        # wait() never raises the driver's cancellation: this is ours.
+        _note_outer_cancellation()
         _task_cancel(task)
         _task_add_done_callback(task, _consume)
         raise

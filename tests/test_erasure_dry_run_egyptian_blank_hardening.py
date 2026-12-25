@@ -17,6 +17,7 @@ notehead U+1D158 are visible and stay legal.
 import pytest
 
 from core.erasure_dry_run import _groups, _inert_id, _inert_text
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 _FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -55,7 +56,7 @@ def test_honest_ids_and_labels_stay_legal():
     assert _inert_id("personal") == "personal"
     assert _inert_id("Велан") == "Велан"
     # Visible neighbours: Egyptian lost sign, real notehead.
-    assert _inert_id("ep-\U00013443") == "ep-\U00013443"
+    assert _inert_id(f"ep-{LOST_SIGN}") == f"ep-{LOST_SIGN}"
     assert _inert_id("ep-\U0001d158") == "ep-\U0001d158"
     assert _inert_text("café") == "café"
     assert _inert_text("chat_summary") == "chat_summary"

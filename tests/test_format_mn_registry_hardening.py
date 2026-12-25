@@ -20,10 +20,10 @@ from core import observer as ob
 from core import provenance as pv
 from core import provenance_migration as pm
 from core.text_utils import FORMAT_MN_GLYPHS
+from tests.support.egyptian import LOST_SIGN
 
 FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
              "\U00013440", "\U00013447", "\U00013455", "\U00016fe4"]
-LOST_SIGN = "\U00013443"
 
 
 def test_canonical_registry_exact():

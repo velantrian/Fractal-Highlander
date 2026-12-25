@@ -19,6 +19,7 @@ from queries import dedupe as dd
 from queries import dedupe_entities as de
 from queries import quality_check as qc
 from queries import search_strategies as ss
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = (
@@ -65,7 +66,7 @@ def test_blank_only_is_not_visible(glyph):
 def test_honest_controls_stay_legal():
     assert l2._clean_entity_name("Atlas") == "Atlas"
     assert l3._clean_entity("Велан") == "Велан"
-    assert l3._clean_entity("\U00013443") == "\U00013443"
+    assert l3._clean_entity(LOST_SIGN) == LOST_SIGN
     assert cb._clean_id("ep-1") == "ep-1"
     assert dd._clean_id("ep-1") == "ep-1"
     assert ss._clean_group_id("personal") == "personal"

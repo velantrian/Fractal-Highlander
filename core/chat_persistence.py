@@ -687,6 +687,13 @@ _CHAT_FIELDS = {
         "payload_sha256", "derived_source_ids",
     },
 }
+# context_guard.recall_guard_fields states when it capped the source ids. The
+# contract refused that key, so no live chat turn was finalized. Optional:
+# a caller with nothing capped may leave it out, but it is never dropped.
+_CHAT_OPTIONAL_FIELDS = {
+    "chat_turn": {"recall_source_ids_truncated"},
+    "chat_summary": set(),
+}
 
 
 async def finalize_chat_episode(
@@ -712,7 +719,8 @@ async def finalize_chat_episode(
     if _real_isinstance(kind, str):
         kind = _plain(kind)
         metadata["episode_kind"] = kind
-    if kind not in _CHAT_FIELDS or set(metadata) != _CHAT_FIELDS[kind]:
+    if (kind not in _CHAT_FIELDS
+            or set(metadata) - _CHAT_OPTIONAL_FIELDS[kind] != _CHAT_FIELDS[kind]):
         raise ValueError("invalid chat metadata contract")
     episode_uuid = _require_id(episode_uuid, "episode_uuid")
     user_id = _require_id(user_id, "user_id")
@@ -756,8 +764,9 @@ async def finalize_chat_episode(
     # booleans, hashes and a bare-string recall_source_ids (read back by
     # erasure lineage as a list of characters) all certified as exact.
     if kind == "chat_turn":
-        for flag in ("is_correction", "summarized", "recall_derived"):
-            if type(metadata[flag]) is not bool:
+        for flag in ("is_correction", "summarized", "recall_derived",
+                     "recall_source_ids_truncated"):
+            if type(metadata.get(flag, False)) is not bool:
                 raise ValueError(f"invalid {flag}")
         metadata["recall_context_sha256"] = _require_hash(
             metadata["recall_context_sha256"], "recall_context_sha256")
@@ -788,7 +797,8 @@ async def finalize_chat_episode(
         # context_guard.recall_guard_fields, never emits it; a query
         # hash alone may exist without derivation and stays allowed).
         if metadata["recall_derived"] is False and (
-                source_ids or metadata["recall_context_sha256"] is not None):
+                source_ids or metadata["recall_context_sha256"] is not None
+                or metadata.get("recall_source_ids_truncated", False)):
             raise ValueError("recall metadata contradicts recall_derived")
         # Mirror direction (probed 2026-12-17): derived=True with no
         # context hash, or the empty-context digest, attested recall

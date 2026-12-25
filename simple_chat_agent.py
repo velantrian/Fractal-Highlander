@@ -382,7 +382,7 @@ class SimpleChatAgent:
                         status="OK",
                         max_tokens=context_tokens,
                     )
-                except asyncio.TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     context_result = degraded_context(
                         query=user_message,
                         status="DEGRADED_TIMEOUT",

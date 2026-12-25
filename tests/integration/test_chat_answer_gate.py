@@ -54,7 +54,8 @@ class RecordingChat:
 
     async def _create(self, *, model, messages, **_):
         self.calls.append(messages)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Noted."))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Noted."),
+                                                        finish_reason="stop")])
 
     def text(self) -> str:
         return "\n".join(str(m.get("content", "")) for call in self.calls for m in call)

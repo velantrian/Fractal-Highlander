@@ -6,6 +6,7 @@ All application settings in one place with validation.
 
 import os
 import unicodedata
+from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlparse
@@ -177,6 +178,11 @@ def _reject_bool(value, *, field: str):
     # bool is an int subclass: True would silently become a limit of 1.
     if _is_real(value, bool):
         raise ValueError(f"{field} must be a number, not a boolean")
+    # Anything but a number or its text is refused here: pydantic's own
+    # number validators probe unknown objects with isinstance(), so a
+    # hostile __class__ escaped them verbatim with its secret.
+    if not _is_real(value, (int, float, str, bytes, Decimal)):
+        raise ValueError(f"{field} must be a number")
     return value
 
 

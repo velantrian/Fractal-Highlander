@@ -113,5 +113,5 @@ async def test_evil_datetime_and_hung_driver(monkeypatch):
         await asyncio.sleep(3600)
 
     gr = NS(driver=NS(execute_query=hang))
-    with pytest.raises(asyncio.TimeoutError):
+    with pytest.raises(TimeoutError):
         await l3.get_l3_fractal_context(gr, "Atlas")

@@ -27,16 +27,20 @@ class BoolFalse:
 
 
 class EqRaise:
-    """Stateful: dict insertion compares once, later compares raise."""
-    def __init__(self):
-        self.n = 0
+    """Any compare raises once armed.
+
+    A dict literal compares equal-hash keys while it is built, and how often
+    depends on the per-process string hash: counting "the first compare is
+    the insertion" aborted the whole run for about one hash seed in eight.
+    """
+    def __init__(self, armed=True):
+        self.armed = armed
 
     def __hash__(self):
         return hash("query")
 
     def __eq__(self, other):
-        self.n += 1
-        if self.n > 1:
+        if self.armed:
             raise KeyboardInterrupt(SECRET)
         return False
 
@@ -67,8 +71,11 @@ def test_render_facts_plain_empty_ok():
 
 
 def test_strict_args_hostile_key_no_eq_consulted():
+    hostile = EqRaise(armed=False)
+    args = {hostile: 1, "query": "x"}
+    hostile.armed = True
     with pytest.raises(ValueError) as exc:
-        _strict_args({EqRaise(): 1, "query": "x"}, {"query": ("str", ...)})
+        _strict_args(args, {"query": ("str", ...)})
     assert SECRET not in str(exc.value)
 
 

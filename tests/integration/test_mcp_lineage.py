@@ -10,6 +10,7 @@ import pytest
 from graphiti_core.llm_client.errors import RateLimitError  # noqa: F401
 
 from core import erasure_scope
+from core.instance import reset_instance_user_id
 from core.read_receipts import ReadReceiptRejected
 from tests.integration.mcp_lineage_support import (  # noqa: F401  (env is a fixture)
     CONTROL, D_TEXT, K, P, RET, S_TEXT, SRC, env, erase, graph_rows, mcp, observe, read_source, seed_source,
@@ -128,9 +129,14 @@ async def test_forged_expired_foreign_and_inapplicable_receipts_are_refused_befo
     await refuse(env, "bad_request", derived_from={"receipt_id": rid, "source_ids": [src, src]})
     await refuse(env, "bad_request", derived_from="not-an-object")
     await refuse(env, "receipt_required", derivation="retelling")                         # declared, nothing to prove it
-    monkeypatch.setenv("FRACTAL_USER_ID", "someone-else")                              # another owner presents it
-    await refuse(env, "receipt_not_applicable", derived_from={"receipt_id": rid, "source_ids": [src]})
-    monkeypatch.setenv("FRACTAL_USER_ID", "owner")
+    # Another owner presents it. The owner is pinned per process, so stand in for a restarted instance explicitly.
+    monkeypatch.setenv("FRACTAL_USER_ID", "someone-else")
+    reset_instance_user_id()
+    try:
+        await refuse(env, "receipt_not_applicable", derived_from={"receipt_id": rid, "source_ids": [src]})
+    finally:
+        monkeypatch.setenv("FRACTAL_USER_ID", "owner")
+        reset_instance_user_id()
     await env.q("MATCH (r:FractalReadReceipt {receipt_id:$r}) SET r.expires_at = datetime() - duration('PT1S')", r=rid)
     await refuse(env, "receipt_expired", derived_from={"receipt_id": rid, "source_ids": [src]})
 

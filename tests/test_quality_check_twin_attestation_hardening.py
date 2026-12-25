@@ -70,7 +70,7 @@ def test_hung_driver_times_out_fail_closed(monkeypatch):
 
     monkeypatch.setattr(qc, "get_graphiti_client", lambda: _Client())
     monkeypatch.setattr(qc, "QUERY_TIMEOUT_SECONDS", 0.05)
-    with pytest.raises(asyncio.TimeoutError):
+    with pytest.raises(TimeoutError):
         asyncio.run(qc.check_graph_quality(return_data=True))
 
 

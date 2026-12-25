@@ -18,6 +18,7 @@ import pytest
 
 from core.dedupe_review import (
     _clean_id, entity_candidate_report, episode_candidate_report)
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 _FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -82,7 +83,7 @@ def test_blank_only_name_excluded(glyph):
 
 
 def test_honest_rows_still_work():
-    assert _clean_id("velan\U00013443") == "velan\U00013443"
+    assert _clean_id(f"velan{LOST_SIGN}") == f"velan{LOST_SIGN}"
     assert _clean_id("note\U0001d158") == "note\U0001d158"
     assert _clean_id("café") == "café"
     assert _clean_id("Велан") == "Велан"

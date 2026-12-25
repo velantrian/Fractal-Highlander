@@ -88,3 +88,39 @@ def test_honest_recall_shapes_still_finalize(over):
     g = _G([{"uuid": "ep1"}])
     _finalize(g, _meta(**over))
     assert g.driver.calls
+
+
+@pytest.mark.parametrize("receipt", [None, "recalled"])
+def test_metadata_of_the_real_producer_is_accepted(receipt):
+    """The writer and the contract must agree: every live turn uses this pair."""
+    from core.context_guard import build_context_receipt, recall_guard_fields
+    from core.types import ContextResult
+
+    if receipt:
+        context = ContextResult(
+            text="Mira keeps it in the cabinet.", token_estimate=8,
+            sources={"episodes": 1}, source_ids=["src1"])
+        receipt = build_context_receipt(
+            query="where?", context=context, requested_mode="auto",
+            effective_mode="auto", reason="test", status="OK", max_tokens=100)
+    fields = recall_guard_fields(receipt)
+    assert fields["recall_derived"] is bool(receipt)
+    base = {k: v for k, v in _meta().items() if not k.startswith("recall_")}
+    g = _G([{"uuid": "ep1"}])
+    _finalize(g, {**base, **fields})
+    written = g.driver.calls[-1][1]["metadata"]
+    assert {k: written[k] for k in fields} == fields
+
+
+@pytest.mark.parametrize("over", [
+    {"recall_source_ids_truncated": 1},
+    {"recall_source_ids_truncated": None},
+    {"recall_source_ids_truncated": True, "recall_derived": False,
+     "recall_context_sha256": None, "recall_source_ids": []},
+    {"unknown_key": False},
+])
+def test_truncation_flag_is_validated_and_other_extra_keys_stay_refused(over):
+    g = _G([{"uuid": "ep1"}])
+    with pytest.raises(ValueError):
+        _finalize(g, _meta(**over))
+    assert g.driver.calls == []

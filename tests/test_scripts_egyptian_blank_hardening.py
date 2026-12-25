@@ -13,12 +13,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.support.egyptian import LOST_SIGN
 
 ROOT = Path(__file__).resolve().parents[1]
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = ["\u180f", "\U00013440", "\U00013447", "\U00013455", "\U00016fe4"]
 ALL = BLANKS + FORMAT_MN
-LOST = "\U00013443"
+LOST = LOST_SIGN
 NOTEHEAD = "\U0001d158"
 
 

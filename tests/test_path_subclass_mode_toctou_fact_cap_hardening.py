@@ -23,7 +23,7 @@ from core.backup_manifest import inventory, verify_manifest, write_manifest
 from core.fact_store import FactStore
 
 
-class _EvilPath(Path):
+class _EvilPath(type(Path())):  # bare Path is abstract before 3.12
     def __str__(self):
         return "/tmp"
 
@@ -37,7 +37,7 @@ def test_backup_root_refuses_path_subclass(tmp_path):
 def test_fact_store_refuses_path_subclass(tmp_path):
     target = tmp_path / "facts.db"
 
-    class EvilMemory(Path):
+    class EvilMemory(type(Path())):
         def __str__(self):
             return ":memory:"
 

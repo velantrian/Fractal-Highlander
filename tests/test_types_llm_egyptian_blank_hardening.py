@@ -29,6 +29,7 @@ from core.types import (
     _clean_counts,
     _clean_labels,
 )
+from tests.support.egyptian import LOST_SIGN
 
 _BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 _FORMAT_MN = ["\u180b", "\u180c", "\u180d", "\u180f",
@@ -107,8 +108,8 @@ def test_llm_context_and_model_blank_twin_refused(glyph):
 
 
 def test_visible_egyptian_and_notehead_stay_legal():
-    assert _clean_labels(["x\U00013443", "x\U0001d158"], name="source_ids")
-    assert _has_visible("\U00013443") is True
+    assert _clean_labels([f"x{LOST_SIGN}", "x\U0001d158"], name="source_ids")
+    assert _has_visible(LOST_SIGN) is True
     assert _has_visible("\U0001d158") is True
     assert _clean_context("chat") == "chat"
     assert _clean_model_name("gpt-5") == "gpt-5"

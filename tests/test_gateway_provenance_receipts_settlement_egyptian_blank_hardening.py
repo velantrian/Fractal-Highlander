@@ -23,6 +23,7 @@ from core import (
     settlement as st,
     task_registry as tr,
 )
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 FORMAT_MN = (
@@ -88,9 +89,9 @@ def test_task_registry_blank_degrades_not_twins(glyph):
 
 
 def test_visible_neighbours_stay_legal():
-    for value in ["café", "Велан", "\U00013443"]:
+    for value in ["café", "Велан", LOST_SIGN]:
         assert gateway._plain(value, "x") == value
-    for value in ["café", "Велан", "\U00013443", "\U0001d158"]:
+    for value in ["café", "Велан", LOST_SIGN, "\U0001d158"]:
         assert provenance._label(value, "agent") == value
         assert pp._label(value, "agent") == value
         assert rr._clean_id(value) == value

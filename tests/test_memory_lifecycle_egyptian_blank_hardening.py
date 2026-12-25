@@ -12,6 +12,7 @@ stay visible and distinct.
 import pytest
 
 from core.memory_lifecycle import plan_consolidation, should_recall
+from tests.support.egyptian import LOST_SIGN
 
 BLANKS = ["\U00013441", "\U00013442", "\U0001d159"]
 MODIFIERS = ["\U00013440", "\U00013447", "\U00013455", "\U00016fe4"]
@@ -74,7 +75,7 @@ def test_blank_not_echoed_in_rejections(blank):
     assert blank not in unknown["explanation"]["blockers"][0]
 
 
-@pytest.mark.parametrize("visible", ["\U00013080", "\U00013443", "\U0001d158", "велан"])
+@pytest.mark.parametrize("visible", ["\U00013080", LOST_SIGN, "\U0001d158", "велан"])
 def test_visible_neighbours_stay_valid(visible):
     assert _decision(visible)["explanation"]["decision"] == "PROMOTE_CANDIDATE"
     assert should_recall(visible)[0] is True

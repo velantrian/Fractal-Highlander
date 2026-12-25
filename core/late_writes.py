@@ -31,6 +31,9 @@ import unicodedata
 from itertools import islice
 from uuid import uuid4
 
+from neo4j import Record as _Neo4jRecord
+
+from core.cancellation import cancel_requests
 from core.driver_bounds import bounded_await
 from core.erasure_guard import (
     LOCK_ERASURE_CONTROL, UNSETTLED_CHAT, UNSETTLED_INGEST, ErasureFenceChanged,
@@ -133,7 +136,7 @@ def _genuine_cancellation(exc: BaseException) -> bool:
     if not _real_isinstance(exc, asyncio.CancelledError):
         return False
     current = asyncio.current_task()
-    return current is not None and current.cancelling() > 0
+    return current is not None and cancel_requests(current) > 0
 
 
 async def _rows(graphiti, cypher: str, **params) -> list[dict]:
@@ -199,7 +202,14 @@ async def _rows(graphiti, cypher: str, **params) -> list[dict]:
         if len(rows) >= _MAX_ROWS:
             rows.truncated = True
             break
-        if r is None or _real_isinstance(r, (str, bytes, list, tuple, set, frozenset)):
+        # The live neo4j Record *is* a tuple subclass (and a Mapping), so
+        # the pair-sequence refusal below rejected every real row: no
+        # settlement could ever be recorded against a live database.
+        # Exact type identity only, as in layers/l3_fractal: a forged
+        # tuple subclass stays refused.
+        if type(r) is not _Neo4jRecord and (
+                r is None or _real_isinstance(
+                    r, (str, bytes, list, tuple, set, frozenset))):
             raise ValueError("malformed driver record")
         try:
             row = dict(r)

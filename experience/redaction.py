@@ -205,7 +205,9 @@ ASSIGNMENT_RE = re.compile(
     # quote, possessive -- the old (?:\\.|(?!\4).)*? overlapped on
     # backslashes and backtracked exponentially on an unclosed value
     # with escaped quotes (probed 2026-12-16: 78 chars hung >9s).
-    r"(?:(?P<vq>[\"'])(?P<qval>(?:\\.|(?![\\])(?!\4).)*+)(?P=vq)"
+    # Spelled as lookahead + backreference: same no-backtrack match as
+    # "*+", which Python 3.10's re refuses to compile.
+    r"(?:(?P<vq>[\"'])(?=(?P<qval>(?:\\.|(?![\\])(?!\4).)*))(?P=qval)(?P=vq)"
     r"|(?P<vq2>[\"'])(?P<qval2>[^\r\n]*)"
     r"|(?P<val>[^\s\"',;\]}]+))"
 )
@@ -468,8 +470,13 @@ def _redact_header_twins(text: str) -> str:
                     continue
                 start, end = scheme.start(3), scheme.end(3)
                 token = scheme.group(3)
-                if len(token) >= 2 and token[0] in "\"'" and token[-1] == token[0]:
-                    start, end = start + 1, end - 1
+                if len(token) >= 2 and token[0] in "\"'":
+                    # Up to the token's own closing quote; what follows
+                    # may only be quotes of an enclosing shell argument
+                    # (curl -H 'Authorization: Bearer "<v>"').
+                    close = token.find(token[0], 1)
+                    if close > 0 and not token[close + 1:].strip("\"'"):
+                        start, end = start + 1, start + close
                 spans.append((rest_start + start, rest_start + end))
                 continue
         if match.group("rest") == REDACTED:
